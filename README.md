@@ -1,4 +1,4 @@
-# Universal MFG Unlocker V1.7.2
+# Universal MFG Unlocker V1.7.3
 
 **README** · [Install](docs/install.md) · [Using the menu](docs/menu.md) · [Game compatibility](docs/compatibility.md) · [OptiScaler](docs/optiscaler.md) · [XeMFG](docs/xemfg.md) · [Troubleshooting](docs/troubleshooting.md)
 
@@ -24,7 +24,7 @@ If this mod helps you, [help me get through university on Ko-fi](https://ko-fi.c
 
 ## Quick start
 
-1. Download `MFGUnlocker-v1.7.2.zip` from
+1. Download `MFGUnlocker-v1.7.3.zip` from
    [Releases](https://github.com/dashdogy/MFG-Unlocker/releases) and extract it.
 2. Rename `MFGUnlocker.dll` to a filename the game loads early, usually
    `version.dll` or `winmm.dll`. [Game compatibility](docs/compatibility.md)
@@ -38,29 +38,29 @@ filename, upgrading and uninstalling. To use OptiScaler, see
 [OptiScaler](docs/optiscaler.md). MFG Unlocker is not supported in games with
 [anti-cheat](docs/compatibility.md#games-with-anti-cheat).
 
-## What's new in V1.7.2
-
-A bugfix release built from your V1.7.1 reports.
+## What's new in V1.7.3
 
 - **[XeMFG standalone](docs/xemfg.md#xemfg-standalone) in DLSS Frame
-  Generation games** now swaps in for the game's own frame generation, so
-  switching it on and off in game is more stable, RTX 50 to RTX 20
-  (experimental). Everywhere else switching is more reliable and turning it
-  back on is quicker.
-- **Crash fixes:** quitting Cyberpunk 2077, A Plague Tale: Resonance with
-  OptiScaler, and with [our OptiScaler build](docs/optiscaler.md#which-optiscaler-build)
-  Assassin's Creed Mirage, World War Z on Vulkan, Dead Space on exit,
-  Miles Morales and the Metro Redux games.
-- **Dead Space and A Plague Tale: Requiem** get their DLSS back, **DLSS 5**
-  works in Microsoft Flight Simulator 2024, and frame generation works in
-  Trails through Daybreak, Daybreak II and Trails beyond the Horizon.
-- **XeMFG through OptiScaler:** no more VRAM pile-up in Dying Light 2 and
-  Dying Light: The Beast, and the tensor core port stays on all session.
-- **Linux and Proton:** fixes for DLSS 5 and RTX 30 frame generation.
-- **Windows Defender** should stop flagging the DLL, which is why it is
-  bigger now; see [Antivirus warnings](docs/troubleshooting.md#antivirus-warnings).
-- **NVIDIA's game list** has 414 titles: War Thunder and Where Winds Meet now
-  go up to 6x.
+  Generation games** generates the frame count you pick again, instead of
+  staying at 2x (Where Winds Meet, Wuthering Waves, MechWarrior 5: Clans).
+- **The Witcher 3:** path-traced hair works again on patch 5.02, and the crash
+  after turning frame generation off and on is fixed.
+- **RTX 30 and RTX 20:** frame generation can start in games missing from
+  NVIDIA's list that bring no usable DLSS Frame Generation files, such as
+  Horizon Zero Dawn Remastered, and in X4: Foundations on Vulkan. In Vulkan
+  games one repeated frame no longer drops a session to 2x.
+- **XeMFG as OptiScaler's DLSS Frame Generation** keeps the tensor core port
+  with ReShade loaded (Dragon's Dogma 2, Wuthering Waves).
+- **Arknights: Endfield:** XeMFG standalone no longer holds the game's own
+  frame generation off, and the menu says why XeMFG can't run there.
+- **Settings** save again in GTA V Enhanced, the menu has a **Russian**
+  translation, and the GPU name override covers RTX A-series, Quadro RTX and
+  TITAN RTX cards.
+- **OptiScaler:** our OptiScaler build is optional now, and in Vulkan games
+  XeMFG runs as
+  [OptiScaler's DLSS Frame Generation](docs/xemfg.md#xemfg-as-optiscalers-dlss-frame-generation).
+- **Logs** now show more about the menu, crashes at exit and Vulkan device
+  loss, so reports can be settled sooner.
 
 The full list, and every earlier release, is in the [changelog](CHANGELOG.md).
 
@@ -77,8 +77,8 @@ closed. Feature requests and translations have their own
 ## Translation credits
 
 Thanks to Shi (@ shinsir on Discord) for editing the whole Vietnamese
-translation, and to Slideulidou (@ slideulidou on Discord) for editing the
-French translation.
+translation, to Slideulidou (@ slideulidou on Discord) for editing the
+French translation, and to KAPTOHKA for the Russian translation.
 
 ## Links and licence
 

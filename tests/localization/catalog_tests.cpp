@@ -128,8 +128,11 @@ int main()
     const Expected expected[] = {
         {"zh-CN", {L"zh-CN", L"zh-SG", L"zh-Hans", L"zh-Hans-CN"}, {L"zh-TW", L"zh-HK", L"zh-Hant-TW", L"zh-MO", L"ja-JP"}, {},
             "简体中文", L"msyh.ttc", 1, "诊断", true},
-        {"uk-UA", {L"uk-UA", L"uk"}, {L"ru-RU", L"be-BY", L"pl-PL"}, {L"ru-RU", L"uk-UA"}, "Українська", nullptr, 0,
+        {"uk-UA", {L"uk-UA", L"uk"}, {L"be-BY", L"pl-PL", L"kk-KZ"}, {L"be-BY", L"uk-UA"}, "Українська", nullptr, 0,
             "Діагностика", false},
+        // GitHub issue 187: Russian. Ukrainian and Russian each keep their own catalog.
+        {"ru-RU", {L"ru-RU", L"ru-BY", L"ru-KZ", L"ru"}, {L"be-BY", L"kk-KZ", L"bg-BG"}, {L"be-BY", L"ru-RU"}, "Русский",
+            nullptr, 0, "Диагностика", true},
         {"it-IT", {L"it-IT", L"it-CH", L"it"}, {L"es-ES", L"ca-ES", L"pt-BR", L"ro-RO"}, {}, "Italiano", nullptr, 0,
             "Diagnostica", true},
         {"sv-SE", {L"sv-SE", L"sv-FI", L"sv"}, {L"nb-NO", L"nn-NO", L"da-DK", L"fi-FI"}, {L"fi-FI", L"sv-FI"}, "Svenska",

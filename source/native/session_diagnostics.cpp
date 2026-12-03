@@ -501,7 +501,7 @@ void WriteFatal(EXCEPTION_POINTERS* pointers, DWORD thread, bool dump) noexcept
     WriteSummary();
     gFatalText.store(true, std::memory_order_release);
     if (dump) WriteDump(pointers, thread, gDumpPath);
-    else Line(L"  minidump: not written (the writer thread was unavailable)");
+    else Line(L"  minidump: not written (the writer thread was unavailable and the process is not exiting)");
 }
 
 // The worker went silent during start-up (seen inside Steam's own module loading). The dump's stacks say which lock
@@ -585,6 +585,20 @@ void DumpDriverFault(EXCEPTION_POINTERS* pointers, ULONG64 address) noexcept
     WaitForSingleObject(gEarlyDone, kFatalWaitMs);
 }
 
+// exitdump.1 (V1.7.3): a crash while the process exits has no writer thread left (ExitProcess ended it), so its record
+// said "minidump: not written" (Enshrouded on an Arc B390: sl.dlss_g's unload called freed code, twice, and neither
+// run left a dump). Every other thread is gone by then as well, so the faulting thread writes the dump itself, with
+// the writer resolved at start-up (nothing is loaded here). Outside process exit a fault under the loader lock still
+// gets no dump: the other threads run, and one of them may hold what the writer needs.
+bool DumpOnFaultingThread() noexcept
+{
+    if (!gWriteDump) return false;
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto shuttingDown = ntdll
+        ? reinterpret_cast<BOOLEAN(NTAPI*)()>(GetProcAddress(ntdll, "RtlDllShutdownInProgress")) : nullptr;
+    return shuttingDown && shuttingDown() != FALSE;
+}
+
 LONG WINAPI Unhandled(EXCEPTION_POINTERS* pointers) noexcept
 {
     if (pointers && pointers->ExceptionRecord && gFile && !gFatalClaimed.exchange(true, std::memory_order_acq_rel))
@@ -598,7 +612,7 @@ LONG WINAPI Unhandled(EXCEPTION_POINTERS* pointers) noexcept
             done = WaitForSingleObject(gFatalDone, kFatalWaitMs) == WAIT_OBJECT_0;
         }
         if (!done && !gFatalText.load(std::memory_order_acquire))
-            WriteFatal(pointers, GetCurrentThreadId(), false);
+            WriteFatal(pointers, GetCurrentThreadId(), DumpOnFaultingThread());
     }
     return gPrevious ? gPrevious(pointers) : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -947,6 +961,54 @@ bool DriverFault(ULONGLONG& tick, ULONG64& address) noexcept
 void DescribeAddress(ULONG64 address, wchar_t* output, size_t capacity) noexcept
 {
     Describe(address, output, capacity);
+}
+
+// modcensus.1 (V1.7.3): the overlays, capture hooks and local proxy DLLs loaded in the process, as one line of text;
+// true when the set differs from the last call's (the caller logs it then). Several V1.7.2 reports turned on one of
+// these being present (RivaTuner under XeFG's swap-chain creation, ReShade around the provider's lists, the Steam
+// overlay at a failed XeFG init) and the log named none. By name only (GetModuleHandle): nothing is opened or read.
+// A proxy name counts when its file lies outside the Windows folder; "(ReShade)" by ReShade's own export, "(this)"
+// for this module. One caller at a time (the worker's heartbeat).
+bool InjectedModulesChanged(wchar_t* text, size_t count) noexcept
+{
+    if (!text || count < 2) return false;
+    static const wchar_t* const kHooks[] = {
+        L"RTSSHooks64.dll", L"ReShade64.dll", L"gameoverlayrenderer64.dll", L"SpecialK64.dll", L"DiscordHook64.dll",
+        L"graphics-hook64.dll", L"nvspcap64.dll", L"IGO64.dll", L"EOSOVH-Win64-Shipping.dll", L"fraps64.dll",
+        L"bdcam64.dll", L"dlssg_to_fsr3_amd_is_better.dll"};
+    static const wchar_t* const kProxies[] = {
+        L"dxgi.dll", L"d3d12.dll", L"d3d11.dll", L"d3d9.dll", L"dinput8.dll", L"version.dll", L"winmm.dll",
+        L"winhttp.dll", L"wininet.dll", L"xinput1_3.dll", L"xinput1_4.dll", L"xinput9_1_0.dll", L"dbghelp.dll",
+        L"dsound.dll", L"opengl32.dll", L"nvngx.dll"};
+    static wchar_t last[768]{};
+    static bool logged = false;
+    wchar_t now[768]{};
+    const auto append = [&now](const wchar_t* piece) noexcept { wcsncat_s(now, piece, _TRUNCATE); };
+    for (const wchar_t* name : kHooks)
+        if (GetModuleHandleW(name)) { append(now[0] ? L" " : L""); append(name); }
+    wchar_t windows[MAX_PATH]{};
+    const UINT windowsLength = GetWindowsDirectoryW(windows, _countof(windows));
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&InjectedModulesChanged), &self);
+    for (const wchar_t* name : kProxies)
+    {
+        const HMODULE module = GetModuleHandleW(name);
+        if (!module) continue;
+        wchar_t path[kPathChars]{};
+        const DWORD length = GetModuleFileNameW(module, path, static_cast<DWORD>(kPathChars));
+        if (!length || length >= kPathChars) continue;
+        if (windowsLength && windowsLength < _countof(windows) && _wcsnicmp(path, windows, windowsLength) == 0) continue;
+        append(now[0] ? L" " : L"");
+        append(name);
+        append(module == self ? L"(this)" : GetProcAddress(module, "ReShadeVersion") ? L"(ReShade)" : L"(local)");
+    }
+    if (!now[0]) append(L"none");
+    if (logged && wcscmp(now, last) == 0) return false;
+    logged = true;
+    wcsncpy_s(last, now, _TRUNCATE);
+    wcsncpy_s(text, count, now, _TRUNCATE);
+    return true;
 }
 
 void OnProcessDetach(bool processTerminating) noexcept

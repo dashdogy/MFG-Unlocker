@@ -1,4 +1,5 @@
 #include "overlay_platform.h"
+#include "overlay_stage.h"
 #include "overlay_hook.h"
 #include "optiscaler_host.h"
 #include "optiscaler_menu_key.h"
@@ -197,6 +198,7 @@ void SetVisible(bool visible, HWND window)
         if (found == gWindows.end() || !found->second.clients) return;
     }
     const bool previous = gVisible.exchange(visible, std::memory_order_acq_rel);
+    if (visible && !previous) single_overlay::stage::Note(single_overlay::stage::eMenuOpens);
     if (visible) gPinned.store(false, std::memory_order_release);
     if (!visible) gMenuKey.CancelBinding();
     gWantMouse.store(visible, std::memory_order_release);
@@ -1014,7 +1016,10 @@ bool ProcessKey(HWND window, int key, bool down)
     if (!wasBinding && key == gMenuKey.Key() && gVisible.load(std::memory_order_acquire)
         && gTextInput.load(std::memory_order_acquire)) return false;
     if (action == KeyAction::Toggle)
+    {
+        single_overlay::stage::Note(single_overlay::stage::eMenuKeys);
         SetVisible(!gVisible.load(std::memory_order_acquire), window);
+    }
     return wasBinding || action != KeyAction::None || key == gMenuKey.Key();
 }
 

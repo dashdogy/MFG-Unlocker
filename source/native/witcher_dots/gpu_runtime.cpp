@@ -13,7 +13,12 @@
 #include <unordered_map>
 #include <vector>
 #include <psapi.h>
+#include <wintrust.h>
+#include <softpub.h>
+#include <wincrypt.h>
 #include <dxgi1_4.h>
+#pragma comment(lib,"wintrust.lib")
+#pragma comment(lib,"crypt32.lib")
 namespace witcher_dots {
 using Microsoft::WRL::ComPtr;
 namespace {
@@ -117,18 +122,50 @@ bool SameRuntimeHeaders(const IMAGE_NT_HEADERS64& disk,IMAGE_NT_HEADERS64 loaded
     loaded.OptionalHeader.ImageBase=disk.OptionalHeader.ImageBase;
     return !std::memcmp(&disk,&loaded,sizeof(disk));
 }
-bool VerifiedRuntimeImage(HMODULE module,const wchar_t* path,const char* hash,size_t limit,UINT expectedSdk) {
+// The file is signed by Microsoft: Authenticode verified locally (no network, no revocation fetch), and the signer's
+// certificate names Microsoft Corporation as both its common name and its organization, as the NVIDIA check of the DLSS-G
+// provider does for NVIDIA (dlssg_provider_selection.cpp).
+bool MicrosoftSignature(const wchar_t* path,HANDLE file) noexcept {
+    WINTRUST_FILE_INFO subject{};
+    subject.cbStruct=sizeof(subject);subject.pcwszFilePath=path;subject.hFile=file;
+    WINTRUST_DATA trust{};
+    trust.cbStruct=sizeof(trust);trust.dwUIChoice=WTD_UI_NONE;
+    trust.dwUnionChoice=WTD_CHOICE_FILE;trust.pFile=&subject;
+    trust.dwStateAction=WTD_STATEACTION_VERIFY;
+    trust.dwProvFlags=WTD_CACHE_ONLY_URL_RETRIEVAL|WTD_REVOCATION_CHECK_NONE;
+    GUID action=WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    bool microsoft=false;
+    if(WinVerifyTrust(reinterpret_cast<HWND>(INVALID_HANDLE_VALUE),&action,&trust)==ERROR_SUCCESS) {
+        auto* provider=WTHelperProvDataFromStateData(trust.hWVTStateData);
+        auto* signer=provider?WTHelperGetProvSignerFromChain(provider,0,FALSE,0):nullptr;
+        if(signer&&signer->csCertChain&&signer->pasCertChain&&signer->pasCertChain[0].pCert) {
+            const auto certificate=signer->pasCertChain[0].pCert;
+            wchar_t commonName[256]{},organization[256]{};
+            microsoft=CertGetNameStringW(certificate,CERT_NAME_ATTR_TYPE,0,const_cast<char*>(szOID_COMMON_NAME),
+                    commonName,static_cast<DWORD>(std::size(commonName)))>1
+                &&CertGetNameStringW(certificate,CERT_NAME_ATTR_TYPE,0,const_cast<char*>(szOID_ORGANIZATION_NAME),
+                    organization,static_cast<DWORD>(std::size(organization)))>1
+                &&!wcscmp(commonName,L"Microsoft Corporation")&&!wcscmp(organization,L"Microsoft Corporation");
+        }
+    }
+    trust.dwStateAction=WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(reinterpret_cast<HWND>(INVALID_HANDLE_VALUE),&action,&trust);
+    return microsoft;
+}
+// The loaded image matches its file's PE headers (only the header pages of the mapping are read), and, where asked, the
+// file is Microsoft-signed and exports D3D12SDKVersion of at least minimumSdk (0: no version export needed).
+bool VerifiedRuntimeImage(HMODULE module,const wchar_t* path,bool microsoftSigned,size_t limit,UINT minimumSdk,
+    UINT* sdkOut=nullptr) {
     RuntimeFile image;
     image.file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     LARGE_INTEGER size{};
     if(image.file==INVALID_HANDLE_VALUE||!GetFileSizeEx(image.file,&size)
         ||size.QuadPart<sizeof(IMAGE_NT_HEADERS64)||size.QuadPart>static_cast<LONGLONG>(limit))return false;
+    if(microsoftSigned&&!MicrosoftSignature(path,image.file))return false;
     image.mapping=CreateFileMappingW(image.file,nullptr,PAGE_READONLY,0,0,nullptr);
     if(!image.mapping)return false;
     image.view=MapViewOfFile(image.mapping,FILE_MAP_READ,0,0,0);
-    // A null hash admits any content; the loaded image must still match the
-    // file's PE headers (only the header pages of the mapping are read).
-    if(!image.view||(hash&&!HashEquals({static_cast<const std::byte*>(image.view),static_cast<size_t>(size.QuadPart)},hash)))return false;
+    if(!image.view)return false;
     IMAGE_DOS_HEADER diskDos{},loadedDos{};IMAGE_NT_HEADERS64 diskNt{},loadedNt{};
     if(!Read(image.view,0,diskDos)||diskDos.e_magic!=IMAGE_DOS_SIGNATURE||diskDos.e_lfanew<0
         ||static_cast<size_t>(diskDos.e_lfanew)>static_cast<size_t>(size.QuadPart)-sizeof(diskNt)
@@ -138,7 +175,7 @@ bool VerifiedRuntimeImage(HMODULE module,const wchar_t* path,const char* hash,si
         ||!Read(module,0,loadedDos)||loadedDos.e_magic!=diskDos.e_magic||loadedDos.e_lfanew!=diskDos.e_lfanew
         ||!Read(module,static_cast<size_t>(diskDos.e_lfanew),loadedNt)
         ||!SameRuntimeHeaders(diskNt,loadedNt,module))return false;
-    if(!expectedSdk)return true;
+    if(!minimumSdk)return true;
     const auto version=GetProcAddress(module,"D3D12SDKVersion");
     const auto versionAddress=reinterpret_cast<uintptr_t>(version),base=reinterpret_cast<uintptr_t>(module);
     MEMORY_BASIC_INFORMATION memory{};UINT sdkVersion{};
@@ -147,23 +184,37 @@ bool VerifiedRuntimeImage(HMODULE module,const wchar_t* path,const char* hash,si
         ||VirtualQuery(version,&memory,sizeof(memory))!=sizeof(memory)||memory.AllocationBase!=module
         ||memory.Type!=MEM_IMAGE||memory.State!=MEM_COMMIT
         ||(memory.Protect&(PAGE_GUARD|PAGE_NOACCESS|PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))
-        ||!Read(version,0,sdkVersion)||sdkVersion!=expectedSdk)return false;
+        ||!Read(version,0,sdkVersion)||sdkVersion<minimumSdk)return false;
+    if(sdkOut)*sdkOut=sdkVersion;
     return true;
 }
+// GitHub issue 217: Witcher 3 patch 5.02 (exe 5.0.17.31492, 27 Nov 2026) moved to Agility SDK 1.619.6 in D3D12_0\. A list of
+// known files admitted only the previous build, so the game's device was never resolved: universal hair was not admitted
+// and the game greyed out its PT hair option. The runtime is now admitted by what it is, whatever its build: D3D12Core.dll or
+// d3d12SDKLayers.dll signed by Microsoft, exporting an Agility SDK version, whose loaded image matches its file. A directory,
+// name or version alone still never admits another DLL or a proxy.
+constexpr UINT kMinimumAgilitySdk=600;              // Agility SDK 1.600 is the first
+constexpr size_t kAgilityImageLimit=64*1024*1024;
+std::array<HMODULE,2> rejectedAgility{};            // checked once: the signature check is not repeated per call
 bool VerifiedAgilityRuntime(HMODULE module,const wchar_t* path,const wchar_t* leaf) {
-    size_t profile{};const char* hash{};
-    if(!_wcsicmp(leaf,L"d3d12core.dll")) {
-        profile=0;hash="681C72042ED1691A326C2AADFF47A1957ED998F649158312C155C1B2AB71F44C";
-    } else if(!_wcsicmp(leaf,L"d3d12sdklayers.dll")) {
-        profile=1;hash="591183CDF1EB175F2342B890CDDC651DBF08A8811DB0C1A84AB6EC4E94AB71BD";
-    } else return false;
+    size_t profile{};
+    if(!_wcsicmp(leaf,L"d3d12core.dll"))profile=0;
+    else if(!_wcsicmp(leaf,L"d3d12sdklayers.dll"))profile=1;
+    else return false;
     if(verifiedAgility[profile]==module)return true;
-    if(verifiedAgility[profile])return false;
-    // The first DOTS profile is the game's verified Microsoft Agility SDK 619.
-    // A directory/name/version alone does not admit another DLL or a proxy.
-    if(!VerifiedRuntimeImage(module,path,hash,16*1024*1024,619))return false;
+    if(verifiedAgility[profile]||rejectedAgility[profile]==module)return false;
+    UINT sdk{};
+    if(!VerifiedRuntimeImage(module,path,true,kAgilityImageLimit,kMinimumAgilitySdk,&sdk)) {
+        rejectedAgility[profile]=module;
+        wchar_t message[512]{};
+        swprintf_s(message,L"WITCHER_DOTS native_runtime=rejected (not Microsoft-signed, no Agility SDK version, or the loaded "
+            L"image differs from its file) module=%s",path);
+        single_module::Log(message);
+        return false;
+    }
     verifiedAgility[profile]=module;
-    wchar_t message[512]{};swprintf_s(message,L"WITCHER_DOTS native_runtime=verified_agility sdk=619 module=%s",path);
+    wchar_t message[512]{};
+    swprintf_s(message,L"WITCHER_DOTS native_runtime=verified_agility signer=Microsoft sdk=%u module=%s",sdk,path);
     single_module::Log(message);
     return true;
 }
@@ -250,7 +301,7 @@ bool PrivateListCallable(HMODULE owner) {
         else if(_wcsnicmp(path,directory.c_str(),directory.size())||wcschr(path+directory.size(),L'\\'))failure="not in the adapter's registered driver package";
         else if(!DriverFileVersion(path,version))failure="file version unavailable";
         else if(version<kMinimumDriverFile)failure="older than 617.14";
-        else if(!VerifiedRuntimeImage(owner,path,nullptr,512*1024*1024,0))failure="loaded image differs from its file";
+        else if(!VerifiedRuntimeImage(owner,path,false,512*1024*1024,0))failure="loaded image differs from its file";
     } catch(...) {failure="identity check failed";}
     if(failure) {
         static std::atomic_flag logged=ATOMIC_FLAG_INIT;
@@ -1212,6 +1263,17 @@ bool InstrumentList(ListState& state,void** before) {
 }
 std::atomic<bool> listCapacityLogged{};
 std::atomic<uint32_t> listReleaseLogs{};
+std::atomic<uint32_t> destroyedListLogs{};
+// GitHub issue 208 (Witcher 3 5.01c, Streamline 2.14.1): after the game turned frame generation off and on, a tracked
+// list's object had already been freed and reused (its table pointer read 0x45), so the sweep's AddRef faulted. Another
+// layer had released the reference this runtime holds. Such a list is no longer a COM object: its table no longer
+// starts with the QueryInterface recorded when it was tracked. It is dropped without a call through it.
+bool ListObjectIntact(const ListState& s) noexcept {
+    void** table{};void* identity{};
+    if(!s.keep||!ReadFast(s.keep.Get(),0,table)||!table||!ReadFast(table,0,identity)||!identity)return false;
+    // A list whose table was never remembered (instrumentation failed) has no recorded identity to compare.
+    return !s.identityMethods[0]||identity==s.identityMethods[0];
+}
 // Caller holds C().lock. A tracked list the game destroyed (this runtime holds
 // its only reference) can no longer be recorded or submitted: its leases are
 // detached as on Reset (a submitted recording keeps its buffers until its
@@ -1222,9 +1284,17 @@ void TakeReleasedLists(std::vector<std::unique_ptr<ListState>>& released) {
     auto& ctx=C();
     for(auto it=ctx.lists.begin();it!=ctx.lists.end();) {
         auto& s=*it->second;
-        s.keep->AddRef();
-        if(s.keep->Release()!=1) {++it;continue;}
-        for(auto& lease:ctx.leases)if(lease.list==s.keep.Get()) {
+        auto* const object=s.keep.Get();
+        if(!ListObjectIntact(s)) {
+            // Its reference is gone with the object: never released again (the state's destructor sees no list).
+            s.keep.Detach();
+            if(destroyedListLogs.fetch_add(1,std::memory_order_relaxed)<8)
+                single_module::Log(L"WITCHER_DOTS a tracked command list was destroyed by another layer; dropped without releasing it");
+        } else {
+            s.keep->AddRef();
+            if(s.keep->Release()!=1) {++it;continue;}
+        }
+        for(auto& lease:ctx.leases)if(lease.list==object) {
             lease.list=nullptr;
             if(Available(lease)) {lease.positions.Reset();lease.indices.Reset();lease.blas.Reset();lease.scratch.Reset();}
         }

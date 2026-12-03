@@ -8,39 +8,33 @@ plugin, for both DLSS MFG and XeMFG. Use a current OptiScaler 10 build; the
 
 ## Which OptiScaler build
 
-MFG Unlocker V1.7.2 pairs with our OptiScaler build,
-[OptiScaler for MFG Unlocker V1.7.2](https://github.com/dashdogy/OptiScaler/releases/tag/mfgunlocker-v1.7.2) (dashdogy/OptiScaler).
-Install OptiScaler as usual from its nightly-20261122, then replace
-`OptiScaler.dll` with the one from that release, keeping the name it was
-installed under. Stock OptiScaler does not have these yet, until they are
-upstreamed:
+MFG Unlocker V1.7.3 works with a current upstream OptiScaler 10 nightly,
+nightly-20261122 or newer: DLSS MFG, XeMFG, and
+[XeMFG as OptiScaler's DLSS Frame Generation](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation),
+which is also how XeMFG runs in Vulkan games now. The **MFG Unlocker** tab in
+OptiScaler's menu (OptiScaler's plugin tabs) needs a nightly from 4 November
+2026 on.
 
-- [XeMFG as OptiScaler's DLSS Frame Generation](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation)
-  (`FGNvngxReplacement = MFGUnlocker`): MFG Unlocker registers its provider
-  through OptiScaler's plugin API, and Dynamic MFG works with the `DLSSG`
-  output.
-- `FGOutput = XeFG` in Vulkan games, with any `FGInput` (`Upscaler` or
-  `DLSSG`): XeMFG in Vulkan games needs this build.
-- `FGOutput = XeFG` in DirectX 12 games: OptiScaler's menu and FPS overlay
-  no longer hold the game in Present.
-- `FGInput = FSRFG` or `FSRFG30` (the game's own FSR Frame Generation): XeFG
-  leaves the swap chain to it, and the game's UI still shows while frame
-  generation is off (Modern Warfare 4).
-- Fixes for the `DLSSG` output: the FPS limit counts generated frames
-  (Crimson Desert), and two kinds of game keep their own Streamline plugins
-  instead of OptiScaler's newer ones: games whose Streamline refuses newer
-  plugins (Modern Warfare 4 lost DLSS) and games whose older Streamline
-  interposer cannot hook them (Like a Dragon: Pirate Yakuza in Hawaii crashed).
+Our OptiScaler build is optional:
+[OptiScaler for MFG Unlocker V1.7.2](https://github.com/dashdogy/OptiScaler/releases/tag/mfgunlocker-v1.7.2) (dashdogy/OptiScaler),
+unchanged for V1.7.3. Install OptiScaler as usual from its nightly-20261122,
+then replace `OptiScaler.dll` with the one from that release, keeping the name
+it was installed under. It adds what stock OptiScaler does not have yet:
+
+- Dynamic MFG with the `DLSSG` output, including
+  [XeMFG as OptiScaler's DLSS Frame Generation](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation),
+  and its **Use as FPS limit** option.
+- Games keep their own Streamline plugins instead of OptiScaler's newer ones
+  where their Streamline refuses newer plugins (Modern Warfare 4 lost DLSS) or
+  their older Streamline interposer cannot hook them (Like a Dragon: Pirate
+  Yakuza in Hawaii crashed).
 - Crash fixes for Assassin's Creed Mirage, World War Z on Vulkan, Dead Space
   on exit, Marvel's Spider-Man: Miles Morales after a GPU hang, and Metro 2033
   Redux and Metro: Last Light Redux. Red Dead Redemption 2 keeps DLSS Frame
   Generation on Vulkan, and Crimson Desert on AMD turns XeFG off instead of
   crashing while RTSS runs.
-
-DLSS MFG through OptiScaler, and XeMFG in DirectX 12 games with the
-`Upscaler` input, also work with a current upstream OptiScaler 10 build. The
-**MFG Unlocker** tab in OptiScaler's menu (OptiScaler's plugin tabs) needs our
-build or an upstream nightly from 4 November 2026 on.
+- `FGOutput = XeFG` in Vulkan games. This is deprecated and will be removed:
+  in Vulkan games, run XeMFG as OptiScaler's DLSS Frame Generation instead.
 
 ## Install as a plugin
 

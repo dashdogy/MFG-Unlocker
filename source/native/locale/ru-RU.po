@@ -1,0 +1,1907 @@
+# MFG Unlocker menu, Russian.
+# Segoe UI draws Cyrillic, so no extra font is listed.
+msgid ""
+msgstr ""
+"Project-Id-Version: MFG Unlocker\n"
+"Language: ru_RU\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"X-MFG-Native-Name: Русский\n"
+"X-MFG-English-Name: Russian\n"
+"X-MFG-Match: ru\n"
+
+msgid "Auto (%s)"
+msgstr "Авто (%s)"
+
+msgid "Menu language"
+msgstr "Язык меню"
+
+msgid "DLSS 5 Off"
+msgstr "DLSS 5 откл."
+
+msgid "DLSS 5 On"
+msgstr "DLSS 5 вкл."
+
+msgid "Pin"
+msgstr "Закрепить"
+
+msgid ""
+"Keeps this panel on screen, see-through and click-through.\n"
+"%s brings the menu back."
+msgstr ""
+"Закрепляет эту панель на экране: она станет прозрачной и не кликабельной.\n"
+"Нажмите %s, чтобы вернуть меню."
+
+msgid "Pinned  |  %s brings the menu back"
+msgstr "Закреплено  |  %s вернёт меню"
+
+msgid "Menu key: %s"
+msgstr "Клавиша меню: %s"
+
+msgid "Shared with OptiScaler's menu"
+msgstr "Общая с меню OptiScaler"
+
+msgid "Press a key... Esc cancels"
+msgstr "Нажмите клавишу... Esc — отмена"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Change key"
+msgstr "Изменить клавишу"
+
+msgid "The new shortcut works for this session, but could not be saved."
+msgstr "Новая клавиша действует только в этом сеансе, сохранение не удалось."
+
+msgid "The language works for this session, but could not be saved."
+msgstr "Язык действует только в этом сеансе, сохранение не удалось."
+
+msgid "MFG Unlocker  |  %s opens the menu"
+msgstr "MFG Unlocker  |  %s открывает меню"
+
+msgid ""
+"Shows the real and DLSS frame rates in the top-left corner\n"
+"while the menu is closed. Saved for the next launch."
+msgstr ""
+"Показывает реальный FPS и FPS с DLSS-G в левом верхнем углу,\n"
+"когда меню закрыто. Сохраняется между запусками игры."
+
+msgid ""
+"Shows the PC latency in the top-left corner\n"
+"while the menu is closed. Saved for the next launch."
+msgstr ""
+"Показывает задержку ПК в левом верхнем углу,\n"
+"когда меню закрыто. Сохраняется для следующих запусков игры."
+
+msgid "Latency"
+msgstr "Задержка"
+
+msgid "%.1f ms, 1%% high %.1f ms"
+msgstr "%.1f мс, худшие 1%% %.1f мс"
+
+msgid ""
+"PC latency: from the game starting a frame (its Reflex simulation start)\n"
+"to the first frame showing it reaching the screen."
+msgstr ""
+"Задержка ПК: от начала кадра в игре (начало симуляции Reflex)\n"
+"до появления на экране первого кадра, который его показывает."
+
+msgid "Game %.1f ms, frame generation %.1f ms, display %.1f ms."
+msgstr "Игра %.1f мс, генерация кадров %.1f мс, вывод %.1f мс."
+
+msgid "The real frame reaches the screen after %.1f ms."
+msgstr "Реальный кадр появляется на экране через %.1f мс."
+
+msgid "Mouse and monitor delay are not included."
+msgstr "Задержка мыши и монитора не учтена."
+
+msgid "Unavailable"
+msgstr "Недоступно"
+
+msgid "the game sends no Reflex markers"
+msgstr "игра не отправляет маркеры Reflex"
+
+msgid "no frames to time on this route"
+msgstr "на этом маршруте нет кадров для измерения"
+
+msgid "Windows reports no flip times here"
+msgstr "Windows не сообщает здесь времени вывода кадров"
+
+msgid "Measuring..."
+msgstr "Измерение..."
+
+msgid "Game / driver default"
+msgstr "Игра / драйвер (по умолчанию)"
+
+msgid "Preset C (performance)"
+msgstr "Пресет C (производительность)"
+
+msgid ""
+"The DLSS frame generation model preset.\n"
+"Preset C is NVIDIA's lighter Frame Generation mode. It needs DLSS-G 310.9.16 or newer,\n"
+"from the NVIDIA app's DLSS override; other providers keep the game / driver preset.\n"
+"A change made while frame generation runs restarts it once, with a short pause;\n"
+"some older DLSS-G versions apply it after a game restart."
+msgstr ""
+"Пресет модели генерации кадров DLSS.\n"
+"Пресет C — облегчённый режим генерации кадров от NVIDIA. Ему нужен DLSS-G 310.9.16 или новее\n"
+"из DLSS Override в NVIDIA app; с другими провайдерами действует пресет игры / драйвера.\n"
+"Изменение во время работы генерации кадров, один раз перезапускает генерацию с короткой паузой;\n"
+"в некоторых более старых версиях DLSS-G, генерация применится после перезапуска игры."
+
+msgid "Preset %s is saved. It applies the next time frame generation starts, or after a game restart."
+msgstr "Пресет %s сохранён. Он применится при следующем запуске генерации кадров или после перезапуска игры."
+
+msgid "The game / driver preset is saved. It applies the next time frame generation starts, or after a game restart."
+msgstr "Пресет игры / драйвера сохранён. Он применится при следующем запуске генерации кадров или после перезапуска игры."
+
+msgid "Restarting frame generation with the new preset..."
+msgstr "Перезапуск генерации кадров с новым пресетом..."
+
+msgid "The game / driver preset is saved. Restart the game to use it."
+msgstr "Пресет игры / драйвера сохранён. Перезапустите игру, чтобы его применить."
+
+msgid "Preset %s is saved. Restart the game to use it."
+msgstr "Пресет %s сохранён. Перезапустите игру, чтобы его применить."
+
+msgid "DLSS-G preset"
+msgstr "Пресет DLSS-G"
+
+msgid "Original"
+msgstr "Встроенный"
+
+msgid "observed"
+msgstr "обнаружено"
+
+msgid "waiting for the provider"
+msgstr "ожидание провайдера"
+
+msgid "Preset %s"
+msgstr "Пресет %s"
+
+msgid "Game / driver"
+msgstr "Игра / драйвер"
+
+msgid "managed by the game or driver"
+msgstr "управляет игра или драйвер"
+
+msgid "needs DLSS-G 310.9.16; game / driver in use"
+msgstr "нужен DLSS-G 310.9.16; используется пресет игры / драйвера"
+
+msgid "override supplied"
+msgstr "переопределение применено"
+
+msgid "override unavailable"
+msgstr "переопределение недоступно"
+
+msgid "This DLSS-G provider supports its original preset only. Preset B stays saved for providers that support it."
+msgstr "Этот провайдер DLSS-G поддерживает только свой встроенный пресет. Пресет B остаётся сохранённым для совместимых провайдеров."
+
+msgid "This DLSS-G provider supports its original preset only."
+msgstr "Этот провайдер DLSS-G поддерживает только свой встроенный пресет."
+
+msgid "Preset C needs DLSS-G 310.9.16 or newer (NVIDIA app). This game's frame generation keeps the game / driver preset."
+msgstr "Пресету C нужен DLSS-G 310.9.16 или новее (из NVIDIA app). В этой игре генерация кадров и дальше использует пресет игры / драйвера."
+
+msgid "The preset selection could not be saved."
+msgstr "Не удалось сохранить выбранный пресет."
+
+msgid "Original preset"
+msgstr "Встроенный пресет"
+
+msgid "Performance"
+msgstr "Производительность"
+
+msgid "Balanced"
+msgstr "Сбалансированный"
+
+msgid "Quality"
+msgstr "Качество"
+
+msgid "Ultra Performance"
+msgstr "Ультрапроизводительность"
+
+msgid "Ultra Quality"
+msgstr "Ультракачество"
+
+msgid "DLSS RR"
+msgstr "DLSS RR"
+
+msgid "DLSS SR"
+msgstr "DLSS SR"
+
+msgid "RR preset"
+msgstr "Пресет RR"
+
+msgid "SR preset"
+msgstr "Пресет SR"
+
+msgid "Running"
+msgstr "Работает"
+
+msgid "Idle"
+msgstr "Неактивно"
+
+msgid "not evaluated in the last second"
+msgstr "не работал последнюю секунду"
+
+msgid "Not detected"
+msgstr "Не обнаружено"
+
+msgid "waiting for the game to create DLSS"
+msgstr "ожидание, пока игра создаст DLSS"
+
+msgid "NVIDIA app override: latest"
+msgstr "переопределение в приложении NVIDIA: новейшая версия"
+
+msgid "NVIDIA app override: %s"
+msgstr "переопределение в приложении NVIDIA: %s"
+
+msgid "sent as the game's preset hint"
+msgstr "передано как подсказка пресета от игры"
+
+msgid "game hint: %s"
+msgstr "подсказка игры: %s"
+
+msgid "DLSS default for this mode"
+msgstr "по умолчанию для DLSS в этом режиме"
+
+msgid ""
+"The DLSS Ray Reconstruction model preset.\n"
+"D is NVIDIA's transformer model; E is the newer transformer model, which games with a\n"
+"depth-of-field guide need. F is NVIDIA's second-generation model (RR2) and needs driver 580\n"
+"or newer; DLSS versions without a preset use their default.\n"
+"A change applies at once while DLSS runs. A preset selected when the game starts also\n"
+"replaces an NVIDIA app preset override for that session."
+msgstr ""
+"Пресет модели DLSS Ray Reconstruction.\n"
+"D — трансформерная модель NVIDIA.\n"
+"E — более новая трансформерная модель, нужная играм с подсказкой глубины резкости.\n"
+"F — модель NVIDIA второго поколения (RR2), требует драйвера 580 или новее.\n"
+"Версии DLSS без этих пресетов используют свой по умолчанию.\n"
+"Изменение применяется сразу, пока DLSS работает.\n"
+"Пресет, выбранный при запуске игры, также заменяет переопределение пресета в приложении NVIDIA на этот сеанс."
+
+msgid ""
+"The DLSS Super Resolution model preset.\n"
+"K is NVIDIA's transformer model with the best image quality; J is similar with a little\n"
+"less ghosting and more flicker. L and M are the newer transformer presets NVIDIA uses for\n"
+"Ultra Performance and Performance; DLSS versions without them use their default.\n"
+"A change applies at once while DLSS runs. A preset selected when the game starts also\n"
+"replaces an NVIDIA app preset override for that session."
+msgstr ""
+"Пресет модели DLSS Super Resolution.\n"
+"K — трансформерная модель NVIDIA с лучшим качеством изображения.\n"
+"J — похожая модель: чуть меньше шлейфов (ghosting) и больше мерцания.\n"
+"L — более новый трансформерный пресет, который NVIDIA использует для режима «Ультрапроизводительность».\n"
+"M — более новый трансформерный пресет, который NVIDIA использует для режима «Производительность».\n"
+"Версии DLSS без этих пресетов используют свой по умолчанию.\n"
+"Изменение применяется сразу, пока DLSS работает.\n"
+"Пресет, выбранный при запуске игры, также заменяет переопределение пресета в приложении NVIDIA на этот сеанс."
+
+msgid "The DLSS RR preset could not be saved."
+msgstr "Не удалось сохранить пресет DLSS RR."
+
+msgid "The DLSS SR preset could not be saved."
+msgstr "Не удалось сохранить пресет DLSS SR."
+
+msgid "The NVIDIA app's DLSS preset override is active in this game session. Restart the game with a preset selected here to switch presets live."
+msgstr "В этом сеансе игры действует переопределение пресета DLSS из приложения NVIDIA. Перезапустите игру с пресетом, выбранным здесь, чтобы переключать пресеты во время игры."
+
+msgid "The NVIDIA app's DLSS preset override is replaced in this session. It applies again after a restart with Game / driver selected."
+msgstr "Переопределение пресета DLSS из приложения NVIDIA заменено в этом сеансе. Оно снова будет действовать после перезапуска с выбранным вариантом «Игра / Драйвер»."
+
+msgid "The NVIDIA app's DLSS preset override could not be checked in this session. If one is set, it takes priority."
+msgstr "Не удалось проверить переопределение пресета DLSS в приложении NVIDIA в этом сеансе. Если оно задано, оно имеет приоритет."
+
+msgid "This game's DLSS cannot change its preset while running. The preset applies the next time the game starts DLSS (change the DLSS quality mode or restart the game)."
+msgstr "DLSS этой игры не может сменить пресет во время работы. Пресет применится, когда игра в следующий раз запустит DLSS (смените режим качества DLSS или перезапустите игру)."
+
+msgid "DLSS refused the new preset; the previous one stays in use."
+msgstr "DLSS отклонил новый пресет; используется предыдущий."
+
+msgid "Waiting to release the previous DLSS preset..."
+msgstr "Ожидание освобождения предыдущего пресета DLSS…"
+
+msgid "Switching DLSS Ray Reconstruction to the new preset..."
+msgstr "Переключение DLSS Ray Reconstruction на новый пресет…"
+
+msgid "Switching DLSS Super Resolution to the new preset..."
+msgstr "Переключение DLSS Super Resolution на новый пресет…"
+
+msgid "Same as Structure"
+msgstr "Как Структура"
+
+msgid "Mask"
+msgstr "Маска"
+
+msgid "Detects skin and faces so that Faces & skin applies to them."
+msgstr "Обнаруживает кожу и лица, чтобы к ним применялся параметр «Лица и кожа»."
+
+msgid "Not set"
+msgstr "Не задано"
+
+msgid "Clear"
+msgstr "Очистить"
+
+msgid "Off"
+msgstr "Откл."
+
+msgid "Provider not found"
+msgstr "Провайдер не найден"
+
+msgid "GPU or provider unsupported"
+msgstr "GPU или провайдер не поддерживается"
+
+msgid "Driver update required"
+msgstr "Требуется обновление драйвера"
+
+msgid "Provider failed"
+msgstr "Ошибка провайдера"
+
+msgid "Provider already in use"
+msgstr "Провайдер уже используется"
+
+msgid "DLSS inputs unavailable"
+msgstr "Входные данные DLSS недоступны"
+
+msgid "Hook method unavailable"
+msgstr "Способ подключения недоступен"
+
+msgid "Waiting for DLSS"
+msgstr "Ожидание DLSS"
+
+msgid "This game evaluates DLSS on a deferred DirectX 11 context. DLSS 5 needs the immediate context, so it leaves the frame as is."
+msgstr "Эта игра выполняет DLSS в отложенном контексте DirectX 11. Для DLSS 5 нужен непосредственный контекст, поэтому кадр остаётся без изменений."
+
+msgid "DLSS 5 on DirectX 11 needs shared fences (Windows 10 version 1703 or later and a current driver). It leaves the frame as is."
+msgstr "DLSS 5 в DirectX 11 требует общих fence-объектов (Windows 10 версии 1703 или новее и актуального драйвера). Кадр остаётся без изменений."
+
+msgid "DLSS 5 could not create its DirectX 12 device for this DirectX 11 game; the log names the reason."
+msgstr "DLSS 5 не удалось создать собственное устройство DirectX 12 для этой игры на DirectX 11; причина указана в журнале."
+
+msgid "DLSS 5 could not share textures between this DirectX 11 game and its DirectX 12 device; the log names the reason."
+msgstr "DLSS 5 не удалось совместно использовать текстуры между этой игрой на DirectX 11 и собственным устройством DirectX 12; причина указана в журнале."
+
+msgid "DLSS 5 cannot attach to this game's DirectX 11 DLSS: MFG Unlocker did not see it being created (it came before the hook, or another hook covers NVIDIA's entries). The log names the reason."
+msgstr "DLSS 5 не может подключиться к DLSS этой игры на DirectX 11: MFG Unlocker не видел его создания (оно произошло до подключения или другое подключение перекрывает точки входа NVIDIA). Причина указана в журнале."
+
+msgid ""
+"Auto processes the DLSS output after reconstruction; Resolution Scale Auto keeps its cost in check.\n"
+"Before upscaling processes the DLSS input at render resolution, before DLSS SR, DLAA or Ray Reconstruction.\n"
+"After upscaling processes the DLSS output after reconstruction.\n"
+"Present processes the final image, game UI included, before presentation and frame generation."
+msgstr ""
+"Авто — обрабатывает выход DLSS после реконструкции; автоматический масштаб разрешения сдерживает нагрузку от DLSS 5.\n"
+"До масштабирования — обрабатывает вход DLSS в разрешении рендеринга, до DLSS SR, DLAA или Ray Reconstruction.\n"
+"После масштабирования — обрабатывает выход DLSS после реконструкции.\n"
+"Вывод — обрабатывает финальное изображение вместе с UI игры перед показом и генерацией кадров."
+
+msgid ""
+"Subtle, Balanced and Strong set Intensity, Style, Structure, Tone and Faces & skin together.\n"
+"Balanced is the provider's own default, Subtle halves its change and Strong goes further.\n"
+"Pass Count under Advanced strengthens any look further, at extra GPU cost.\n"
+"Your saved presets are listed below them. Each loads its look, Hook Method and every other setting; Compare and Debug view stay as they are.\n"
+"Loading a saved preset turns DLSS 5 on. Delete removes the saved preset shown."
+msgstr ""
+"Лёгкий, Сбалансированный и Сильный задают вместе Интенсивность, Стиль, Структуру, Тон и «Лица и кожу».\n"
+"Сбалансированный — собственное значение провайдера по умолчанию, Лёгкий вдвое уменьшает его эффект, а Сильный идёт дальше.\n"
+"Количество проходов в разделе «Дополнительно» ещё больше усиливает любой вид ценой дополнительной нагрузки на GPU.\n"
+"Ваши сохранённые пресеты идут ниже. Каждый загружает свой вид, способ подключения и все остальные настройки; сравнение и режим отладки не меняются.\n"
+"Загрузка сохранённого пресета включает DLSS 5. «Удалить» убирает показанный сохранённый пресет."
+
+msgid ""
+"How the network draws its look. All three cost the same.\n"
+"Neutral changes the game's image the least.\n"
+"Rich keeps skin warm and colourful, and deepens bright areas such as sky.\n"
+"Soft gives a flatter, softer image."
+msgstr ""
+"Как сеть рисует свой вид. Все три нагружают одинаково.\n"
+"Нейтральный — меньше всего меняет изображение игры.\n"
+"Насыщенный — сохраняет кожу тёплой и насыщенной и углубляет светлые участки, например небо.\n"
+"Мягкий — даёт более плоское, мягкое изображение."
+
+msgid ""
+"Which of the provider's two networks runs.\n"
+"Default lets the provider choose: DLSS 5 310.9.16 runs Fast.\n"
+"Quality is the larger network: stronger changes and a little more fine detail, at about 1.7x the GPU time.\n"
+"Fast is the smaller network."
+msgstr ""
+"Какая из двух сетей провайдера работает.\n"
+"«По умолчанию» — даёт провайдеру выбрать: с DLSS 5 310.9.16 провайдер запускает «Быструю».\n"
+"«Качество» — большая сеть: более сильные изменения и чуть больше мелких деталей, но примерно в 1,7 раза больше времени GPU.\n"
+"«Быстрая» — меньшая сеть."
+
+msgid "Off while Character Mask is off."
+msgstr "Не действует, пока отключена маска персонажей."
+
+msgid ""
+"Structure enhancement on detected skin and faces.\n"
+"Same as Structure takes the Structure strength, the provider's own default."
+msgstr ""
+"Усиление структуры на обнаруженной коже и лицах.\n"
+"«Как Структура» берёт интенсивность структуры — собственное значение провайдера по умолчанию."
+
+msgid ""
+"Share of the hook method's resolution that the network processes.\n"
+"100 is native, lower is faster, up to 200 supersamples. Values below 25 use 25.\n"
+"Auto lowers it when DLSS 5 takes more than about a third of each rendered frame, not below 75, and raises it again with headroom, never above the slider."
+msgstr ""
+"Доля разрешения текущего способа подключения, которую обрабатывает сеть.\n"
+"100 — нативное, меньше — быстрее, до 200 — суперсэмплинг, ниже 25 считаются равными 25.\n"
+"Авто снижает его, если DLSS 5 занимает больше примерно трети каждого отрендеренного кадра (но не ниже 75), и снова поднимает при появлении запаса, не выше значения ползунка."
+
+msgid "Half rate is not available on Vulkan or with the Present hook method yet."
+msgstr "Половинная частота пока недоступна в Vulkan или со способом подключения «Вывод»."
+
+msgid ""
+"Runs the network on every other frame. The frames between apply its last look to their own image, so moving and animated surfaces keep it without trails.\n"
+"About half the GPU cost. Fine detail follows the game's motion vectors where a surface only moved."
+msgstr ""
+"Запускает нейросеть через кадр. Промежуточные кадры применяют последний вид сети к своему изображению, поэтому движущиеся и анимированные поверхности сохраняют его без шлейфов.\n"
+"Примерно половина нагрузки на GPU. Мелкие детали следуют за векторами движения игры там, где поверхность только сместилась."
+
+msgid "Save"
+msgstr "Сохранить"
+
+msgid "Share"
+msgstr "Поделиться"
+
+msgid "%s (changed)"
+msgstr "%s (изменено)"
+
+msgid "Custom"
+msgstr "Свой"
+
+msgid "Preset %u"
+msgstr "Пресет %u"
+
+msgid "Imported preset"
+msgstr "Импортированный пресет"
+
+msgid "Saved \"%s\"."
+msgstr "Сохранено «%s»."
+
+msgid "Deleted \"%s\"."
+msgstr "Удалено «%s»."
+
+msgid "Imported \"%s\"."
+msgstr "Импортировано «%s»."
+
+msgid "Copied the preset code to the clipboard."
+msgstr "Код пресета скопирован в буфер обмена."
+
+msgid "The clipboard is unavailable. The code is in the field to copy by hand."
+msgstr "Буфер обмена недоступен. Код в поле — скопируйте его вручную."
+
+msgid "No preset code found. Codes start with DLSS5-."
+msgstr "Код пресета не найден. Коды начинаются с DLSS5-."
+
+msgid "This preset code is damaged or incomplete. Copy it again in full."
+msgstr "Этот код пресета повреждён или неполон. Скопируйте его ещё раз полностью."
+
+msgid "This preset code needs a newer MFG Unlocker."
+msgstr "Для этого кода пресета нужна более новая версия MFG Unlocker."
+
+msgid "%u presets is the most. Delete one to save another."
+msgstr "Максимум пресетов: %u. Удалите один, чтобы сохранить другой."
+
+msgid "The presets file could not be read or written."
+msgstr "Не удалось прочитать или записать файл пресетов."
+
+msgid "Some settings in this code need a newer MFG Unlocker and were left out."
+msgstr "Некоторые настройки из этого кода требуют более новой версии MFG Unlocker и были пропущены."
+
+msgid ""
+"Saves the current DLSS 5 settings as a preset under this name; a preset with the same name is replaced.\n"
+"Presets are kept beside the game."
+msgstr ""
+"Сохраняет текущие настройки DLSS 5 как пресет под этим именем; пресет с таким же именем заменяется.\n"
+"Пресеты хранятся рядом с игрой."
+
+msgid ""
+"Export copies the current settings to the clipboard as a code starting with DLSS5-, to share with other players.\n"
+"Import applies a pasted code and saves it as a preset. With the field empty, Import reads the clipboard."
+msgstr ""
+"«Экспорт» — копирует текущие настройки в буфер обмена как код, начинающийся с DLSS5-, чтобы поделиться с другими игроками.\n"
+"«Импорт» — применяет вставленный код и сохраняет его как пресет. Если поле пустое, «Импорт» читает буфер обмена."
+
+msgid "Subtle"
+msgstr "Лёгкий"
+
+msgid "Strong"
+msgstr "Сильный"
+
+msgid "Presets"
+msgstr "Пресеты"
+
+msgid "Delete"
+msgstr "Удалить"
+
+msgid "Save as"
+msgstr "Сохранить как"
+
+msgid "Name"
+msgstr "Имя"
+
+msgid "Import"
+msgstr "Импорт"
+
+msgid "Export"
+msgstr "Экспорт"
+
+msgid "Paste a code"
+msgstr "Вставьте код"
+
+msgid "Look & passes"
+msgstr "Вид и проходы"
+
+msgid "Blend"
+msgstr "Смешивание"
+
+msgid "Scaling"
+msgstr "Масштабирование"
+
+msgid "HDR"
+msgstr "HDR"
+
+msgid "Provider"
+msgstr "Провайдер"
+
+msgid "%.0f%% of each rendered frame"
+msgstr "%.0f%% каждого отрендеренного кадра"
+
+msgid "%.1f ms"
+msgstr "%.1f мс"
+
+msgid "Half rate"
+msgstr "Половинная частота"
+
+msgid "DirectX 11 to DirectX 12"
+msgstr "Из DirectX 11 в DirectX 12"
+
+msgid "%ux%u, network %ux%u, passes: %u"
+msgstr "%ux%u, сеть %ux%u, проходов: %u"
+
+msgid "Direct provider"
+msgstr "Прямой провайдер"
+
+msgid "Native NGX"
+msgstr "Нативный NGX"
+
+msgid "Neural Rendering"
+msgstr "Нейронный рендеринг"
+
+msgid "Before upscaling (faster)"
+msgstr "До масштабирования (быстрее)"
+
+msgid "After upscaling"
+msgstr "После масштабирования"
+
+msgid "Present"
+msgstr "Вывод"
+
+msgid "Auto: %s"
+msgstr "Авто: %s"
+
+msgid "Hook Method"
+msgstr "Способ подключения"
+
+msgid "DLSS 5 settings could not be saved."
+msgstr "Не удалось сохранить настройки DLSS 5."
+
+msgid "Before upscaling and Present do not run on Vulkan yet. Choose Auto or After upscaling."
+msgstr "«До масштабирования» и «Вывод» пока не работают в Vulkan. Выберите «Авто» или «После масштабирования»."
+
+msgid "Present does not run on DirectX 11 yet. Choose Auto, Before upscaling or After upscaling."
+msgstr "«Вывод» пока не работает в DirectX 11. Выберите «Авто», «До масштабирования» или «После масштабирования»."
+
+msgid "This game's swapchain cannot use the Present hook method; the log names the reason. Before or after upscaling still work."
+msgstr "Цепочка обмена этой игры не поддерживает способ подключения «Вывод»; причина указана в журнале. Режимы «До масштабирования» и «После масштабирования» работают."
+
+msgid "Look"
+msgstr "Вид"
+
+msgid "Intensity"
+msgstr "Интенсивность"
+
+msgid "Strength of the whole neural rendering effect."
+msgstr "Общая сила нейронного рендеринга."
+
+msgid "Neutral"
+msgstr "Нейтральный"
+
+msgid "Rich"
+msgstr "Насыщенный"
+
+msgid "Soft"
+msgstr "Мягкий"
+
+msgid "Style"
+msgstr "Стиль"
+
+msgid "Faces & skin"
+msgstr "Лица и кожа"
+
+msgid "Resolution Scale"
+msgstr "Масштаб разрешения"
+
+msgid "Auto"
+msgstr "Авто"
+
+msgid "up to %.0f%%"
+msgstr "до %.0f%%"
+
+msgid "Motion tolerance"
+msgstr "Допуск движения"
+
+msgid ""
+"How much a surface may change between frames and still keep the carried fine detail.\n"
+"Strict carries it on fewer moving surfaces, which keep the rebuilt look; Loose carries more detail."
+msgstr ""
+"Насколько поверхность может измениться между кадрами и всё равно сохранить перенесённые мелкие детали.\n"
+"«Строгий» переносит их на меньшем числе движущихся поверхностей, которые сохраняют восстановленный вид; «Свободный» переносит больше деталей."
+
+msgid "Strict"
+msgstr "Строгий"
+
+msgid "Normal"
+msgstr "Обычный"
+
+msgid "Loose"
+msgstr "Свободный"
+
+msgid "Default"
+msgstr "По умолчанию"
+
+msgid "Fast"
+msgstr "Быстрая"
+
+msgid "Network"
+msgstr "Сеть"
+
+msgid "Compare"
+msgstr "Сравнение"
+
+msgid "Split view"
+msgstr "Разделённый вид"
+
+msgid "Swap sides"
+msgstr "Поменять стороны"
+
+msgid "Split position"
+msgstr "Положение разделения"
+
+msgid "Split view shows DLSS 5 on the left and the original on the right."
+msgstr "Разделённый вид показывает DLSS 5 слева, а оригинал — справа."
+
+msgid ""
+"Shows the original image left of the line and DLSS 5 to its right.\n"
+"Before upscaling draws no line, because the upscaler would treat it as part of the image."
+msgstr ""
+"Показывает исходное изображение слева от линии, а DLSS 5 — справа.\n"
+"В режиме «До масштабирования» линия не рисуется, потому что масштабировщик воспринял бы её как часть изображения."
+
+msgid "Hold to show original"
+msgstr "Удерживать для оригинала"
+
+msgid ""
+"While this key is held, the game shows its original image, so DLSS 5 can be compared in motion.\n"
+"DLSS 5 keeps running, so its GPU cost is unchanged, and the key still reaches the game."
+msgstr ""
+"Пока эта клавиша удерживается, игра показывает исходное изображение, так что DLSS 5 можно сравнить в движении.\n"
+"DLSS 5 продолжает работать, поэтому нагрузка на GPU не меняется, а клавиша по-прежнему доходит до игры."
+
+msgid "Network input"
+msgstr "Вход сети"
+
+msgid "Network output"
+msgstr "Выход сети"
+
+msgid "Change (x8)"
+msgstr "Изменение (x8)"
+
+msgid "Debug view"
+msgstr "Режим отладки"
+
+msgid ""
+"Shows what the network is given and returns, or where DLSS 5 changes the image (grey: unchanged; lighter or darker: changed).\n"
+"With Split view, on the DLSS 5 side only."
+msgstr ""
+"Показывает, что сеть получает и возвращает, или где DLSS 5 меняет изображение (серый: без изменений; светлее или темнее: изменено).\n"
+"С разделённым видом — только на стороне DLSS 5."
+
+msgid "Status"
+msgstr "Состояние"
+
+msgid "State"
+msgstr "Состояние"
+
+msgid "GPU cost"
+msgstr "Нагрузка на GPU"
+
+msgid "every other frame, when the network runs"
+msgstr "каждый второй кадр, при работе нейросети"
+
+msgid "%.1f of %.1f ms"
+msgstr "%.1f из %.1f мс"
+
+msgid "measuring"
+msgstr "измерение"
+
+msgid "Auto scale"
+msgstr "Авто-масштаб"
+
+msgid "Route"
+msgstr "Маршрут"
+
+msgid "Waiting for DLSS 5 GPU work to complete before applying settings."
+msgstr "Ожидание завершения работы DLSS 5 на GPU перед применением настроек."
+
+msgid "Auto Resolution Scale holds %.0f%%, its quality floor. DLSS 5 still costs more than its budget here, so the frame rate pays instead of detail."
+msgstr "Авто-масштаб разрешения держит %.0f%% — свой нижний порог качества. DLSS 5 здесь по-прежнему превышает свой бюджет, поэтому страдает частота кадров, а не детализация."
+
+msgid "Auto Resolution Scale runs at %.0f%% of up to %.0f%% to keep DLSS 5 within its budget, and rises again with headroom."
+msgstr "Авто-масштаб разрешения работает на %.0f%% из максимальных %.0f%%, чтобы удержать DLSS 5 в пределах бюджета, и снова растёт при запасе."
+
+msgid "Restart with other DLSS 5 add-ons disabled to give MFGUnlocker ownership of the provider."
+msgstr "Перезапустите игру, отключив другие дополнения DLSS 5, чтобы провайдером управлял MFGUnlocker."
+
+msgid "The Present stage does not run with XeMFG standalone. Choose Auto or an upscaling stage."
+msgstr "Этап «Вывод» не работает с автономным XeMFG. Выберите «Авто» или этап масштабирования."
+
+msgid "Advanced"
+msgstr "Дополнительно"
+
+msgid "Structure Intensity"
+msgstr "Интенсивность структуры"
+
+msgid ""
+"Local detail and structure enhancement.\n"
+"Above 1 goes past the provider's usual range."
+msgstr ""
+"Локальное усиление деталей и структуры.\n"
+"Выше 1 выходит за обычный диапазон провайдера."
+
+msgid "Tone Intensity"
+msgstr "Интенсивность тона"
+
+msgid ""
+"Local tone and contrast enhancement.\n"
+"Above 1 goes past the provider's usual range."
+msgstr ""
+"Локальное усиление тона и контраста.\n"
+"Выше 1 выходит за обычный диапазон провайдера."
+
+msgid "Pass Count"
+msgstr "Количество проходов"
+
+msgid "Runs the network several times in a row. Every pass is a separate feature and costs GPU time and memory."
+msgstr "Запускает сеть несколько раз подряд. Каждый проход — отдельная функция, которая требует времени GPU и памяти."
+
+msgid "Same as pass 1"
+msgstr "Как проход 1"
+
+msgid "Later passes"
+msgstr "Последующие проходы"
+
+msgid ""
+"Passes 2 and later refine the previous pass's output. Custom gives them their own Style and strengths.\n"
+"Tone adds up from pass to pass, so later passes usually want less of it."
+msgstr ""
+"Проходы 2 и далее дорабатывают выход предыдущего прохода. «Свой» даёт им собственный стиль и значения интенсивности.\n"
+"Тон накапливается от прохода к проходу, поэтому последующим проходам обычно нужно меньше тона."
+
+msgid "Later-pass settings apply when Pass Count is 2 or more."
+msgstr "Настройки последующих проходов действуют, когда проходов 2 или больше."
+
+msgid "Blend strength"
+msgstr "Сила смешивания"
+
+msgid "Scales DLSS 5's change: 0 keeps the game's image, 1 is DLSS 5's result, above 1 exaggerates it."
+msgstr "Масштабирует изменение DLSS 5: 0 оставляет изображение игры, 1 — результат DLSS 5, выше 1 его усиливает."
+
+msgid "Color strength"
+msgstr "Сила цвета"
+
+msgid "0 keeps the game's colors and takes only DLSS 5's lighting and detail. 1 is DLSS 5's color; above 1 strengthens its color change."
+msgstr "0 оставляет цвета игры и берёт от DLSS 5 только освещение и детали. 1 — цвет DLSS 5; выше 1 усиливает его изменение цвета."
+
+msgid "Highlight guard"
+msgstr "Защита светлых участков"
+
+msgid "Brightening limit"
+msgstr "Предел осветления"
+
+msgid "Limits how far DLSS 5 may brighten a pixel, as a multiple of its original brightness, so lights do not turn into bright speckles."
+msgstr "Ограничивает, во сколько раз DLSS 5 может осветлить пиксель относительно его исходной яркости, чтобы огни не превращались в яркие точки."
+
+msgid "Dark halo reduction"
+msgstr "Уменьшение тёмных ореолов"
+
+msgid "Removes thin dark outlines DLSS 5 adds beside bright edges and keeps its broad lighting change. Can lighten real shadow edges."
+msgstr "Убирает тонкие тёмные обводки, которые DLSS 5 добавляет у светлых краёв, и сохраняет общее изменение освещения. Может осветлить настоящие края теней."
+
+msgid "Bright halo reduction"
+msgstr "Уменьшение светлых ореолов"
+
+msgid "Removes thin bright outlines DLSS 5 adds beside dark edges."
+msgstr "Убирает тонкие светлые обводки, которые DLSS 5 добавляет у тёмных краёв."
+
+msgid "Halo radius"
+msgstr "Радиус ореола"
+
+msgid "How far from each pixel to look for the edge, in network pixels."
+msgstr "Как далеко от каждого пикселя искать край, в пикселях сети."
+
+msgid "Signed PQ"
+msgstr "PQ со знаком"
+
+msgid "Linear"
+msgstr "Линейный"
+
+msgid "Scaling Domain"
+msgstr "Домен масштабирования"
+
+msgid "Signal space used for downsampling and upsampling."
+msgstr "Пространство сигнала для уменьшения и увеличения."
+
+msgid "Area"
+msgstr "Площадь"
+
+msgid "Bilinear"
+msgstr "Билинейный"
+
+msgid "Nearest"
+msgstr "Ближайший"
+
+msgid "Downsample Filter"
+msgstr "Фильтр уменьшения"
+
+msgid "Bicubic"
+msgstr "Бикубический"
+
+msgid "Edge-aware"
+msgstr "С учётом краёв"
+
+msgid "Upsample Filter"
+msgstr "Фильтр увеличения"
+
+msgid "Resolution Scale below 100: how the network's change is enlarged. Edge-aware keeps it from bleeding across edges."
+msgstr "Масштаб разрешения ниже 100: как увеличивается изменение сети. «С учётом краёв» не даёт ему переходить через края."
+
+msgid "Supersampling Filter"
+msgstr "Фильтр суперсэмплинга"
+
+msgid "Resolution Scale above 100: how the network's larger image comes back to the game's size. Area averages every pixel it covers, without aliasing."
+msgstr "Масштаб разрешения выше 100: как большее изображение сети возвращается к размеру игры. «Площадь» усредняет все пиксели, которые охватывает, без алиасинга."
+
+msgid "RGB residual"
+msgstr "Остаток RGB"
+
+msgid "Processed image"
+msgstr "Обработанное изображение"
+
+msgid "Scale Reconstruction"
+msgstr "Реконструкция масштаба"
+
+msgid ""
+"RGB residual adds the network's change to the full-resolution image.\n"
+"Processed image uses the upscaled network output directly."
+msgstr ""
+"Остаток RGB добавляет изменение сети к изображению полного разрешения.\n"
+"Обработанное изображение напрямую использует увеличенный выход сети."
+
+msgid "Linear BT.709"
+msgstr "Линейный BT.709"
+
+msgid "Encoding"
+msgstr "Кодировка"
+
+msgid ""
+"Auto treats the DLSS input and output as linear BT.709 and follows the swapchain format and color space at Present.\n"
+"Other choices override the encoding of the processed image."
+msgstr ""
+"Авто считает вход и выход DLSS линейными BT.709, а в режиме «Вывод» берёт формат и цветовое пространство цепочки обмена.\n"
+"Другие варианты переопределяют кодировку обработанного изображения."
+
+msgid "PQ SDR"
+msgstr "PQ SDR"
+
+msgid "Linear SDR"
+msgstr "Линейный SDR"
+
+msgid "NR Signal Encoding"
+msgstr "Кодировка сигнала NR"
+
+msgid "Encoding supplied to the network after the HDR-to-SDR bridge."
+msgstr "Кодировка, которую получает сеть после моста HDR-SDR."
+
+msgid "Diffuse White"
+msgstr "Диффузный белый"
+
+msgid "%.0f nits"
+msgstr "%.0f нит"
+
+msgid "Reference white of the HDR-to-SDR bridge. Encoding Auto selects it; choose an explicit encoding to set it."
+msgstr "Опорный белый для моста HDR-SDR. Кодировка «Авто» выбирает его сама; выберите конкретную кодировку, чтобы задать вручную."
+
+msgid "Highlight roll-off"
+msgstr "Сжатие светлых участков"
+
+msgid "HDR only: up to this share of diffuse white the network sees the image unchanged; brighter values are compressed into the rest. Lower gives highlights more room."
+msgstr "Только HDR: до этой доли диффузного белого сеть видит изображение без изменений; более яркие значения сжимаются в оставшийся диапазон. Ниже — больше места для светлых участков."
+
+msgid "Exposure"
+msgstr "Экспозиция"
+
+msgid "Multiplies the exposure used for neural rendering, independent of the game's exposure."
+msgstr "Умножает экспозицию для нейронного рендеринга независимо от экспозиции игры."
+
+msgid "On"
+msgstr "Вкл."
+
+msgid "Inverse"
+msgstr "Обратная"
+
+msgid "Use Exposure Value"
+msgstr "Использовать экспозицию"
+
+msgid "On applies the game's DLSS exposure texture before neural rendering; Inverse divides by it."
+msgstr "«Вкл.» применяет текстуру экспозиции DLSS игры перед нейронным рендерингом; «Обратная» делит на неё."
+
+msgid "Adaptive exposure"
+msgstr "Адаптивная экспозиция"
+
+msgid "Adaptive target"
+msgstr "Адаптивная цель"
+
+msgid "The average brightness Adaptive exposure gives the scene the network sees (0.18 is middle grey). Higher shows it a brighter scene."
+msgstr "Средняя яркость, которую адаптивная экспозиция придаёт сцене, видимой сети (0.18 — средний серый). Выше — сеть видит более яркую сцену."
+
+msgid ""
+"Keeps the scene the network sees at a steady brightness in HDR games, so the same settings suit games with different exposure.\n"
+"The game's own brightness is unchanged. SDR color is left as it is."
+msgstr ""
+"Удерживает стабильную яркость сцены, которую видит сеть, в HDR-играх, поэтому одни и те же настройки подходят играм с разной экспозицией.\n"
+"Собственная яркость игры не меняется. Цвет SDR остаётся как есть."
+
+msgid "UI Correction"
+msgstr "Коррекция UI"
+
+msgid ""
+"Auto enables the provider's UI correction at Present, whose image contains the game's UI, and leaves it off for DLSS input and output.\n"
+"Off never uses it. On always does."
+msgstr ""
+"Авто включает коррекцию UI провайдера в режиме «Вывод», изображение которого содержит UI игры, и оставляет её отключенной для входа и выхода DLSS.\n"
+"«Откл.»: никогда не используется. «Вкл.»: всегда."
+
+msgid "Never"
+msgstr "Никогда"
+
+msgid "Optional"
+msgstr "Необязательно"
+
+msgid "Required"
+msgstr "Обязательно"
+
+msgid "Use DLSS resources"
+msgstr "Ресурсы DLSS"
+
+msgid ""
+"Present only. Optional reuses the DLSS motion vectors and depth when available, otherwise neutral inputs.\n"
+"Required skips Present processing without them. Never always uses neutral inputs."
+msgstr ""
+"Только для режима «Вывод». «Необязательно»: использует векторы движения и глубину DLSS, если они есть, иначе нейтральные входы.\n"
+"«Обязательно»: без них обработка в режиме «Вывод» пропускается. «Никогда»: всегда нейтральные входы."
+
+msgid "Block Hudless"
+msgstr "Блокировать кадр без HUD"
+
+msgid "Present only: keeps the game's HUD-less image from DLSS frame generation, so generated frames match processed ones."
+msgstr "Только для режима «Вывод»: не передаёт в генерацию кадров DLSS изображение игры без HUD, чтобы сгенерированные кадры соответствовали обработанным."
+
+msgid "Reset to defaults"
+msgstr "Сбросить к значениям по умолчанию"
+
+msgid "Waiting for the game's Reflex plugin."
+msgstr "Ожидание плагина Reflex в игре."
+
+msgid "The loaded Reflex plugin version is unsupported."
+msgstr "Версия загруженного плагина Reflex не поддерживается."
+
+msgid "Reflex controls are unavailable for this plugin."
+msgstr "Управление Reflex недоступно для этого плагина."
+
+msgid "The Reflex limit is unavailable for the current FG runtime."
+msgstr "Ограничение Reflex недоступно с текущей средой выполнения FG."
+
+msgid "Waiting for game Reflex settings. Change the game's Reflex setting once to retry."
+msgstr "Ожидание настроек Reflex от игры. Один раз измените настройку Reflex в игре, чтобы повторить попытку."
+
+msgid "Waiting for the game's Reflex settings thread."
+msgstr "Ожидание потока настроек Reflex в игре."
+
+msgid "Waiting for Reflex availability."
+msgstr "Ожидание доступности Reflex."
+
+msgid "Reflex is unavailable."
+msgstr "Reflex недоступен."
+
+msgid "Restoring the game's Reflex limit..."
+msgstr "Восстановление ограничения Reflex игры…"
+
+msgid "The game rejected the Reflex limit."
+msgstr "Игра отклонила ограничение Reflex."
+
+msgid "The game's Reflex settings cannot be safely replayed."
+msgstr "Настройки Reflex игры не удаётся безопасно применить повторно."
+
+msgid "The Reflex plugin changed. Restart the game."
+msgstr "Плагин Reflex изменился. Перезапустите игру."
+
+msgid "Waiting for the next safe Reflex update."
+msgstr "Ожидание следующего безопасного обновления Reflex."
+
+msgid "Waiting for the game to accept the Reflex limit."
+msgstr "Ожидание, пока игра примет ограничение Reflex."
+
+msgid "Game"
+msgstr "Как в игре"
+
+msgid "V-Sync"
+msgstr "V-Sync"
+
+msgid ""
+"Off submits the game's frames without V-Sync.\n"
+"NVIDIA Control Panel V-Sync settings take priority."
+msgstr ""
+"«Откл.» выводит кадры игры без V-Sync.\n"
+"Настройки V-Sync в NVIDIA Control Panel имеют приоритет."
+
+msgid "Reflex FPS limit"
+msgstr "Ограничение FPS Reflex"
+
+msgid ""
+"Caps the frame rate XeMFG presents.\n"
+"XeLL paces the game's frames to it."
+msgstr ""
+"Ограничивает частоту кадров, которую выводит XeMFG.\n"
+"XeLL подстраивает под неё кадры игры."
+
+msgid ""
+"Caps the game's frame rate through Reflex.\n"
+"Paused while Dynamic MFG is on; the saved limit is kept."
+msgstr ""
+"Ограничивает частоту кадров игры через Reflex.\n"
+"Приостанавливается, пока включён динамический MFG; сохранённое ограничение остаётся в силе."
+
+msgid "The Reflex limit is paused while Dynamic MFG is on. The saved limit is kept."
+msgstr "Ограничение Reflex приостановлено, пока включён динамический MFG. Сохранённое ограничение остаётся в силе."
+
+msgid "The presentation settings could not be saved."
+msgstr "Не удалось сохранить настройки отображения."
+
+msgid "Off not applied"
+msgstr "Отключение не применено"
+
+msgid "applies when the game recreates its swapchain"
+msgstr "применится, когда игра заново создаст цепочку обмена"
+
+msgid "the game already presents without V-Sync"
+msgstr "игра уже выводит кадры без V-Sync"
+
+msgid "Off requested"
+msgstr "Запрошено отключение"
+
+msgid "not available on this GPU or driver"
+msgstr "недоступно на этом GPU или драйвере"
+
+msgid "game interval %u submitted as 0"
+msgstr "интервал игры %u передан как 0"
+
+msgid "the game's last Present was not accepted"
+msgstr "последний Present игры не принят"
+
+msgid "waiting for the game's swapchain"
+msgstr "ожидание цепочки обмена игры"
+
+msgid "Applying..."
+msgstr "Применение…"
+
+msgid "Reflex limit"
+msgstr "Ограничение Reflex"
+
+msgid "applied by XeLL to XeMFG's output"
+msgstr "применено XeLL к выводу XeMFG"
+
+msgid "%d FPS requested"
+msgstr "Запрошено: %d FPS"
+
+msgid "applies with XeMFG's next frame"
+msgstr "применится со следующим кадром XeMFG"
+
+msgid "accepted"
+msgstr "принято"
+
+msgid "restoring the game's Reflex limit"
+msgstr "восстановление ограничения Reflex игры"
+
+msgid "paused for Dynamic MFG"
+msgstr "приостановлено из-за динамического MFG"
+
+msgid "Reflex status is temporarily unavailable."
+msgstr "Состояние Reflex временно недоступно."
+
+msgid "Path traced hair"
+msgstr "Волосы с трассировкой путей"
+
+msgid "Preparing"
+msgstr "Подготовка"
+
+msgid "Active"
+msgstr "Активно"
+
+msgid "universal: game RTX hair converted"
+msgstr "универсальное: RTX-волосы игры преобразованы"
+
+msgid "no hair built in the last 2 s"
+msgstr "волосы не строились последние 2 с"
+
+msgid "Ready"
+msgstr "Готово"
+
+msgid "waiting for game hair"
+msgstr "ожидание волос от игры"
+
+msgid "Universal hair runs the game's own RTX 50 hair on this GPU. It is on by default; set Universal=0 under [RtxHair] in RTXMFG.RtxHair.ini beside the game to turn it off."
+msgstr "Универсальный режим запускает собственные волосы игры (RTX 50) на этом GPU. Включено по умолчанию; чтобы отключить, задайте Universal=0 в разделе [RtxHair] файла RTXMFG.RtxHair.ini рядом с игрой."
+
+msgid "%s updates"
+msgstr "обновлений: %s"
+
+msgid "Builds"
+msgstr "Построения"
+
+msgid "%s not converted"
+msgstr "не преобразовано: %s"
+
+msgid "Hair shaders"
+msgstr "Шейдеры волос"
+
+msgid "Hair diagnostics"
+msgstr "Диагностика волос"
+
+msgid "Unknown"
+msgstr "Неизвестно"
+
+msgid "Disabled"
+msgstr "Отключено"
+
+msgid "Waiting for early device"
+msgstr "Ожидание инициализации устройства"
+
+msgid "Unsupported game build"
+msgstr "Неподдерживаемая версия игры"
+
+msgid "Unsupported GPU"
+msgstr "Неподдерживаемый GPU"
+
+msgid "Native LSS"
+msgstr "Нативный LSS"
+
+msgid "Unsupported driver"
+msgstr "Неподдерживаемый драйвер"
+
+msgid "game Path Traced Hair setting"
+msgstr "настройка Path Traced Hair в игре"
+
+msgid "tracing converted hair"
+msgstr "трассировка преобразованных волос"
+
+msgid "no hair traced in the last 2 s"
+msgstr "волосы не трассировались последние 2 с"
+
+msgid "Turn it on or off with HairWorks and Path Traced Hair in the game's graphics settings."
+msgstr "Включается и отключается параметрами HairWorks и Path Traced Hair в настройках графики игры."
+
+msgid "Traced hair"
+msgstr "Трассированные волосы"
+
+msgid "Turn on frame generation in the game's settings (DLSS or XeSS)."
+msgstr "Включите генерацию кадров в настройках игры (DLSS или XeSS)."
+
+msgid "Turn on frame generation in the game's settings (DLSS)."
+msgstr "Включите генерацию кадров в настройках игры (DLSS)."
+
+msgid "Turn on frame generation in the game's settings (XeSS)."
+msgstr "Включите генерацию кадров в настройках игры (XeSS)."
+
+msgid "Turn on DLSS or XeSS frame generation in the game's settings. If the game has none, turn on XeMFG standalone."
+msgstr "Включите генерацию кадров DLSS или XeSS в настройках игры. Если в игре её нет, включите «Автономный XeMFG»."
+
+msgid "Turn on DLSS or XeSS frame generation in the game's settings."
+msgstr "Включите генерацию кадров DLSS или XeSS в настройках игры."
+
+msgid "Game FG"
+msgstr "FG игры"
+
+msgid "GPU"
+msgstr "GPU"
+
+msgid "Waiting for a supported game GPU"
+msgstr "Ожидание поддерживаемого GPU игры"
+
+msgid "Game FG option"
+msgstr "Опция FG в игре"
+
+msgid "Unlock"
+msgstr "Разблокировать"
+
+msgid ""
+"For games that hide DLSS Frame Generation on RTX 30 cards, such as Wuthering Waves.\n"
+"The game then sees an NVIDIA GeForce RTX 4090. DLSS, Streamline, the driver and MFG Unlocker\n"
+"keep using your real GPU. The game's recommended settings may assume an RTX 4090.\n"
+"Online games with anti cheat may treat any mod as a risk. Applies after a game restart."
+msgstr ""
+"Для игр, которые скрывают генерацию кадров DLSS на картах RTX 30, например Wuthering Waves.\n"
+"С этой опцией игра видит NVIDIA GeForce RTX 4090. DLSS, Streamline, драйвер и MFG Unlocker\n"
+"продолжают использовать ваш настоящий GPU. Рекомендуемые настройки игры могут быть рассчитаны на RTX 4090.\n"
+"Античит в онлайн-играх может воспринять любой мод как угрозу. Действует после перезапуска игры."
+
+msgid "The Game FG option could not be saved."
+msgstr "Не удалось сохранить опцию FG в игре."
+
+msgid "Restart the game to unlock its Frame Generation option."
+msgstr "Перезапустите игру, чтобы разблокировать в ней опцию генерации кадров."
+
+msgid "Restart the game to report your real GPU again."
+msgstr "Перезапустите игру, чтобы она снова видела ваш настоящий GPU."
+
+msgid "The Game FG option could not be applied this session. See the log."
+msgstr "Опцию FG в игре не удалось применить в этом сеансе. Смотрите журнал."
+
+msgid "The game sees an NVIDIA GeForce RTX 4090 this session."
+msgstr "В этом сеансе игра видит NVIDIA GeForce RTX 4090."
+
+msgid "This GPU is not an RTX 30 card; the game sees its real name."
+msgstr "Этот GPU не относится к серии RTX 30; игра видит его настоящее имя."
+
+msgid ""
+"Writes the MFG Unlocker log beside the game. Bug reports need it.\n"
+"Turn it off to stop writing the log. Applies after a game restart."
+msgstr ""
+"Записывает журнал MFG Unlocker рядом с игрой. Он нужен для отчётов об ошибках.\n"
+"Отключите, чтобы прекратить запись журнала. Действует после перезапуска игры."
+
+msgid "The log setting could not be saved."
+msgstr "Не удалось сохранить настройку журнала."
+
+msgid "Restart the game to write the log again."
+msgstr "Перезапустите игру, чтобы снова записывать журнал."
+
+msgid "Restart the game to stop writing the log."
+msgstr "Перезапустите игру, чтобы прекратить запись журнала."
+
+msgid "Write log file"
+msgstr "Записывать файл журнала"
+
+msgid "Diagnostics"
+msgstr "Диагностика"
+
+msgid "XeMFG standalone"
+msgstr "Автономный XeMFG"
+
+msgid ""
+"MFG Unlocker runs XeSS multi-frame generation itself, without OptiScaler, from the inputs of the game's DLSS frame generation or of its DLSS, XeSS or FSR 3.1 upscaling. It replaces the game's own frame generation.\n"
+"Switching it on or off applies at once: MFG Unlocker briefly resizes the game's window so the game hands its swap chain over. If the game ignores that, it applies at the game's next resolution or window-mode change, or after a restart."
+msgstr ""
+"MFG Unlocker сам выполняет многокадровую генерацию XeSS, без OptiScaler, используя входные данные генерации кадров DLSS в игре или её масштабирования DLSS, XeSS или FSR 3.1. Она заменяет собственную генерацию кадров игры.\n"
+"Включение или отключение применяется сразу: MFG Unlocker ненадолго меняет размер окна игры, чтобы игра передала свою цепочку обмена. Если игра это игнорирует, изменение применится при следующем изменении разрешения или режима окна в игре либо после перезапуска."
+
+msgid "Dynamic"
+msgstr "Динамический"
+
+msgid "MFG mode"
+msgstr "Режим MFG"
+
+msgid "Dynamic changes how many frames XeMFG generates every game frame, so its frame rate follows the target, up to the frames set. The target is not a limit."
+msgstr "«Динамический» меняет количество кадров, которые XeMFG генерирует на каждый кадр игры, чтобы его частота кадров приближалась к цели, но не больше заданного количества. Цель не является ограничением."
+
+msgid "Up to"
+msgstr "До"
+
+msgid "Dynamic target"
+msgstr "Динамическая цель"
+
+msgid "Display refresh rate"
+msgstr "Частота обновления дисплея"
+
+msgid "The FPS limit when one is set, otherwise just under the display's refresh rate."
+msgstr "Предел FPS, если он задан, иначе чуть ниже частоты обновления дисплея."
+
+msgid "Target FPS"
+msgstr "Целевой FPS"
+
+msgid "Closest"
+msgstr "Ближайшее"
+
+msgid "At least"
+msgstr "Не меньше"
+
+msgid "At most"
+msgstr "Не больше"
+
+msgid "Rounding"
+msgstr "Округление"
+
+msgid "Closest: the frame rate closest to the target. At least: the fewest frames that reach it. At most: the most frames that stay under it."
+msgstr "«Ближайшее»: частота кадров, ближайшая к цели. «Не меньше»: наименьшее число кадров, достигающих её. «Не больше»: наибольшее число кадров, остающихся ниже неё."
+
+msgid "Allow 1X"
+msgstr "Разрешить 1X"
+
+msgid "Lets Dynamic turn frame generation off when the game's own frames come nearest the target."
+msgstr "Позволяет «Динамическому» отключать генерацию кадров, когда собственные кадры игры ближе всего к цели."
+
+msgid "Use target as cap"
+msgstr "Цель как ограничение"
+
+msgid "Holds XeMFG's frame rate at the target with the FPS limit and uses the fewest frames that reach it, never 1X."
+msgstr "Удерживает частоту кадров XeMFG на цели ограничением FPS и использует наименьшее число кадров, достигающих её, но никогда 1X."
+
+msgid "The game's folder path is too long (260 characters or more) for XeMFG to search it."
+msgstr "Путь к папке игры слишком длинный (260 символов или больше), чтобы XeMFG мог в ней искать."
+
+msgid "XeMFG needs libxess_fg.dll and libxell.dll in an RTXMFG-XeSS folder beside MFG Unlocker."
+msgstr "Для XeMFG нужны libxess_fg.dll и libxell.dll в папке RTXMFG-XeSS рядом с MFG Unlocker."
+
+msgid "XeMFG needs libxess_fg.dll and libxell.dll together in %s (or beside the game's exe in %s). Restart the game after adding them."
+msgstr "Для XeMFG нужны libxess_fg.dll и libxell.dll вместе в %s (или рядом с exe игры в %s). Перезапустите игру после того, как добавите их."
+
+msgid "Only libxell.dll was found."
+msgstr "Найден только libxell.dll."
+
+msgid "Only libxess_fg.dll was found."
+msgstr "Найден только libxess_fg.dll."
+
+msgid "The two files are in different folders."
+msgstr "Эти два файла лежат в разных папках."
+
+msgid "Found %s, not %s: check the file's name and extension."
+msgstr "Найден %s, а не %s: проверьте имя и расширение файла."
+
+msgid "The %s in %s is version %s, which is too old for XeMFG."
+msgstr "Файл %s в %s имеет версию %s, устаревшую для XeMFG."
+
+msgid "The %s in %s is too old for XeMFG."
+msgstr "Файл %s в %s устарел для XeMFG."
+
+msgid "Put libxess_fg.dll and libxell.dll from Intel's XeSS SDK %s in %s, then restart the game."
+msgstr "Положите libxess_fg.dll и libxell.dll из Intel XeSS SDK %s в %s, а затем перезапустите игру."
+
+msgid "Restart the game to start XeMFG."
+msgstr "Перезапустите игру, чтобы запустить XeMFG."
+
+msgid "XeMFG starts once DLSS frame generation is turned off and on again in the game's settings, or after a restart."
+msgstr "XeMFG запустится после отключения и повторного включения генерации кадров DLSS в настройках игры либо после перезапуска."
+
+msgid "This game ignores window size changes, so XeMFG starts after a restart. From then on, XeMFG switches on and off in this game without a restart."
+msgstr "Эта игра игнорирует изменения размера окна, поэтому XeMFG запустится после перезапуска. С этого момента XeMFG включается и отключается в этой игре без перезапуска."
+
+msgid "The game did not resize its swap chain, so XeMFG has not started yet. It starts at the game's next resolution or window-mode change, or after a restart."
+msgstr "Игра не изменила размер своей цепочки обмена, поэтому XeMFG ещё не запустился. Он запустится при следующем изменении разрешения или режима окна в игре либо после перезапуска."
+
+msgid "XeMFG cannot take over a swap chain in exclusive fullscreen. Switch the game to borderless or windowed, or restart the game."
+msgstr "XeMFG не может перехватить цепочку обмена в эксклюзивном полноэкранном режиме. Переключите игру в режим без рамки или оконный режим либо перезапустите игру."
+
+msgid "XeMFG could not take over the running game's swap chain (%s). Restart the game to start XeMFG."
+msgstr "XeMFG не удалось перехватить цепочку обмена запущенной игры (%s). Перезапустите игру, чтобы запустить XeMFG."
+
+msgid "The XeMFG setting could not be saved."
+msgstr "Не удалось сохранить настройку XeMFG."
+
+msgid "XeMFG is off, but it keeps generating until DLSS frame generation is turned off and on again in the game's settings, or a restart."
+msgstr "XeMFG отключен, но продолжает генерировать кадры до отключения и повторного включения генерации кадров DLSS в настройках игры либо до перезапуска."
+
+msgid "XeMFG is off, but XeFG keeps the game's swap chain until the game's next resolution or window-mode change, or a restart."
+msgstr "XeMFG отключен, но XeFG удерживает цепочку обмена игры до следующего изменения разрешения или режима окна в игре либо до перезапуска."
+
+msgid "XeMFG is off. The game's DLSS frame generation comes back after a restart: it cannot start again in this session once XeMFG has taken over its swap chain."
+msgstr "XeMFG отключен. Генерация кадров DLSS в игре вернётся после перезапуска: она не может снова запуститься в этом сеансе, как только XeMFG забрал её цепочку обмена."
+
+msgid "Switching the game's frame generation to XeMFG..."
+msgstr "Переключение генерации кадров игры на XeMFG…"
+
+msgid "Moving the game's swap chain to XeMFG..."
+msgstr "Перемещение цепочки обмена игры в XeMFG…"
+
+msgid "XeMFG could not start: %s"
+msgstr "Не удалось запустить XeMFG: %s"
+
+msgid "Turn on DLSS frame generation in the game's settings. XeMFG replaces it."
+msgstr "Включите генерацию кадров DLSS в настройках игры. XeMFG заменяет её."
+
+msgid "Dynamic MFG does not apply while XeMFG runs as the game's DLSS frame generation. The frame count above is used."
+msgstr "Динамический MFG не действует, пока XeMFG работает как генерация кадров DLSS игры. Используется количество кадров, заданное выше."
+
+msgid "Turn off the game's FSR frame generation. XeMFG does not run on top of it."
+msgstr "Отключите генерацию кадров FSR в игре. XeMFG не работает поверх неё."
+
+msgid "The game's motion vectors are at display resolution. XeMFG cannot use them yet."
+msgstr "Векторы движения игры имеют разрешение дисплея. XeMFG пока не может их использовать."
+
+msgid "Waiting for the game's DLSS, XeSS or FSR 3.1 upscaling, or its DLSS frame generation."
+msgstr "Ожидание масштабирования DLSS, XeSS или FSR 3.1 в игре или её генерации кадров DLSS."
+
+msgid "Dynamic, %ux"
+msgstr "Динамический, %ux"
+
+msgid "held as cap"
+msgstr "удерживается как ограничение"
+
+msgid "Starting"
+msgstr "Запуск"
+
+msgid "Waiting for a resize"
+msgstr "Ожидание изменения размера"
+
+msgid "Waiting"
+msgstr "Ожидание"
+
+msgid "Restart needed"
+msgstr "Нужен перезапуск"
+
+msgid "Inputs"
+msgstr "Входные данные"
+
+msgid ""
+"Shows the real and XeMFG frame rates in the top-left corner\n"
+"while the menu is closed. Saved for the next launch."
+msgstr ""
+"Показывает реальный FPS и FPS с XeMFG в левом верхнем углу,\n"
+"когда меню закрыто. Сохраняется между запусками игры."
+
+msgid "%.1f real, %.1f XeMFG"
+msgstr "%.1f реальных, %.1f XeMFG"
+
+msgid "XeMFG off"
+msgstr "XeMFG откл."
+
+msgid "Low-latency pacing"
+msgstr "Темп с низкой задержкой"
+
+msgid "XeMFG holds the game inside Present until the display has room for its next frames, after the game has read your input. This moves that wait to before the game reads its input, so your actions show sooner. The frame rate stays the same. Auto turns it on. Applies at once."
+msgstr "XeMFG удерживает игру в Present, пока на дисплее не будет места для следующих кадров, уже после того, как игра прочитала ваш ввод. Этот параметр переносит это ожидание на момент перед чтением ввода, поэтому ваши действия появляются раньше. Частота кадров не меняется. «Авто» включает его. Действует сразу."
+
+msgid "The low-latency pacing setting could not be saved."
+msgstr "Не удалось сохранить параметр темпа с низкой задержкой."
+
+msgid "for XeMFG's frames"
+msgstr "кадров XeMFG"
+
+msgid "No sleep point"
+msgstr "Нет точки ожидания"
+
+msgid "the game's frames reach no sleep before their input"
+msgstr "кадры игры не ждут перед чтением ввода"
+
+msgid "the game is not held in Present"
+msgstr "игра не удерживается в Present"
+
+msgid "%.1f ms sooner"
+msgstr "на %.1f мс раньше"
+
+msgid "of %.1f ms the game waited in Present"
+msgstr "из %.1f мс, которые игра ждала в Present"
+
+msgid "MFG Unlocker multi-frame port"
+msgstr "Многокадровый порт MFG Unlocker"
+
+msgid "Intel 2x model"
+msgstr "Модель Intel 2x"
+
+msgid "Frame generation"
+msgstr "Генерация кадров"
+
+msgid "XeSS frame generation support is unavailable in this build."
+msgstr "Поддержка генерации кадров XeSS недоступна в этой сборке."
+
+msgid "XeSS multi-frame generation runs as XeMFG standalone, or through OptiScaler with XeFG as its frame generation output. Without either, the game's XeSS frame generation runs at Intel's standard 2x."
+msgstr "Многокадровая генерация XeSS работает как автономный XeMFG или через OptiScaler, в котором для генерации кадров выбран XeFG. Без них обоих, генерация кадров XeSS в игре работает в стандартном режиме Intel 2x."
+
+msgid "XeSS multi-frame generation runs through OptiScaler. Set the frame generation ratio and the MFG model in OptiScaler's menu."
+msgstr "Многокадровая генерация XeSS работает через OptiScaler. Задайте коэффициент генерации кадров и модель MFG в меню OptiScaler."
+
+msgid "DLSS multi-frame generation needs an NVIDIA RTX GPU."
+msgstr "Для многокадровой генерации DLSS нужен GPU NVIDIA RTX."
+
+msgid "DLSS multi-frame generation is unavailable on this GPU."
+msgstr "Многокадровая генерация DLSS недоступна на этом GPU."
+
+msgid "Latency and display"
+msgstr "Задержка и отображение"
+
+msgid "Display"
+msgstr "Дисплей"
+
+msgid "Off submits the game's frames without V-Sync."
+msgstr "«Откл.» выводит кадры игры без V-Sync."
+
+msgid "The V-Sync setting could not be saved."
+msgstr "Не удалось сохранить настройку V-Sync."
+
+msgid "DLSS Ray Reconstruction"
+msgstr "DLSS Ray Reconstruction"
+
+msgid "DLSS Super Resolution"
+msgstr "DLSS Super Resolution"
+
+msgid "%u generated frames capacity"
+msgstr "максимум сгенерированных кадров: %u"
+
+msgid "Applied"
+msgstr "Применено"
+
+msgid "Not verified"
+msgstr "Не проверено"
+
+msgid "Model"
+msgstr "Модель"
+
+msgid "Tensor cores"
+msgstr "Тензорные ядра"
+
+msgid "the ported model's int8 layers run as CUDA kernels"
+msgstr "слои int8 портированной модели работают как ядра CUDA"
+
+msgid "no layer has run yet"
+msgstr "ни один слой ещё не выполнялся"
+
+msgid "XeFGTensorCores = off in OptiScaler.ini"
+msgstr "XeFGTensorCores = off в OptiScaler.ini"
+
+msgid "presentation override is not verified"
+msgstr "переопределение отображения не проверено"
+
+msgid "XeSS diagnostics"
+msgstr "Диагностика XeSS"
+
+msgid "DLSS presets"
+msgstr "Пресеты DLSS"
+
+msgid "Frame generation is set in OptiScaler's menu. This menu offers the DLSS presets and DLSS 5."
+msgstr "Генерацию кадров задайте в меню OptiScaler. Это меню содержит пресеты DLSS и DLSS 5."
+
+msgid "DLSS 5"
+msgstr "DLSS 5"
+
+msgid "Character Mask"
+msgstr "Маска персонажей"
+
+msgid "Present does not run from OptiScaler's menu. Choose Auto, Before upscaling or After upscaling."
+msgstr "«Вывод» не работает из меню OptiScaler. Выберите «Авто», «До масштабирования» или «После масштабирования»."
+
+msgid "XeFG"
+msgstr "XeFG"
+
+msgid "CUDA port"
+msgstr "Порт CUDA"
+
+msgid "int8 layers on the tensor cores"
+msgstr "слои int8 на тензорных ядрах"
+
+msgid "XMX port"
+msgstr "Порт XMX"
+
+msgid "on the shader cores"
+msgstr "на шейдерных ядрах"
+
+msgid "No generated frames"
+msgstr "Нет сгенерированных кадров"
+
+msgid "the provider is failing; see the RTXMFG log"
+msgstr "сбой провайдера; смотрите журнал RTXMFG"
+
+msgid "XMX port: MFG Unlocker's port of Intel's multi-frame XMX model, run as DXIL shaders on any GPU. CUDA port: the same model with its int8 layers run as CUDA kernels on RTX tensor cores."
+msgstr "Порт XMX: порт многокадровой модели XMX от Intel, созданный MFG Unlocker, работает как шейдеры DXIL на любом GPU. Порт CUDA: та же модель, слои int8 которой работают как ядра CUDA на тензорных ядрах RTX."
+
+msgid "Waiting for current backend status. Saved settings are preserved."
+msgstr "Ожидание текущего состояния бэкенда. Сохранённые настройки остаются в силе."
+
+msgid "Status is temporarily unavailable; controls are paused."
+msgstr "Состояние временно недоступно; элементы управления приостановлены."
+
+msgid "Keybinds"
+msgstr "Клавиши"
+
+msgid "FPS readout on"
+msgstr "Показ FPS включён"
+
+msgid "FPS readout off"
+msgstr "Показ FPS отключен"
+
+msgid "Raise multiplier"
+msgstr "Увеличить множитель"
+
+msgid "Lower multiplier"
+msgstr "Уменьшить множитель"
+
+msgid "Dynamic on/off"
+msgstr "Динамический вкл./откл."
+
+msgid "FPS readout on/off"
+msgstr "Показ FPS вкл./откл."
+
+msgid "Pin panel"
+msgstr "Закрепить панель"
+
+msgid "Next preset"
+msgstr "Следующий пресет"
+
+msgid "Previous preset"
+msgstr "Предыдущий пресет"
+
+msgid "Frame generation keys apply once frame generation is ready"
+msgstr "Клавиши генерации кадров заработают, как только генерация кадров будет готова"
+
+msgid "Applying the last change..."
+msgstr "Применение последнего изменения…"
+
+msgid "XeMFG: %s"
+msgstr "XeMFG: %s"
+
+msgid "Frame generation: %s"
+msgstr "Генерация кадров: %s"
+
+msgid "%s is unavailable right now"
+msgstr "%s сейчас недоступно"
+
+msgid "Highest mode here: %s"
+msgstr "Максимальный режим здесь: %s"
+
+msgid "Lowest mode: %s"
+msgstr "Минимальный режим: %s"
+
+msgid "The change could not be saved"
+msgstr "Не удалось сохранить изменение"
+
+msgid "DLSS preset keys apply while the game runs DLSS"
+msgstr "Клавиши пресетов DLSS действуют, пока игра использует DLSS"
+
+msgid "RR preset: %s"
+msgstr "Пресет RR: %s"
+
+msgid "SR preset: %s"
+msgstr "Пресет SR: %s"
+
+msgid "the menu key"
+msgstr "клавиша меню"
+
+msgid "%s is already used by %s"
+msgstr "%s уже используется: %s"
+
+msgid "Moved from %s"
+msgstr "Перенесено с %s"
+
+msgid "The frame generation in use has no such mode."
+msgstr "У этой генерации кадров нет такого режима."
+
+msgid "Steps through the modes the Mode list offers."
+msgstr "Переключает по одному режимы из списка «Режим»."
+
+msgid "Steps through the presets of the DLSS the game runs: Super Resolution's (J, K, L, M) or, while Ray Reconstruction runs, Ray Reconstruction's (D, E, F). After the last one it starts again."
+msgstr "Переключает пресеты DLSS, которые использует игра: Super Resolution (J, K, L, M) или, пока работает Ray Reconstruction, Ray Reconstruction (D, E, F). После последнего начинает сначала."
+
+msgid "Also used by %s"
+msgstr "Также используется: %s"
+
+msgid "Keys work with the menu open or closed, and still reach the game."
+msgstr "Клавиши работают и с открытым, и с закрытым меню и всё равно доходят до игры."
+
+msgid "To bind a combination, hold Ctrl, Shift or Alt and press the key. A combination avoids the game's own keys."
+msgstr "Чтобы назначить комбинацию, удерживайте Ctrl, Shift или Alt и нажмите клавишу. Комбинация не пересекается с клавишами игры."
+
+msgid "Frame generation is set in OptiScaler's menu, so its keys are not offered here."
+msgstr "Генерацию кадров задайте в меню OptiScaler, поэтому её клавиш здесь нет."
+
+msgid "Now applies to %s"
+msgstr "Сейчас действует для: %s"
+
+msgid "Show a note when a key changes a setting"
+msgstr "Показывать уведомление, когда клавиша меняет настройку"
+
+msgid "The keybinds work for this session, but could not be saved."
+msgstr "Клавиши работают в этом сеансе, но их не удалось сохранить."
+
+msgid "Waiting for status"
+msgstr "Ожидание состояния"
+
+msgid "Not connected"
+msgstr "Не подключено"
+
+msgid "%s backend is not loaded."
+msgstr "Бэкенд %s не загружен."
+
+msgid "The integrated core is unavailable. Check the startup log and restart the game with one %s module."
+msgstr "Встроенное ядро недоступно. Проверьте журнал запуска и перезапустите игру только с одним модулем %s."
+
+msgid "Paused"
+msgstr "Приостановлено"
+
+msgid "The game changed graphics adapters. Restart the game to select a new GPU."
+msgstr "Игра сменила графический адаптер. Перезапустите игру, чтобы перейти на новый GPU."
+
+msgid "RTX Remix detected. Frame generation and its multiplier are managed in the RTX Remix menu."
+msgstr "Обнаружен RTX Remix. Генерация кадров и её множитель настраиваются в меню RTX Remix."
+
+msgid "Provider patch"
+msgstr "Патч провайдера"
+
+msgid "Ready at feature creation"
+msgstr "Готово на момент создания функции"
+
+msgid "Waiting for frame generation"
+msgstr "Ожидание генерации кадров"
+
+msgid "Restart with the matching single-module build. The current status protocol is older than this UI expects."
+msgstr "Перезапустите игру с соответствующей одномодульной сборкой. Текущий протокол состояния старше, чем ожидает этот интерфейс."
+
+msgid "5x MFG (experimental)"
+msgstr "5x MFG (экспериментально)"
+
+msgid "6x MFG (experimental)"
+msgstr "6x MFG (экспериментально)"
+
+msgid "Follow game"
+msgstr "Как в игре"
+
+msgid "Mode"
+msgstr "Режим"
+
+msgid ""
+"Follow game uses the game's own frame generation setting.\n"
+"Dynamic adjusts frame generation toward a target frame rate; it does not set a hard FPS limit."
+msgstr ""
+"«Как в игре» — использует настройку генерации кадров самой игры.\n"
+"«Динамический» — подстраивает генерацию кадров под целевую частоту кадров; это не жёсткое ограничение FPS."
+
+msgid "DLSS frame generation could not start on this GPU, so it stays off for this session. Restart the game to try again."
+msgstr "Не удалось запустить генерацию кадров DLSS на этом GPU, поэтому она остаётся отключенной в этом сеансе. Перезапустите игру, чтобы попробовать ещё раз."
+
+msgid "Frame generation stays under the game's control. This wrapper has no verified MFG override support."
+msgstr "Генерация кадров остаётся под управлением игры. У этой обёртки нет проверенной поддержки переопределения MFG."
+
+msgid "DLSS-G activity observed; waiting for the game's FG control calls."
+msgstr "Обнаружена активность DLSS-G; ожидание вызовов управления FG от игры."
+
+msgid "Waiting for the game to request frame generation."
+msgstr "Ожидание, пока игра запросит генерацию кадров."
+
+msgid "Waiting for an active DLSS-G pipeline."
+msgstr "Ожидание активного конвейера DLSS-G."
+
+msgid "Toggle frame generation off then on, or restart the game, to recreate the pipeline with this selection."
+msgstr "Отключите и снова включите генерацию кадров или перезапустите игру, чтобы пересоздать конвейер с этим выбором."
+
+msgid "Dynamic MFG is unavailable with the current limit or runtime. Its full frame-generation range must fit the limit."
+msgstr "Динамический MFG недоступен с текущим пределом или средой выполнения. Весь его диапазон генерации кадров должен укладываться в предел."
+
+msgid "Dynamic selection is saved; waiting for runtime support."
+msgstr "Выбор «Динамический» сохранён; ожидание поддержки среды выполнения."
+
+msgid "Saved MFG request: %dx (unavailable in this session)"
+msgstr "Сохранённый режим MFG: %dx (недоступен в этом сеансе)"
+
+msgid "Request accepted, but the configuration was not saved."
+msgstr "Запрос принят, но конфигурация не сохранена."
+
+msgid "The selection could not be applied or saved."
+msgstr "Не удалось применить или сохранить выбор."
+
+msgid "game intent: unknown"
+msgstr "настройка в игре: неизвестно"
+
+msgid "game intent: on"
+msgstr "настройка в игре: включено"
+
+msgid "game intent: off"
+msgstr "настройка в игре: отключено"
+
+msgid "FG state"
+msgstr "Состояние FG"
+
+msgid "Requested"
+msgstr "Запрошено"
+
+msgid "NVIDIA list unavailable"
+msgstr "список NVIDIA недоступен"
+
+msgid "NVIDIA lists no MFG for this game"
+msgstr "в списке NVIDIA для этой игры нет MFG"
+
+msgid "game not on NVIDIA's list"
+msgstr "игры нет в списке NVIDIA"
+
+msgid "NVIDIA lists %ux"
+msgstr "в списке NVIDIA: %ux"
+
+msgid "Limit"
+msgstr "Предел"
+
+msgid "the current wrapper has no verified MFG override"
+msgstr "у текущей обёртки нет проверенного переопределения MFG"
+
+msgid "%dx (safe fallback)"
+msgstr "%dx (безопасный режим)"
+
+msgid "for an active DLSS-G wrapper"
+msgstr "для активной обёртки DLSS-G"
+
+msgid "NVIDIA lists ordinary Frame Generation only. The mod keeps its override limit at 2x."
+msgstr "В списке NVIDIA для этой игры есть только обычная генерация кадров. Поэтому мод ограничивает переопределение до 2x."
+
+msgid "The listed %ux ceiling requires a compatible runtime. The current limit is %dx."
+msgstr "Максимум %ux из списка требует совместимой среды выполнения. Текущий предел: %dx."
+
+msgid ""
+"The highest mode the current DLSS-G runtime supports, and the ceiling\n"
+"NVIDIA's override list gives this game."
+msgstr ""
+"Наивысший режим, который поддерживает текущая среда выполнения DLSS-G,\n"
+"и максимум, который список переопределений NVIDIA даёт этой игре."
+
+msgid "waiting for an accepted Dynamic request"
+msgstr "ожидание применения динамического режима"
+
+msgid "applied: display refresh rate"
+msgstr "применено: частота обновления дисплея"
+
+msgid "applied: %.2f FPS"
+msgstr "применено: %.2f FPS"
+
+msgid "%.1f real, %.1f DLSS"
+msgstr "%.1f реальных, %.1f DLSS"
+
+msgid "%.1f real, DLSS unavailable"
+msgstr "%.1f реальных, DLSS недоступен"
+
+msgid "DLSS FG off"
+msgstr "DLSS FG откл."
+
+msgid "Latency unavailable"
+msgstr "Задержка недоступна"
+
+msgid "Latency %.1f ms | 1%% high %.1f"
+msgstr "Задержка %.1f мс | худшие 1%% %.1f"
+
+msgid "Latency: needs Reflex"
+msgstr "Задержка: нужен Reflex"
+
+msgid "Latency --"
+msgstr "Задержка --"
+
+msgid "FPS status unavailable"
+msgstr "Данные FPS недоступны"
+
+msgid "Real -- | XeMFG --"
+msgstr "Реальные -- | XeMFG --"
+
+msgid "Real %.0f | XeMFG %.0f"
+msgstr "Реальные %.0f | XeMFG %.0f"
+
+msgid "Real -- | DLSS --"
+msgstr "Реальные -- | DLSS --"
+
+msgid "Real %.0f | DLSS %.0f"
+msgstr "Реальные %.0f | DLSS %.0f"
+
+msgid "Real %.0f | DLSS --"
+msgstr "Реальные %.0f | DLSS --"
+
+msgid "Dynamic (unavailable)"
+msgstr "Динамический (недоступен)"
+
+msgid "Dynamic (checking...)"
+msgstr "Динамический (проверка…)"

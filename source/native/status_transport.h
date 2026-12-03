@@ -1,6 +1,7 @@
 #pragma once
 #include <Windows.h>
 #include "diagnostic_paths.h"
+#include "file_replace.h"
 #include <array>
 #include <cstdint>
 #include <cwchar>
@@ -129,7 +130,8 @@ inline DWORD AtomicWrite(const std::wstring& path,const std::string& text) {
     const BOOL wrote=WriteFile(file,text.data(),static_cast<DWORD>(text.size()),&written,nullptr);
     DWORD error=wrote?(written==text.size()?ERROR_SUCCESS:ERROR_WRITE_FAULT):GetLastError();
     if(!CloseHandle(file)&&!error)error=GetLastError();
-    if(!error&&!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING))error=GetLastError();
+    // GitHub issue 197: a short retry while a game's DirectStorage scan holds the file (the memory copy covers the rest).
+    if(!error&&!file_replace::MoveRetrying(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING,20))error=GetLastError();
     if(error)DeleteFileW(temporary.c_str());
     return error;
 }

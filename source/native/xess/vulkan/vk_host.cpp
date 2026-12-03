@@ -349,6 +349,10 @@ std::unordered_map<VkSwapchainKHR, std::shared_ptr<FakeChain>> gFakes;
 std::unordered_map<VkSwapchainKHR, NativeChain> gNatives;
 std::atomic<uint64_t> gBasePresents{0};
 std::string gLastReason;
+// vkdeclined.1 (V1.7.3): the layer declined the game's last device (PrepareDevice), and why (gDeviceRefusal under
+// gMutex). The menu then says so instead of waiting, and the provider's refusal names it.
+std::atomic<bool> gDeviceDeclined{false};
+std::string gDeviceRefusal;
 
 // The host's low-latency output (hosted::SetLatency), and the modes it asked for before PrepareDevice (their
 // device extensions are added there), one bit per MfgXeFGVkLatencyMode.
@@ -897,6 +901,16 @@ bool ReplacesFrameGeneration() noexcept
     return false;
 }
 
+bool VulkanGame() noexcept { return gSurfaceSeen.load(); }
+
+std::string DeviceRefusal() noexcept
+{
+    try {
+        std::lock_guard lock(gMutex);
+        return gDeviceRefusal;
+    } catch (...) { return {}; }
+}
+
 // ---------------------------------------------------------------- readiness (xemfglive.1)
 namespace
 {
@@ -1078,6 +1092,21 @@ std::string Refuse(const char* reason)
     return reason;
 }
 
+// vkdeclined.1: how PrepareDevice ended for the game's device. In V1.7.2 Arknights: Endfield's device was declined for
+// VK_KHR_present_wait and an Arc B390's as an Intel adapter, and nothing but the log said so.
+void NoteDeviceResult(bool declined) noexcept
+{
+    try {
+        const std::string why = !declined ? std::string() : tLastRefusal.empty() ? std::string("device_refused") : tLastRefusal;
+        gDeviceDeclined.store(declined);
+        {
+            std::lock_guard lock(gMutex);
+            gDeviceRefusal = why;
+        }
+        if (declined && gEnabled.load()) NoteReason(why);
+    } catch (...) {}
+}
+
 struct HostedInstance
 {
     VkInstance instance = VK_NULL_HANDLE;
@@ -1093,14 +1122,18 @@ DeviceEditPtr PrepareDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo*
 {
     if (!physical || !info) return nullptr;
     if (!gProvider.load() && xess_vulkan_provider::ShimInstalled()) SetProvider(true);
+    tLastRefusal.clear();
+    DeviceEditPtr edit;
     // vkprov.1 + xemfglive.1: with the standalone switch off, a wanted provider gets its features-only edit (the only
     // edit it records its device from); otherwise a device is prepared while XeMFG could start live.
     if (!(gEnabled.load() || (!gProvider.load() && Prepared()))) {
         gDeviceWhileOff = true;
-        if (gProvider.load()) return PrepareDeviceImpl(physical, info, nullptr, true);
-        return nullptr;
+        if (!gProvider.load()) return nullptr;
+        edit = PrepareDeviceImpl(physical, info, nullptr, true);
     }
-    return PrepareDeviceImpl(physical, info, nullptr);
+    else edit = PrepareDeviceImpl(physical, info, nullptr);
+    NoteDeviceResult(!edit);
+    return edit;
 }
 
 namespace {
@@ -2472,7 +2505,7 @@ Snapshot ReadSnapshot() noexcept
         snapshot.restartNeeded = snapshot.enabled && !snapshot.deviceReady && gDeviceWhileOff.load();
         snapshot.state = snapshot.active ? "active"
             : snapshot.hosted ? "waiting"
-            : (snapshot.enabled ? (snapshot.deviceReady ? "waiting" : "no_device") : "off");
+            : (snapshot.enabled ? (snapshot.deviceReady ? "waiting" : gDeviceDeclined.load() ? "unavailable" : "no_device") : "off");
         snapshot.reason = gLastReason;
         if (gRuntimeTried.load() && !gRuntime.ready) {
             snapshot.runtimeSearch = xess_runtime_search::Utf8(gRuntime.search.recommended.wstring());

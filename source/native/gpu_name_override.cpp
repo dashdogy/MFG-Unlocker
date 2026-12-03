@@ -191,7 +191,18 @@ bool Eligible(UINT vendorId, const wchar_t* description) noexcept
     // DXGI descriptions hold 128 characters; never read past them.
     wchar_t bounded[129]{};
     wmemcpy(bounded, description, wcsnlen(description, 128));
-    return wcsstr(bounded, Token()) != nullptr || (!wcscmp(Token(), L"RTX 30") && wcsstr(bounded, L"RTX 20") != nullptr);
+    if (wcsstr(bounded, Token()) != nullptr) return true;
+    if (wcscmp(Token(), L"RTX 30")) return false;
+    // Workstation cards of RTX 40 and later name their architecture ("NVIDIA RTX 2000 Ada Generation", "RTX PRO 4000
+    // Blackwell"); they run DLSS-G themselves and are never renamed, even where "RTX 20" appears in the name.
+    if (wcsstr(bounded, L"Ada") || wcsstr(bounded, L"Blackwell")) return false;
+    if (wcsstr(bounded, L"RTX 20")) return true;
+    // GitHub issue 214: workstation Ampere ("NVIDIA RTX A4500", "RTX A2000 Laptop GPU") and Turing ("Quadro RTX 5000",
+    // "TITAN RTX") run the same RTX 30/20 route as their GeForce siblings.
+    if (wcsstr(bounded, L"Quadro RTX") || wcsstr(bounded, L"TITAN RTX")) return true;
+    for (const wchar_t* at = wcsstr(bounded, L"RTX A"); at; at = wcsstr(at + 1, L"RTX A"))
+        if (at[5] >= L'0' && at[5] <= L'9') return true;
+    return false;
 }
 
 State Read() noexcept

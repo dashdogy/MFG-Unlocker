@@ -8,18 +8,33 @@ bool ProviderList::Bind(ID3D12GraphicsCommandList* real) noexcept
 {
     Unbind(); state_ = {}; escaped_ = false;
     std::string reason;
-    if (disabled_ || !CanRecord(real, reason))
+    bool recordable = !disabled_ && CanRecord(real, reason);
+    // cudawrap.1: with ReShade loaded the host's list is ReShade's and names ReShade's device, so every layer kept the
+    // DXIL port ("list_device": Dragon's Dogma 2 and Wuthering Waves, V1.7.2). The route's checks then apply to the
+    // runtime's list behind it, where the kernels launch; everything else is still recorded through the wrapper.
+    ID3D12GraphicsCommandList* native = nullptr;
+    if (!recordable && !disabled_ && reason == "list_device" && (native = NativeList(real)) != nullptr)
+    {
+        std::string inner;
+        recordable = CanRecord(native, inner);
+        try { reason = recordable ? inner + "_unwrapped" : "unwrapped_" + inner; } catch (...) { recordable = false; }
+        if (!recordable) { native->Release(); native = nullptr; }
+    }
+    if (!recordable)
     {
         try {
             if (disabled_) reason = "disabled";
             if (lastRefusal_ != reason) {
                 lastRefusal_ = reason;
-                Report("cuda_provider_list", "\"state\":\"refused\",\"reason\":\"" + reason + "\"");
+                Report("cuda_provider_list", "\"state\":\"refused\",\"reason\":\"" + reason + "\",\"list\":\"" +
+                    ListOwner(real) + "\"");
             }
         } catch (...) {}
         return false;
     }
     real_ = real; real_->AddRef();
+    launch_ = native ? native : real_;
+    wrapped_ = native != nullptr;
     real_->QueryInterface(IID_PPV_ARGS(&list2_));
     if (!loggedBind_) {
         loggedBind_ = true;
@@ -30,8 +45,10 @@ bool ProviderList::Bind(ID3D12GraphicsCommandList* real) noexcept
 void ProviderList::Unbind() noexcept
 {
     list2_.Reset();
+    nativeHeap_.Reset();
+    if (wrapped_ && launch_) launch_->Release();
     if (real_) real_->Release();
-    real_ = nullptr; state_ = {};
+    real_ = nullptr; launch_ = nullptr; wrapped_ = false; state_ = {};
 }
 void ProviderList::Escape(const char* reason) noexcept
 {
@@ -127,7 +144,7 @@ void STDMETHODCALLTYPE ProviderList::DrawIndexedInstanced(UINT IndexCountPerInst
 void STDMETHODCALLTYPE ProviderList::Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ)
 {
     if (!real_) return;
-    if (state_.layer && !escaped_ && LaunchOn(real_, state_, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ)) return;
+    if (state_.layer && !escaped_ && LaunchOn(launch_, state_, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ)) return;
         real_->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 }
 
@@ -216,6 +233,10 @@ void STDMETHODCALLTYPE ProviderList::SetDescriptorHeaps(UINT NumDescriptorHeaps,
     state_.heap = nullptr; state_.tableMask = 0;
         if (ppDescriptorHeaps) for (UINT i = 0; i < NumDescriptorHeaps && i < 2; ++i)
             if (ppDescriptorHeaps[i] && ppDescriptorHeaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) state_.heap = ppDescriptorHeaps[i];
+        // cudawrap.1: behind a wrapper's list the heap may be the wrapper's as well; the route's descriptor records
+        // are the runtime heap's. One it cannot see through leaves the layer its Dispatch.
+        nativeHeap_.Reset();
+        if (wrapped_ && state_.heap) { nativeHeap_.Attach(NativeHeap(state_.heap)); state_.heap = nativeHeap_.Get(); }
         real_->SetDescriptorHeaps(NumDescriptorHeaps, ppDescriptorHeaps);
 }
 

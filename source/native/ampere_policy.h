@@ -265,18 +265,26 @@ struct Feature
     // The wrapper shared one output across a batch: this feature stays at 2x
     // (certified one generated frame) until it is released and recreated.
     bool outputReuseLatched = false;
-    // Flip-metering path: repeats refused while SetFlipConfig did not report
-    // metering (the mode switch costs at most one batch). Past the allowance the
-    // feature latches at 2x as without the flip-metering path.
+    // Repeats refused since the last multi-frame interval that completed. A first
+    // interval can share a surface while the wrapper's ring fills, and on the
+    // flip-metering path the interval before the first metered SetFlipConfig
+    // does. V1.7.2 latched at the first repeat unless SetFlipConfig was being
+    // observed, which D3D12 only does on the flip-metering path and Vulkan never:
+    // Indiana Jones (Vulkan) and Oblivion Remastered stayed at 2x for one shared
+    // first interval. Past the allowance the wrapper is taken to share its output
+    // for good and the feature latches at 2x.
     uint32_t unmeteredRepeats = 0;
     // NGX entry family that created the feature (ampere_backend::GraphicsApi):
     // device/outputFormat then hold Vulkan identities (VkDevice, VkFormat).
     uint32_t api = 0;
     static constexpr uint32_t kUnmeteredRepeatAllowance = 4;
-    bool LatchRepeatedOutput(bool observingFlipMetering) noexcept
+    bool LatchRepeatedOutput() noexcept
     {
-        return !observingFlipMetering || ++unmeteredRepeats > kUnmeteredRepeatAllowance;
+        return ++unmeteredRepeats > kUnmeteredRepeatAllowance;
     }
+    // Every index of a multi-frame interval was accepted: earlier repeats were
+    // transient, and the allowance is whole again.
+    void MultiFrameIntervalCompleted() noexcept { unmeteredRepeats = 0; }
 
     bool Matches(uintptr_t value, uintptr_t module, uint64_t load,
         uint64_t program, uint64_t adapter) const noexcept

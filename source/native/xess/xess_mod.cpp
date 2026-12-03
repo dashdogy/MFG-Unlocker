@@ -1579,9 +1579,34 @@ void FinishHostOutput(State& state, xefg_swapchain_handle_t handle, HostOutput& 
 template<class Initialize>
 xefg_swapchain_result_t HostInitFg(State& state, xefg_swapchain_handle_t handle, HostOutput* output, Initialize initialize)
 {
+    const ULONGLONG started = GetTickCount64();
+    ComPtr<ID3D12Device> device;   // hostinit.1: the context's device, for a failed init's line below
+    try
+    {
+        std::lock_guard lock(state.fgMutex);
+        if (const auto it = state.hostFg.find(handle); it != state.hostFg.end()) device = it->second.device;
+    }
+    catch (...) {}
     const auto result = initialize();
     if (output) try { FinishHostOutput(state, handle, *output, result); } catch (...) {}
-    if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return result;
+    if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+    {
+        // hostinit.1 (V1.7.3): a failed init of the host's XeFG chain left no line here. Cyberpunk on Radeon (V1.7.2):
+        // XeFG answered -1000 ("Failed to create heap") five seconds into the init, the host's own swap chain was then
+        // refused (0x80070005) and the game exited, and only OptiScaler's log showed any of it. The device's removal
+        // reason tells a lost device from a refused request.
+        try
+        {
+            char removed[16]{};
+            sprintf_s(removed, "0x%08lX", static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : S_OK));
+            WriteLog("host_init_failed", "\"handle\":"+std::to_string(uintptr_t(handle))+",\"result\":"+
+                std::to_string(static_cast<int>(result))+",\"ms\":"+std::to_string(GetTickCount64()-started)+
+                ",\"vendor\":"+std::to_string(device ? adapter_support::VendorOf(device.Get()) : 0u)+
+                ",\"device_removed\":\""+removed+"\"");
+        }
+        catch (...) {}
+        return result;
+    }
     {
         std::lock_guard lock(state.fgMutex);
         if (!state.hostFg.contains(handle)) return result;

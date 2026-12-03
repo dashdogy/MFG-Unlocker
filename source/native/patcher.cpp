@@ -1,5 +1,6 @@
 #include "single_module.h"
 #include "single_overlay.h"
+#include "overlay_install.h"
 #include "overlay_application_imports.h"
 #include "overlay_slots.h"
 #include "caller_scoped_import.h"
@@ -134,6 +135,9 @@ constexpr int32_t kVkErrorInitializationFailed = -3;
 FILE* gLog = nullptr;
 std::atomic<bool> gDesiredFollowGame{true};
 std::atomic<uint32_t> gDesiredMultiplier{2u};
+// XeMFG standalone's frame count (ControlConfig::xemfgFrames, 0 = unset). The Streamline control path reads it from
+// the snapshot: behind the game's Streamline it is the count DLSS-G is asked for (BuildXemfgStreamlineOptions).
+std::atomic<uint32_t> gDesiredXemfgFrames{0};
 std::atomic<bool> gDesiredDynamicMode{false};
 std::atomic<uint32_t> gDynamicTargetFrameRate{0};
 std::atomic<uint32_t> gDlssgPresetRequested{2};
@@ -2057,6 +2061,7 @@ uint64_t StoreControl(const ControlConfig& control)
     std::lock_guard controlLock(gControlSnapshotMutex);
     gDesiredFollowGame.store(control.followGame, std::memory_order_relaxed);
     gDesiredMultiplier.store(control.multiplier, std::memory_order_relaxed);
+    gDesiredXemfgFrames.store(control.xemfgFrames, std::memory_order_relaxed);
     gDesiredDynamicMode.store(control.dynamic, std::memory_order_relaxed);
     gDynamicTargetFrameRate.store(control.dynamicTargetFrameRate, std::memory_order_relaxed);
     gDlssgPresetRequested.store(control.dlssgPreset, std::memory_order_relaxed);
@@ -2086,6 +2091,9 @@ ControlSnapshot ReadControlSnapshot()
         snapshot.control.followGame =
             gDesiredFollowGame.load(std::memory_order_relaxed);
         snapshot.control.multiplier = gDesiredMultiplier.load(std::memory_order_relaxed);
+        // GitHub issues 204, 207 and 211: without it XemfgFrames answered 2 in follow mode (the fixed multiplier
+        // otherwise), so XeFG behind the game's Streamline generated one frame whatever the menu's count was.
+        snapshot.control.xemfgFrames = gDesiredXemfgFrames.load(std::memory_order_relaxed);
         snapshot.control.dynamic = gDesiredDynamicMode.load(std::memory_order_relaxed);
         snapshot.control.dynamicTargetFrameRate =
             gDynamicTargetFrameRate.load(std::memory_order_relaxed);
@@ -5687,6 +5695,9 @@ void WINAPI BeforeNgxRuntimeVulkanCreateFeature(void* commandBuffer,
     entry_detour::Handle entryHandle,
     const void* originalCaller) noexcept
 {
+    // GitHub issue 164: an RTX 30 intermediary's Create is observed where it reaches the driver's runtime.
+    if (UseAmpere() && ampere_backend::VulkanRuntimeIntermediary(entryHandle))
+        return;
     BeforeNgxCreateFeatureForRoute(NgxDispatchRoute::eRuntime,
         NgxGraphicsApi::eVulkan, commandBuffer,
         static_cast<NVSDK_NGX_Feature>(feature),
@@ -5719,6 +5730,8 @@ void WINAPI BeforeNgxRuntimeVulkanCreateFeature1(void*,
     entry_detour::Handle entryHandle,
     const void* originalCaller) noexcept
 {
+    if (UseAmpere() && ampere_backend::VulkanRuntimeIntermediary(entryHandle))
+        return;
     BeforeNgxCreateFeatureForRoute(NgxDispatchRoute::eRuntime,
         NgxGraphicsApi::eVulkan,
         reinterpret_cast<void*>(commandBuffer),
@@ -5749,6 +5762,10 @@ bool WINAPI VulkanCreateGate(void* argument1, uintptr_t argument2, const void* a
         // entry's rejected target); the nested provider Create is admitted by it.
         const bool runtime = entry.kind == entry_detour::Kind::eNgxRuntimeVulkanCreateFeature
             || entry.kind == entry_detour::Kind::eNgxRuntimeVulkanCreateFeature1;
+        // GitHub issue 164: a game-local NGX intermediary (legacy sl.common) forwards to the driver's runtime,
+        // whose route admits the Create; its own route has no capability bootstrap and would reject it (122).
+        if (runtime && ampere_backend::VulkanRuntimeIntermediary(handle))
+            return true;
         if (runtime || !ampere_backend::VulkanProviderGate(argument1, argument2, argument3, argument4,
                 argument5, argument6, handle, caller))
             return false;
@@ -5805,9 +5822,15 @@ bool WINAPI VulkanEvaluateGate(void* argument1, uintptr_t argument2, const void*
     // RTX 30: as for Create, the runtime diverts and the provider is admitted
     // only inside the Ampere route's tracked runtime Evaluate.
     if (UseAmpere())
+    {
+        // GitHub issue 164: as its Create, a game-local intermediary's Evaluate forwards to the driver's runtime.
+        if (entry.current && entry.kind == entry_detour::Kind::eNgxRuntimeVulkanEvaluateFeature
+            && ampere_backend::VulkanRuntimeIntermediary(handle))
+            return true;
         return entry.current && entry.kind == entry_detour::Kind::eNgxVulkanEvaluateFeature
             && ampere_backend::VulkanProviderGate(argument1, argument2, argument3, argument4,
                 argument5, argument6, handle, caller);
+    }
     // As in VulkanCreateGate, an entry another hook covers forwards natively.
     const bool overlaid = !entry.current && entry.overlaid && !gpu_dispatch::UsesTranslatedProgram();
     if (overlaid) ampere_backend::ReportOverlaidEntry(entry);
@@ -5912,6 +5935,8 @@ void WINAPI BeforeNgxRuntimeVulkanEvaluateFeature(void* commandBuffer,
     entry_detour::Handle entryHandle,
     const void* originalCaller) noexcept
 {
+    if (UseAmpere() && ampere_backend::VulkanRuntimeIntermediary(entryHandle))
+        return;
     BeforeNgxEvaluateFeatureForRoute(NgxDispatchRoute::eRuntime,
         NgxGraphicsApi::eVulkan, commandBuffer, handle, parameters,
         callback, entryHandle, originalCaller);
@@ -6249,6 +6274,35 @@ bool XefgOwnsFrameGeneration() noexcept
     return in.wantedXefg && in.liveTotal <= in.liveXefg;
 }
 
+// GitHub issues 204 and 207: XeFG generated one frame per game frame behind the game's Streamline whatever XeMFG's frame
+// count was, and the logs could not tell whether our options never carried the count or Streamline handed XeFG fewer.
+// Logged on change: the count sent with the result, or why the game's own options went through while XeFG holds the
+// feature. streamline_provider_count (xess/streamline_provider.cpp) then shows what XeFG was given.
+void NoteXemfgOptions(bool sent, uint32_t gameCount, uint32_t submitted, sl::Result result) noexcept
+{
+    static std::atomic<uint64_t> last{UINT64_MAX};
+    if (sent)
+    {
+        const uint64_t key = 1ull << 63 | uint64_t(submitted) << 40 | uint64_t(gameCount & 0xFF) << 32
+            | static_cast<uint32_t>(result);
+        if (last.exchange(key, std::memory_order_relaxed) != key)
+            Log(L"XeMFG behind Streamline: options sent with numFramesToGenerate=%u (the game's %u, wrapper maximum %u) "
+                L"result=%d", submitted, gameCount, ngx_provider::kMaxGenerated, static_cast<int>(result));
+        return;
+    }
+    if (!xess_streamline_provider::Live()) return;
+    const auto in = GeneratorSwapInputs();
+    const bool wanted = xess_streamline_provider::Wanted(), prepared = xess_streamline_provider::Prepared();
+    const bool behind = xess_d3d12::BehindStreamline(), ready = gControlReady.load(std::memory_order_acquire);
+    const uint64_t key = uint64_t(wanted) | uint64_t(prepared) << 1 | uint64_t(behind) << 2 | uint64_t(ready) << 3
+        | uint64_t(std::min<uint32_t>(in.liveTotal, 255)) << 8 | uint64_t(std::min<uint32_t>(in.liveXefg, 255)) << 16
+        | uint64_t(gameCount & 0xFF) << 24;
+    if (last.exchange(key, std::memory_order_relaxed) != key)
+        Log(L"XeMFG behind Streamline: the game's own options went through while XeFG holds the feature "
+            L"(numFramesToGenerate=%u wanted=%d prepared=%d behind=%d controlReady=%d live=%u xefg=%u)",
+            gameCount, wanted, prepared, behind, ready, in.liveTotal, in.liveXefg);
+}
+
 // Advances the swap; true while the game's DLSS-G must reach Streamline as Off without resource retention.
 bool GeneratorSwapHolds() noexcept
 {
@@ -6374,6 +6428,7 @@ void DriveGeneratorSwap(const sl::ViewportHandle& viewport)
         RecordSetOptionsLifecycle(*route, viewport, true, result);
         if (IsAcceptedControlResult(result))
             swap.appliedFrames = xemfg.numFramesToGenerate + 1u;
+        NoteXemfgOptions(true, source.numFramesToGenerate, xemfg.numFramesToGenerate, result);
     }
     else if (BridgeReady())
         result = SubmitAdjustedOptions(*route, viewport, source, ReadControlSnapshot(), false);
@@ -6491,8 +6546,10 @@ sl::Result HandlePublicSetOptions(uint32_t routeSlot,
         RecordSetOptionsLifecycle(*route, viewport, true, result);
         if (IsAcceptedControlResult(result))
             gGeneratorSwap.appliedFrames = adjusted.numFramesToGenerate + 1u;
+        NoteXemfgOptions(true, options.numFramesToGenerate, adjusted.numFramesToGenerate, result);
         return HostControlResult(result);
     }
+    NoteXemfgOptions(false, options.numFramesToGenerate, 0, sl::Result::eOk);
     if (!gControlReady.load(std::memory_order_acquire)
         || !BridgeReady())
     {
@@ -6758,8 +6815,10 @@ sl::Result HandleInternalSetData(uint32_t routeSlot,
         RecordSetOptionsLifecycle(*route, publicViewport, true, result);
         if (IsAcceptedControlResult(result))
             gGeneratorSwap.appliedFrames = adjusted.numFramesToGenerate + 1u;
+        NoteXemfgOptions(true, source.numFramesToGenerate, adjusted.numFramesToGenerate, result);
         return HostControlResult(result);
     }
+    NoteXemfgOptions(false, source.numFramesToGenerate, 0, sl::Result::eOk);
     // As PassPublicSetBeforeControl: the game's options pass through unchanged.
     const auto passThroughBeforeControl = [&]() {
         return passThrough();
@@ -8876,8 +8935,10 @@ sl::Result HookSlInit(const sl::Preferences& preferences,
         wchar_t value[2]{};
         return GetEnvironmentVariableW(L"RTXMFG_DIAGNOSTIC_NATIVE_STREAMLINE", value, 2) == 1 && value[0] == L'1';
     }();
+    // GitHub issue 186: on RTX 30/20 a title outside the list that ships no usable provider gets NGX's own OTA.
     const streamline_ota_policy::Result policy = streamline_ota_policy::Apply(
-        before, officialSixX, coherentHost, loaderDiscovery, selectedGpu, earlyGpu, nativeStreamlinePinned);
+        before, officialSixX, coherentHost, loaderDiscovery, selectedGpu, earlyGpu, nativeStreamlinePinned,
+        providerPreflight);
     // DLSS 5 records on the game's command lists inside its DLSS evaluations; Streamline re-binds the game's
     // state after them only while its proxies track it (GitHub issue 137).
     const streamline_state_policy::Result clState = streamline_state_policy::Apply(
@@ -11249,6 +11310,12 @@ void LogSessionState(const ControlConfig& control, bool heartbeat)
         swprintf_s(counters + counted, _countof(counters) - counted, L" xefgAppFrames=%llu xefgPresented=%u",
             static_cast<unsigned long long>(xess->appFrames), xess->framesPresented);
     }
+    // menustage.1: how far the menu got (overlay_stage.h), so a menu that never opens names the step it stopped at.
+    {
+        const size_t length = wcsnlen(counters, _countof(counters));
+        if (length + 1 < _countof(counters))
+            single_overlay::install::DescribeStage(counters + length, _countof(counters) - length);
+    }
     if (session_diagnostics::PublishState(state, counters))
         Log(L"State: %s", state);
     else if (heartbeat)
@@ -11428,7 +11495,7 @@ DWORD WINAPI PatchWorker(void* context)
         runtime_log_setting::kSection, runtime_log_setting::kKey,
         statusFileEverySecond ? L"second" : L"30 s and on changes",
         temporal_interval_trace::FileEnabled() ? temporal_interval_trace::FilePath() : L"off");
-    Log(L"RTXMFG build=1.7.2 source=v1.5-flipmeter-20261006 base=intel6.6+optiscaler.1+ring2.3+dltb.2+slhost.1+flipmeter.18+hairdiscovery.1.4.2+reflexfg.2+capture.2+optixell.1+optiout.1+optipace.1+model2x.1+mvfill.1+uioff.1+uistable.1+mfgport.1+hudmatch.1+optiport.1+optcapture.1+optiportdefault.1+xefgdiscovery.1+slrestart.1+nvapipin.1+modeltoggle.1+uirefresh.1+noport.1+optiredirect.1+reflexport.1+portback.1+optionly.1+delayload.1+rtx30.3+xellungated.1+specialk.1a+themidaimports.1+modelchoice.1+xefgmodel.1+splat.2+scenechange.1+xellinput.1+rtx30sl2732.1+mfgunlocker.1+presetc.3+rtx30presetc.1+rtx30stable.1+rtx30ota.1+cudawrapped.2+l10n.8+pin.4+turing.1+sm120.1+unet.1+nvlist.1+rtx30nvapi.1+rtx30buffers.1+gpuname.1+arcnative.3+rtx30flip.2+cudaowner.1+dredtable.1+optidlssg.1+xefgflipmeter.2+releaseleak.1+flipkey.1+cap6.1+optirtx30.1+livepreset.2+routegen.1+hitch.1+xefg134.1+rtx30vulkan.1+vkholes.1+vkvsync.1+vkfps.1+srpreset.1+srpreset.2+srpreset.3+srpreset.4+seam.1+scene.1+logpath.1+rtx20dlssg.1+slinitloop.1+lean160.1+xefgrace.1+latency.1+livepresetall.1+rtx50.1+slinitfg.1+slinitfg.2+psorefused.1+ring2.4+flipqueue.2+vsync.1+coupled.1+wine.1+follow.1+prodtarget.1+menucap.1+vkpreset.1+vsync.2+gatepass.1+vkxefg.1+vkxefg.2+vkxefg.3+vkxefg.4+vkxefg.5+hostgate.1+menu16.1+amdkeep.1+rtx30presetstatus.1+vkswapext.1+presentqueue.1+lockin.1+logkeep.1+amdflip.1+amdqueue.1+presenterlead.1+cudafault.1+mailbox.1+stallguard.1+reflexgate.1+slinitfg.3+dlaalabel.1+crashhost.1+ngxforward.1+vkreflex.1+amdcount.1+hdrpq.1+amdlog.1+amdqueue.2+amdqueue.3+heldrate.1+dlss5.1+dlss5queue.1+dlss5tab.1+dlss5inputs.1+dlss5present.1+dlss5layout.1+dlss5auto.1+dlss5autolabel.1+dlss5rgbamv.1+dlss5unwrap.2+dlss5optiui.1+dlss5optichain.2+dlss5optikey.1+dlss5compare.5+dlss5unwrap.3+dlss5inputs.2+vkdlss5.1+xefgmenu.1+dlss5boost.1+dlss5boost.2+dlss5boost.3+dlss5boost.4+dlss5dots.1+diag171.1+ringcap.1+xemfgsa.1+xemfgsa.2+xemfgsa.3+xemfgsa.4+xemfgsa.5+xemfgsa.6+dlss5adv.1+hairshade.1+hairtrans.3+hairbounce.1+hairalbedo.1+hairtrans.4+hairrefl.1+hairdebug.1+hairstencil.1+hairfold.1+dlss5halfrate.1+dlss5gate.1+vkstages.1+xemfghint.1+underlinetabs.1+halfrateoff.1+firstready.1+interopmenu.3+halfgrid.1+menupoll.1+autoscale.1+autoscale.2+outputwait.1+menufallback.1+dlss5owner.1+runtimesearch.1+startwatch.1+seamstats.1+dlss5cost.1+dx11note.1+faultalive.1+exposureoff.1+amd6x.1+bimodal.1+hdrbridge.1+optiuirevert.1+deepheld.1+smallchain.1+factoryhook.1+smallchain.2+flipkeyoff.1+optimenu.1+admitoffmin.1+dlss5noratio.1+menutab.2+menumouse.1+sapacing.2+admitoff.1+oldruntime.1+nvpresent.1+keybinds.2+debloat.1+debloat.2+slim.1+keybinds.3+winemenu.1+menunotes.1+menuout.1+dlssgtab.1+dlssgtab.2+nrouter.1+optinr.1+menuout.2+nrnames.1+dx11nr.1+nrscale.1+latency.2+pacelock.1+idanchor.1+tabdefault.1+clstate.1+latmon.1+xemfglive.1+latmon.2+latmon.3+xemfglive.2+latmon.4+xemfglive.3+xemfglive.4+xemfglive.6+autorect.1+autofps.1+xemfglive.7+xemfglive.8+xemfglive.9+keyrelease.1+pluginabi.1+diskwrites.1+diskwrites.2+diskwrites.3+pacerfix.3+vmemlog.1+privboot.1+heldprobe.1+wrapbuffers.1+metergate.1+hosthandle.1+rejectlog.1+winequeue.1+rejectlog.2+sleepsight.1+optisleep.1+sdkscan.1+optispace.1+dispoll.1+rtxhair.1+rtxhair.2+rtxhair.3+rtxhair.4+rtxhair.5+rtxhair.6+vkprov.1+vkprov.2+vkprov.3+vkprov.4+hairauto.1+nulltoken.1+discordfix.1+hudlatch.1+portstatus.1+pacediag.1+dlss5presets.1+dlss5presets.2+dlss5tab.1+ngxprov.1+fg95prov.1+vkhair.1+apisetgpa.1+beta2fix.1+ngxrect.1+rtx30ngx.1+ghfix.1+vkhairchain.1+ngxcuda.1+ngxcuda.2+hairmem.2+sl212direct.1+beta3fix.1+pluginprov.2+gatehold.1+xmxdefault.1+hostport.1+slim.2+sl1pass.1+dlss5mips.1+dlss5finite.1+cowtwin.1+cudaheld.1+provkey.1+slprov.1+genswap.1+genswap.2+slshutdown.1+nolzma.1+takeover.1+slshutdown.2+psocache.1+compat.1+genswap30.1+beta2fix.1+hairmenu.1+rtx30optimax.1" MFG_SESSION_DIAGNOSTICS_LABEL L" outputPullMask=%d occupancyHint=%d "
+    Log(L"RTXMFG build=1.7.3 source=v1.5-flipmeter-20261006 base=intel6.6+optiscaler.1+ring2.3+dltb.2+slhost.1+flipmeter.18+hairdiscovery.1.4.2+reflexfg.2+capture.2+optixell.1+optiout.1+optipace.1+model2x.1+mvfill.1+uioff.1+uistable.1+mfgport.1+hudmatch.1+optiport.1+optcapture.1+optiportdefault.1+xefgdiscovery.1+slrestart.1+nvapipin.1+modeltoggle.1+uirefresh.1+noport.1+optiredirect.1+reflexport.1+portback.1+optionly.1+delayload.1+rtx30.3+xellungated.1+specialk.1a+themidaimports.1+modelchoice.1+xefgmodel.1+splat.2+scenechange.1+xellinput.1+rtx30sl2732.1+mfgunlocker.1+presetc.3+rtx30presetc.1+rtx30stable.1+rtx30ota.1+cudawrapped.2+l10n.8+pin.4+turing.1+sm120.1+unet.1+nvlist.1+rtx30nvapi.1+rtx30buffers.1+gpuname.1+arcnative.3+rtx30flip.2+cudaowner.1+dredtable.1+optidlssg.1+xefgflipmeter.2+releaseleak.1+flipkey.1+cap6.1+optirtx30.1+livepreset.2+routegen.1+hitch.1+xefg134.1+rtx30vulkan.1+vkholes.1+vkvsync.1+vkfps.1+srpreset.1+srpreset.2+srpreset.3+srpreset.4+seam.1+scene.1+logpath.1+rtx20dlssg.1+slinitloop.1+lean160.1+xefgrace.1+latency.1+livepresetall.1+rtx50.1+slinitfg.1+slinitfg.2+psorefused.1+ring2.4+flipqueue.2+vsync.1+coupled.1+wine.1+follow.1+prodtarget.1+menucap.1+vkpreset.1+vsync.2+gatepass.1+vkxefg.1+vkxefg.2+vkxefg.3+vkxefg.4+vkxefg.5+hostgate.1+menu16.1+amdkeep.1+rtx30presetstatus.1+vkswapext.1+presentqueue.1+lockin.1+logkeep.1+amdflip.1+amdqueue.1+presenterlead.1+cudafault.1+mailbox.1+stallguard.1+reflexgate.1+slinitfg.3+dlaalabel.1+crashhost.1+ngxforward.1+vkreflex.1+amdcount.1+hdrpq.1+amdlog.1+amdqueue.2+amdqueue.3+heldrate.1+dlss5.1+dlss5queue.1+dlss5tab.1+dlss5inputs.1+dlss5present.1+dlss5layout.1+dlss5auto.1+dlss5autolabel.1+dlss5rgbamv.1+dlss5unwrap.2+dlss5optiui.1+dlss5optichain.2+dlss5optikey.1+dlss5compare.5+dlss5unwrap.3+dlss5inputs.2+vkdlss5.1+xefgmenu.1+dlss5boost.1+dlss5boost.2+dlss5boost.3+dlss5boost.4+dlss5dots.1+diag171.1+ringcap.1+xemfgsa.1+xemfgsa.2+xemfgsa.3+xemfgsa.4+xemfgsa.5+xemfgsa.6+dlss5adv.1+hairshade.1+hairtrans.3+hairbounce.1+hairalbedo.1+hairtrans.4+hairrefl.1+hairdebug.1+hairstencil.1+hairfold.1+dlss5halfrate.1+dlss5gate.1+vkstages.1+xemfghint.1+underlinetabs.1+halfrateoff.1+firstready.1+interopmenu.3+halfgrid.1+menupoll.1+autoscale.1+autoscale.2+outputwait.1+menufallback.1+dlss5owner.1+runtimesearch.1+startwatch.1+seamstats.1+dlss5cost.1+dx11note.1+faultalive.1+exposureoff.1+amd6x.1+bimodal.1+hdrbridge.1+optiuirevert.1+deepheld.1+smallchain.1+factoryhook.1+smallchain.2+flipkeyoff.1+optimenu.1+admitoffmin.1+dlss5noratio.1+menutab.2+menumouse.1+sapacing.2+admitoff.1+oldruntime.1+nvpresent.1+keybinds.2+debloat.1+debloat.2+slim.1+keybinds.3+winemenu.1+menunotes.1+menuout.1+dlssgtab.1+dlssgtab.2+nrouter.1+optinr.1+menuout.2+nrnames.1+dx11nr.1+nrscale.1+latency.2+pacelock.1+idanchor.1+tabdefault.1+clstate.1+latmon.1+xemfglive.1+latmon.2+latmon.3+xemfglive.2+latmon.4+xemfglive.3+xemfglive.4+xemfglive.6+autorect.1+autofps.1+xemfglive.7+xemfglive.8+xemfglive.9+keyrelease.1+pluginabi.1+diskwrites.1+diskwrites.2+diskwrites.3+pacerfix.3+vmemlog.1+privboot.1+heldprobe.1+wrapbuffers.1+metergate.1+hosthandle.1+rejectlog.1+winequeue.1+rejectlog.2+sleepsight.1+optisleep.1+sdkscan.1+optispace.1+dispoll.1+rtxhair.1+rtxhair.2+rtxhair.3+rtxhair.4+rtxhair.5+rtxhair.6+vkprov.1+vkprov.2+vkprov.3+vkprov.4+hairauto.1+nulltoken.1+discordfix.1+hudlatch.1+portstatus.1+pacediag.1+dlss5presets.1+dlss5presets.2+dlss5tab.1+ngxprov.1+fg95prov.1+vkhair.1+apisetgpa.1+beta2fix.1+ngxrect.1+rtx30ngx.1+ghfix.1+vkhairchain.1+ngxcuda.1+ngxcuda.2+hairmem.2+sl212direct.1+beta3fix.1+pluginprov.2+gatehold.1+xmxdefault.1+hostport.1+slim.2+sl1pass.1+dlss5mips.1+dlss5finite.1+cowtwin.1+cudaheld.1+provkey.1+slprov.1+genswap.1+genswap.2+slshutdown.1+nolzma.1+takeover.1+slshutdown.2+psocache.1+compat.1+genswap30.1+beta2fix.1+hairmenu.1+rtx30optimax.1+rulocale.1+dsretry.1+gpuname.1+vkintermediary.1+witcherlist.1+xemfgcount.1+rtx30ota.1+witcher502.1+discordfix.1" MFG_SESSION_DIAGNOSTICS_LABEL L" outputPullMask=%d occupancyHint=%d "
         L"uiInputs=framed-observations uiRecomposition=game-managed",
         MFG_UNLOCK_OUTPUT_PULL_MASK_ONLY,
         MFG_UNLOCK_OUTPUT_PULL_MASK_OCCUPANCY);
@@ -11715,6 +11782,10 @@ DWORD WINAPI PatchWorker(void* context)
             const bool minute = ++stateSeconds >= 60;
             if (minute) stateSeconds = 0;
             LogSessionState(activeControl, minute);
+            // modcensus.1: overlays, capture hooks and local proxy DLLs, when the set changes.
+            wchar_t injected[768]{};
+            if (session_diagnostics::InjectedModulesChanged(injected, _countof(injected)))
+                Log(L"Hook and proxy modules: %s", injected);
 #endif
         }
     }

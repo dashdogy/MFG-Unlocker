@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <mutex>
@@ -718,13 +719,82 @@ bool HostProbeActs() noexcept
     return xemfg_standalone::HostProbeActs(optiscaler_host::Detected(), tVulkanHostCall || tGatewaySleep);
 }
 
+// winexell.1 (V1.7.3): under Wine a fault inside libxell's marker or sleep body is contained here, logged once, and
+// XeLL then gets no further markers or sleeps in this process (they answer success, so the host carries on without
+// XeLL's pacing). Wuthering Waves on a Radeon 780M (RADV, Wine 11): an access violation in vkd3d-proton's d3d12core
+// under xellAddMarkerData at the first provider frame, and the game stopped rendering three seconds later. Windows
+// keeps the plain call: a fault there stays with whoever raised it.
+std::atomic<bool> xellFaulted{};
+
+bool XellGuarded() noexcept
+{
+    static const bool wine = optiscaler_host::RunningUnderWine();
+    return wine;
+}
+
+int XellFaultFilter(DWORD code, DWORD& fault) noexcept
+{
+    if (code != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    fault = code;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void NoteXellFault(const char* api, DWORD code) noexcept
+{
+    if (xellFaulted.exchange(true, std::memory_order_acq_rel)) return;
+    try
+    {
+        char text[16]{};
+        snprintf(text, sizeof(text), "0x%08lX", code);
+        WriteLog("xell_fault", std::string("\"api\":\"")+api+"\",\"code\":\""+text+
+            "\",\"wine\":true,\"action\":\"xell_calls_stopped\"");
+    }
+    catch (...) {}
+}
+
+// The structured handlers live in functions without C++ objects to unwind.
+xell_result_t GuardedXellMarker(XellMarkerFunction original, xell_context_handle_t handle, uint32_t frame,
+    xell_latency_marker_type_t marker, DWORD& fault) noexcept
+{
+    __try { return original(handle, frame, marker); }
+    __except (XellFaultFilter(GetExceptionCode(), fault)) { return XELL_RESULT_SUCCESS; }
+}
+
+xell_result_t GuardedXellSleep(XellSleepFunction original, xell_context_handle_t handle, uint32_t frame,
+    DWORD& fault) noexcept
+{
+    __try { return original(handle, frame); }
+    __except (XellFaultFilter(GetExceptionCode(), fault)) { return XELL_RESULT_SUCCESS; }
+}
+
+xell_result_t CallXellMarker(XellMarkerFunction original, xell_context_handle_t handle, uint32_t frame,
+    xell_latency_marker_type_t marker) noexcept
+{
+    if (!XellGuarded()) return original(handle, frame, marker);
+    if (xellFaulted.load(std::memory_order_acquire)) return XELL_RESULT_SUCCESS;
+    DWORD fault = 0;
+    const xell_result_t result = GuardedXellMarker(original, handle, frame, marker, fault);
+    if (fault) NoteXellFault("xellAddMarkerData", fault);
+    return result;
+}
+
+xell_result_t CallXellSleep(XellSleepFunction original, xell_context_handle_t handle, uint32_t frame) noexcept
+{
+    if (!XellGuarded()) return original(handle, frame);
+    if (xellFaulted.load(std::memory_order_acquire)) return XELL_RESULT_SUCCESS;
+    DWORD fault = 0;
+    const xell_result_t result = GuardedXellSleep(original, handle, frame, fault);
+    if (fault) NoteXellFault("xellSleep", fault);
+    return result;
+}
+
 xell_result_t XellSleepBody(xell_context_handle_t handle, uint32_t frame)
 {
     xell_result_t result;
     {
         sdk_pacing::HostSleepScope scope(sdk_pacing::HostSleepSource::kXell);
         const auto original = xellSleepOriginal.load(std::memory_order_acquire);
-        result = original ? original(handle, frame) : XELL_RESULT_ERROR_INVALID_CONTEXT;
+        result = original ? CallXellSleep(original, handle, frame) : XELL_RESULT_ERROR_INVALID_CONTEXT;
     }
     // optisleep.1: OptiScaler's XeLL sleep is the game's sleep point before its input (latency.1's sleep follows it).
     if (HostProbeActs()) sdk_pacing::HostSleepPoint();
@@ -738,7 +808,8 @@ xell_result_t XellMarkerBody(xell_context_handle_t handle, uint32_t frame, xell_
     const bool acts = edge && HostProbeActs();
     if (acts && edge > 0) sdk_pacing::HostPresentMarker(true, frame);
     const auto original = xellMarkerOriginal.load(std::memory_order_acquire);
-    const xell_result_t result = original ? original(handle, frame, marker) : XELL_RESULT_ERROR_INVALID_CONTEXT;
+    const xell_result_t result = original ? CallXellMarker(original, handle, frame, marker)
+        : XELL_RESULT_ERROR_INVALID_CONTEXT;
     if (acts && edge < 0) sdk_pacing::HostPresentMarker(false, frame);
     return result;
 }

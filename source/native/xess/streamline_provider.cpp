@@ -64,11 +64,17 @@ void Count(const NVSDK_NGX_Parameter* parameters, bool generated) noexcept
     unsigned int index = 1, count = 1;
     NVSDK_NGX_Parameter* p = Mutable(parameters);
     if (NVSDK_NGX_FAILED(p->Get("DLSSG.MultiFrameIndex", &index))) index = 1;
-    if (NVSDK_NGX_FAILED(p->Get("DLSSG.MultiFrameCount", &count)) || !count) count = 1;
+    const bool counted = !NVSDK_NGX_FAILED(p->Get("DLSSG.MultiFrameCount", &count)) && count;
+    if (!counted) count = 1;
     const uint64_t now = GetTickCount64();
     if (generated) gGeneratedMs.store(now);
     gOutputs.fetch_add(1);
     if (index > 1) return;
+    // GitHub issues 204 and 207: the count Streamline hands XeFG, on change (missing: the key was not set).
+    static std::atomic<uint32_t> logged{UINT32_MAX};
+    const uint32_t seen = counted ? count : 0u;
+    if (logged.exchange(seen) != seen)
+        Log("streamline_provider_count", "\"count\":" + std::to_string(seen) + ",\"set\":" + (counted ? "true" : "false"));
     gFrames.store(count + 1);
     const uint64_t batches = gBatches.fetch_add(1) + 1;
     gOutputs.fetch_add(1);   // the game's own frame of this batch

@@ -115,8 +115,8 @@ Sky, No Rest for the Wicked, Red Dead Redemption 2, Resident Evil Requiem,
 Silent Hill: Townfall, Subnautica 2, Tainted Grail: The Fall of Avalon,
 The Ascent, The Last of Us Part II, The Witcher 3, X4: Foundations.
 
-Arknights: Endfield, DOOM: The Dark Ages and Red Dead Redemption 2 need
-[our OptiScaler build](optiscaler.md).
+Arknights: Endfield, DOOM: The Dark Ages and Red Dead Redemption 2 ran with
+[our OptiScaler build](optiscaler.md#which-optiscaler-build).
 
 ## Path traced hair
 

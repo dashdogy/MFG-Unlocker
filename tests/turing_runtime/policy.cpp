@@ -32,6 +32,11 @@ int main()
         check(Apply(0,true,true,true,Gpu::eTuring,Gpu::eUnknown).reason==Reason::eSelectedTuring,"selected OTA");
         check(Apply(0,true,true,true,Gpu::eUnknown,Gpu::eTuring).reason==Reason::eEarlyTuring,"early OTA");
         check(!Apply(0,true,true,true,Gpu::eConflict,Gpu::eTuring).allowOtaForced,"conflict OTA closed");
+        // GitHub issue 186: an unlisted title without a usable provider gets NGX's own OTA on RTX 20 too.
+        const auto provider=Apply(0,false,true,true,Gpu::eUnknown,Gpu::eTuring,false,false);
+        check(provider.flags==kAllowOta && provider.allowOtaForced && !provider.loadDownloadedPluginsForced
+            && provider.reason==Reason::eProviderTuring,"unlisted provider OTA");
+        check(Apply(0,false,true,true,Gpu::eUnknown,Gpu::eTuring,false,true).flags==0,"game provider keeps flags");
         check(xess_ui::DlssMfgFamily(4),"menu offers DLSS controls to Turing");
         std::string p=".version 8.0\n.target sm_89\n{ cvt.rn.f16x2.f32 %r1,%f2,%f3; max.f16x2 %r4,%r5,%r6; }";
         turing_ptx::Counts c{};

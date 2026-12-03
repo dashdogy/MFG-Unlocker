@@ -73,7 +73,8 @@ then appears but Frame Generation does not start yet). To show it, tick
 the game. The choice is saved in `RTX40MFG-UI.ini` beside the game executable
 (`GpuNameOverride` under `[Compatibility]`).
 
-The game then sees an RTX 30 or RTX 20 card as an NVIDIA GeForce RTX 4090, so its
+The game then sees an RTX 30 or RTX 20 card (GeForce, or workstation such as the
+RTX A4500 or Quadro RTX 5000) as an NVIDIA GeForce RTX 4090, so its
 recommended graphics settings may assume one. DLSS, Streamline, the driver and
 MFG Unlocker keep using your real GPU. The setting is off by default and does
 nothing on other GPUs. MFG Unlocker is not supported in games with
@@ -179,8 +180,9 @@ Up). `ShowNote=0` turns the note off.
 
 The **language** list in the footer, beside the menu key, sets the menu
 language. **Auto** follows the Windows display language. Simplified Chinese
-(简体中文), Ukrainian (Українська), Italian (Italiano), Swedish (Svenska),
-Turkish (Türkçe), Vietnamese (Tiếng Việt) and French (Français) are included;
+(简体中文), Ukrainian (Українська), Russian (Русский), Italian (Italiano),
+Swedish (Svenska), Turkish (Türkçe), Vietnamese (Tiếng Việt) and French
+(Français) are included;
 diagnostics stay in English. To add a translation, see
 [source/native/locale](../source/native/locale/README.md).
 

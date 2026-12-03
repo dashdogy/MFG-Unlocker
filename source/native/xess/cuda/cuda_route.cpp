@@ -1435,6 +1435,31 @@ bool CanRecord(ID3D12GraphicsCommandList* real, std::string& reason) noexcept
     }
     catch (...) { return false; }
 }
+ID3D12GraphicsCommandList* NativeList(ID3D12GraphicsCommandList* list) noexcept
+{
+    try
+    {
+        ComPtr<ID3D12GraphicsCommandList> native;
+        if (!list || !single_overlay::native::Unwrap(list, native) || !native || native.Get() == list) return nullptr;
+        return native.Detach();
+    }
+    catch (...) { return nullptr; }
+}
+ID3D12DescriptorHeap* NativeHeap(ID3D12DescriptorHeap* heap) noexcept
+{
+    try
+    {
+        ComPtr<ID3D12DescriptorHeap> native;
+        if (!heap || !single_overlay::native::Unwrap(heap, native) || !native) return nullptr;
+        return native.Detach();
+    }
+    catch (...) { return nullptr; }
+}
+std::string ListOwner(ID3D12GraphicsCommandList* list) noexcept
+{
+    try { return list ? Where(*reinterpret_cast<void**>(list)) : std::string("null"); }
+    catch (...) { return {}; }
+}
 bool AdapterCapability(const LUID& luid, int& major, int& minor, std::string& name) noexcept
 {
     try { return Capability(luid, major, minor, name); } catch (...) { return false; }

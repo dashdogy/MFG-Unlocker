@@ -1,6 +1,7 @@
 #include "build_variant.h"
 #include "unified_control_paths.h"
 #include "status_transport.h"
+#include "file_replace.h"
 #include "ampere_policy.h"
 #include "nvidia_mfg_policy.h"
 #include "ui_dynamic_mfg.h"
@@ -943,7 +944,8 @@ BOOL WriteNativeControl(const std::string& input)
     const BOOL flushed = write && written == content.size()
         && FlushFileBuffers(file);
     CloseHandle(file);
-    if (!flushed || !MoveFileExW(temporary.c_str(), gNativeConfigPath.c_str(),
+    // GitHub issue 197: retried while a game's DirectStorage scan holds the file for a moment.
+    if (!flushed || !file_replace::MoveRetrying(temporary.c_str(), gNativeConfigPath.c_str(),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
     {
         DeleteFileW(temporary.c_str());
@@ -2280,7 +2282,7 @@ bool WriteDlss5Presets()
     const bool flushed=WriteFile(file,content.data(),static_cast<DWORD>(content.size()),&written,nullptr)
         && written==content.size() && FlushFileBuffers(file);
     CloseHandle(file);
-    if(!flushed || !MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
+    if(!flushed || !file_replace::MoveRetrying(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
         DeleteFileW(temporary.c_str());
         return false;
     }

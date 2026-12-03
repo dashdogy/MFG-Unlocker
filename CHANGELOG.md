@@ -3,6 +3,61 @@
 What changed in each release. Downloads and the full release notes are on
 [GitHub Releases](https://github.com/dashdogy/MFG-Unlocker/releases).
 
+## [V1.7.3](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.7.3) - 3 Dec 2026
+
+XeMFG standalone behind a game's DLSS Frame Generation generates the frame
+count you pick again. Since V1.7.2 the count never reached the frame generator
+in follow mode, so it stayed at 2x
+([#204](https://github.com/dashdogy/MFG-Unlocker/issues/204),
+[#207](https://github.com/dashdogy/MFG-Unlocker/issues/207),
+[#211](https://github.com/dashdogy/MFG-Unlocker/issues/211)).
+
+The Witcher 3: path-traced hair works again on patch 5.02, which loads a newer
+Agility SDK runtime. MFG Unlocker now accepts any Microsoft-signed runtime
+instead of a list of known files
+([#217](https://github.com/dashdogy/MFG-Unlocker/issues/217)). The crash
+right after the game turns frame generation off and on is fixed too
+([#208](https://github.com/dashdogy/MFG-Unlocker/issues/208)).
+
+On 30 and 20 series, games missing from NVIDIA's list that bring no usable
+DLSS Frame Generation files now get NVIDIA's own over the air, so frame
+generation can start (Horizon Zero Dawn Remastered,
+[#186](https://github.com/dashdogy/MFG-Unlocker/issues/186)). Vulkan games
+that bring their own NGX loader reach the driver's runtime
+(X4: Foundations, [#164](https://github.com/dashdogy/MFG-Unlocker/issues/164)),
+and in Vulkan games one repeated frame no longer drops the session to 2x.
+
+With XeMFG as OptiScaler's DLSS Frame Generation and ReShade loaded, XeMFG
+stays on the fast tensor core (CUDA) port.
+
+In Arknights: Endfield on Vulkan, switching XeMFG standalone on no longer holds
+the game's own frame generation off, and the menu shows why XeMFG can't run
+there. On Intel Arc in Vulkan games the provider's refusal is logged once
+instead of on every frame.
+
+With OptiScaler's XeFG output, the frame latency is no longer raised before
+anything is generated, which cuts input lag while frame generation is off
+(Starfield). Under Wine, a fault in XeLL's calls is contained instead of
+crashing the game (Wuthering Waves on Linux).
+
+Menu changes save again in GTA V Enhanced, whose DirectStorage held the
+settings file open ([#197](https://github.com/dashdogy/MFG-Unlocker/issues/197)).
+The menu has a Russian translation, thanks to KAPTOHKA
+([#187](https://github.com/dashdogy/MFG-Unlocker/issues/187)). The GPU name
+override covers RTX A-series, Quadro RTX and TITAN RTX cards and leaves the
+RTX 2000 Ada alone ([#214](https://github.com/dashdogy/MFG-Unlocker/issues/214)).
+
+Our OptiScaler build is optional now. V1.7.3 works with a current OptiScaler
+nightly, including XeMFG as OptiScaler's DLSS Frame Generation, which is now
+how XeMFG runs in Vulkan games: XeFG on Vulkan through our OptiScaler build is
+deprecated. Our build, unchanged from V1.7.2, still adds Dynamic MFG with the
+DLSSG output and its game fixes; see
+[OptiScaler](docs/optiscaler.md#which-optiscaler-build).
+
+The log now has the menu's progress in every state line, the loaded overlays
+and proxy DLLs, a crash dump when the game crashes while closing, and the stage
+at which a Vulkan device was lost.
+
 ## [V1.7.2](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.7.2) - 23 Nov 2026
 
 A bugfix release built from your V1.7.1 reports on GitHub and Discord.

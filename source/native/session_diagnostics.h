@@ -37,6 +37,9 @@ void WriteRaw(const wchar_t* line) noexcept;
 
 // DLL_PROCESS_DETACH of the backend module (loader lock held): flushes the queued lines, then the session end.
 void OnProcessDetach(bool processTerminating) noexcept;
+// modcensus.1: the overlays, capture hooks and local proxy DLLs loaded now, as text; true when the set changed since
+// the last call (session_diagnostics.cpp). One caller at a time.
+bool InjectedModulesChanged(wchar_t* text, size_t count) noexcept;
 
 // The patch worker's current start-up step (a literal). When the worker has not published its
 // first state 15 s after Start, the writer thread logs the step and writes <log>.hang.dmp once (threads and handles).

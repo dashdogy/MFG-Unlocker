@@ -39,6 +39,11 @@ void SetStandaloneDynamic(bool enabled, uint32_t targetFps, int rounding, bool a
 void SetGameFrameGeneration(bool on) noexcept;
 // A chain presents through XeFG under XeMFG standalone (the game's DLSS-G is then held at Off).
 bool ReplacesFrameGeneration() noexcept;
+// vkdeclined.1: the game created a Vulkan window surface, so it presents with Vulkan and XeMFG standalone's D3D12 host
+// will never be offered a chain here (xess_d3d12::ReplacesFrameGeneration). DeviceRefusal: why the layer declined the
+// game's last device ("intel_adapter", "swapchain_extension_VK_KHR_present_wait", ...), empty when it did not.
+bool VulkanGame() noexcept;
+std::string DeviceRefusal() noexcept;
 // vkprov.1: the XeMFG DLSS-G provider is wanted (its shim sits in OptiScaler's custom DLSSG folder): instances and
 // devices created from now on get the layer's API version, extensions and features, never its queues.
 void SetProvider(bool on) noexcept;

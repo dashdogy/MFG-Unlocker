@@ -161,6 +161,10 @@ bool InstallVulkanRoute(HMODULE, const wchar_t*, uint64_t generation, bool runti
 // True arms the thunk for this one call on this thread; a thunk entered without
 // it keeps refusing (the entry's rejected target).
 bool DivertNativeVulkanCall(entry_detour::Handle entry, bool create, uintptr_t feature) noexcept;
+// GitHub issue 164: the entry is a Vulkan runtime Create/Create1/Evaluate of a game-local NGX intermediary (legacy
+// sl.common 2.7.30 embeds NGX's exports), not of NVIDIA's installed runtime. On RTX 30 it forwards natively: the
+// intermediary calls the driver's runtime, whose route admits the feature.
+bool VulkanRuntimeIntermediary(entry_detour::Handle entry) noexcept;
 // A provider-entry FG Create on RTX 40/50 (the Vulkan one, from the patcher's
 // gate): outside a tracked runtime Create it makes the lifetime tracker inexact.
 void ObserveProviderFrameGenerationCreate() noexcept;

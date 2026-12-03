@@ -3,13 +3,31 @@
 #include "overlay_platform.h"
 #include "overlay_native.h"
 #include "single_overlay.h"
+#include "overlay_stage.h"
 #include <atomic>
+#include <cstdio>
+#include <cwchar>
 namespace single_overlay::install {
 namespace {
 std::atomic<State> state{State::Uninitialized};
 std::atomic<Reason> reason{Reason::None};
 std::atomic<uint32_t> inputs{0};
 std::atomic<unsigned> inputState{0};
+}
+void DescribeStage(wchar_t* text, size_t count) noexcept {
+    if (!text || !count) return;
+    _snwprintf_s(text, count, _TRUNCATE,
+        L" menu(state=%u reason=%u factories=%llu/%llu chains=%llu/%llu presents=%llu input=%u/%u keys=%llu opens=%llu)",
+        static_cast<unsigned>(state.load(std::memory_order_acquire)),
+        static_cast<unsigned>(reason.load(std::memory_order_acquire)),
+        static_cast<unsigned long long>(stage::Read(stage::eFactoriesWrapped)),
+        static_cast<unsigned long long>(stage::Read(stage::eFactoryReturns)),
+        static_cast<unsigned long long>(stage::Read(stage::eChainsWrapped)),
+        static_cast<unsigned long long>(stage::Read(stage::eSwapchainCreations)),
+        static_cast<unsigned long long>(stage::Read(stage::ePresents)),
+        inputState.load(std::memory_order_acquire), inputs.load(std::memory_order_acquire),
+        static_cast<unsigned long long>(stage::Read(stage::eMenuKeys)),
+        static_cast<unsigned long long>(stage::Read(stage::eMenuOpens)));
 }
 State Current() noexcept { return state.load(std::memory_order_acquire); }
 Reason UnavailableReason() noexcept { return reason.load(std::memory_order_acquire); }

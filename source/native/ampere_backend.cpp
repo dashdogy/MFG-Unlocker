@@ -1097,6 +1097,26 @@ bool ReadEvaluationInput(const NVSDK_NGX_Parameter* parameters, EvaluationInput&
 
 // The same parameter reads; the output descriptor is resolved to its VkImage
 // (ampere_vulkan_output.h). Sizes and format must then stay fixed per feature.
+// outputreuse.1: one more interval was refused because the wrapper gave an index an output the interval already
+// used. True once the feature should latch at 2x (ampere_policy::Feature). Until then only that interval is lost and
+// the next clean one certifies the feature's capacity again; each refusal is logged, so a log shows whether the
+// wrapper shares its output for one interval or for all of them.
+bool NoteRepeatedOutput(ampere_policy::Feature& feature, const EvaluationInput& input) noexcept
+{
+    const bool latch = feature.LatchRepeatedOutput();
+    if (!latch)
+    {
+        wchar_t detail[256]{};
+        swprintf_s(detail, L"Ampere wrapper reused one output for generated frames 1..%d (count=%d frame=%llu "
+            L"api=%u flipMeteringObserved=%d); this interval is refused, the feature keeps its capacity (%u of %u)",
+            input.index, input.count, static_cast<unsigned long long>(input.frame), feature.api,
+            ampere_flip_metering::Observing() ? 1 : 0, feature.unmeteredRepeats,
+            ampere_policy::Feature::kUnmeteredRepeatAllowance);
+        Report(detail);
+    }
+    return latch;
+}
+
 bool ReadVulkanEvaluationInput(const NVSDK_NGX_Parameter* parameters, EvaluationInput& input,
     VulkanOutput* view = nullptr, EvaluationReads* observation = nullptr, uint64_t legacySerial = 0) noexcept
 {
@@ -1970,21 +1990,22 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
         // A wrapper that shares one output across the batch cannot present
         // distinct generated frames. Keep this feature at 2x instead of
         // re-certifying MFG on the next 2x batch (a 2x/3x alternation).
-        // With the flip-metering path observing SetFlipConfig, a refused
-        // repeat is the batch before the wrapper's first metered call; the
-        // next metered batch is admitted, so the feature is not latched
-        // (within a small allowance, ampere_policy::Feature).
+        // outputreuse.1: only once the repeats outlast a small allowance
+        // (ampere_policy::Feature). A single shared interval is refused and the
+        // feature keeps its capacity: the wrapper's first interval can share a
+        // surface, and on the flip-metering path the interval before the first
+        // metered SetFlipConfig does.
         if (rejected == 0x20u && !found->outputReuseLatched
             && found->batch.DuplicateOutput(input.frame, input.count, input.index,
                 reinterpret_cast<uintptr_t>(input.output))
-            && found->LatchRepeatedOutput(ampere_flip_metering::Observing()))
+            && NoteRepeatedOutput(*found, input))
         {
             found->outputReuseLatched = true;
             gOutputReuseLatches.fetch_add(1, std::memory_order_relaxed);
-            wchar_t detail[224]{};
-            swprintf_s(detail, L"Ampere wrapper reused one output for generated frames 1..%d (count=%d frame=%llu); "
-                L"this feature stays at 2x until it is recreated", input.index, input.count,
-                static_cast<unsigned long long>(input.frame));
+            wchar_t detail[256]{};
+            swprintf_s(detail, L"Ampere wrapper reused one output for generated frames 1..%d (count=%d frame=%llu) in "
+                L"%u intervals without a clean one between; this feature stays at 2x until it is recreated",
+                input.index, input.count, static_cast<unsigned long long>(input.frame), found->unmeteredRepeats);
             Report(detail);
         }
         if (!found->rejectionReported)
@@ -2048,6 +2069,7 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
             std::memory_order_release);
         if (input.index == input.count)
         {
+            if (input.count > 1) found->MultiFrameIntervalCompleted();
             gSubmittedBatches.fetch_add(1);
             if (found->recoveryPending)
             {
@@ -2894,14 +2916,14 @@ NVSDK_NGX_Result VulkanEvaluate(size_t I, void* command, const NVSDK_NGX_Handle*
         if (rejected == 0x20u && !found->outputReuseLatched
             && found->batch.DuplicateOutput(input.frame, input.count, input.index,
                 reinterpret_cast<uintptr_t>(input.output))
-            && found->LatchRepeatedOutput(ampere_flip_metering::Observing()))
+            && NoteRepeatedOutput(*found, input))
         {
             found->outputReuseLatched = true;
             gOutputReuseLatches.fetch_add(1, std::memory_order_relaxed);
-            wchar_t detail[224]{};
-            swprintf_s(detail, L"Ampere wrapper reused one output for generated frames 1..%d (count=%d frame=%llu); "
-                L"this feature stays at 2x until it is recreated", input.index, input.count,
-                static_cast<unsigned long long>(input.frame));
+            wchar_t detail[256]{};
+            swprintf_s(detail, L"Ampere wrapper reused one output for generated frames 1..%d (count=%d frame=%llu) in "
+                L"%u intervals without a clean one between; this feature stays at 2x until it is recreated",
+                input.index, input.count, static_cast<unsigned long long>(input.frame), found->unmeteredRepeats);
             Report(detail);
         }
         if (!found->rejectionReported)
@@ -2958,6 +2980,7 @@ NVSDK_NGX_Result VulkanEvaluate(size_t I, void* command, const NVSDK_NGX_Handle*
             std::memory_order_release);
         if (input.index == input.count)
         {
+            if (input.count > 1) found->MultiFrameIntervalCompleted();
             gSubmittedBatches.fetch_add(1);
             if (found->recoveryPending)
             {
@@ -4550,6 +4573,20 @@ bool DivertNativeVulkanCall(entry_detour::Handle entry, bool create, uintptr_t f
         gNativeVulkanDivert = entry;
         return true;
     }
+    return false;
+}
+
+// GitHub issue 164 (X4: Foundations, legacy Streamline 2.7.30 on RTX 30): sl.common embeds NGX's exports, so its runtime
+// entries were diverted to this route's thunk, which has no capability bootstrap there (InspectRuntimeLayout leaves a
+// game-local intermediary unhooked): the Create was rejected with 122 and the legacy wrapper crashed on the rejection.
+bool VulkanRuntimeIntermediary(entry_detour::Handle entry) noexcept
+{
+    if (!entry) return false;
+    std::lock_guard lock(gCalls);
+    for (const auto& route : gRoutes)
+        if (route.runtime && route.module && route.runtimeInspected && !route.runtimeDriverOwned
+            && (route.vkCreate == entry || route.vkCreate1 == entry || route.vkEvaluate == entry))
+            return true;
     return false;
 }
 

@@ -7,6 +7,7 @@
 #include "overlay_dx11.h"
 #include "overlay_graphics_api.h"
 #include "overlay_install.h"
+#include "overlay_stage.h"
 #include "overlay_platform.h"
 #include "optiscaler_host.h"
 #include "vsync_control.h"
@@ -127,6 +128,7 @@ void ModuleAt(const void* address,wchar_t* text,size_t count) noexcept {
 std::atomic<uint64_t> creationsLogged{0};
 constexpr uint64_t kCreationLines=16;
 void LogSwapchainCreation(const char* method,void* caller,IUnknown* below,HRESULT hr,IUnknown* chain,bool outer) noexcept {
+    stage::Note(stage::eSwapchainCreations);
     const uint64_t line=creationsLogged.fetch_add(1,std::memory_order_relaxed)+1;
     if (line>kCreationLines) return;
     wchar_t from[160]{},factory[224]{},created[224]{},text[900]{};
@@ -475,7 +477,9 @@ public:
         return true;
     }
     SwapchainProxy(ComPtr<IDXGISwapChain>&& base,IDXGIFactory* factory,dx12::Session* session,unsigned v) noexcept
-        : original(std::move(base)),interfaces(original.Get(),v),parent(factory),renderer(session),version(v) { ++chains; }
+        : original(std::move(base)),interfaces(original.Get(),v),parent(factory),renderer(session),version(v) {
+        ++chains; stage::Note(stage::eChainsWrapped);
+    }
     ~SwapchainProxy() {
         dx12::DestroySession(renderer);
         dx11::DestroySession(renderer11);
@@ -565,6 +569,7 @@ public:
         const bool probe=!(flags & DXGI_PRESENT_TEST)&&latency_probe::Recording();
         const int64_t probeEntry=probe?latency_probe::Now():0;
         Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; PresentCall call(this);
+        if (call.outer && !(flags & DXGI_PRESENT_TEST)) stage::Note(stage::ePresents);
 #if MFG_UNLOCK_XESS
         if (call.outer && providerChain && !(flags & DXGI_PRESENT_TEST))
             xess_mod::PreparePresent(providerChain.Get(), providerGeneration);
@@ -597,6 +602,7 @@ public:
         const bool probe=!(flags & DXGI_PRESENT_TEST)&&latency_probe::Recording();
         const int64_t probeEntry=probe?latency_probe::Now():0;
         Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; PresentCall call(this);
+        if (call.outer && !(flags & DXGI_PRESENT_TEST)) stage::Note(stage::ePresents);
 #if MFG_UNLOCK_XESS
         if (call.outer && providerChain && !(flags & DXGI_PRESENT_TEST))
             xess_mod::PreparePresent(providerChain.Get(), providerGeneration);
@@ -1374,6 +1380,7 @@ bool WrapHostSwapchain(IDXGISwapChain** output,IUnknown* queue,IDXGIFactory* par
 #endif
 
 void WrapFactory(REFIID iid,void** output) noexcept {
+    if (output&&*output) stage::Note(stage::eFactoryReturns);
     if (!output||!*output||!single_module::OverlayAllowed()||Version(iid,factoryIids)<0||liveFactories.load()>=64) return;
     Capacity capacity(liveFactories); if(!capacity.held)return;
     InternalScope internal;
@@ -1388,6 +1395,7 @@ void WrapFactory(REFIID iid,void** output) noexcept {
     *output=static_cast<IDXGIFactory7*>(proxy);
     returned->Release();
     gDxgiHooked.store(true);
+    stage::Note(stage::eFactoriesWrapped);
     install::FactoryReady();
 }
 // [Overlay] MenuOnOutputFrames=0 in RTX40MFG-UI.ini (beside the game) keeps

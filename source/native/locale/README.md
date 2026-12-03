@@ -6,7 +6,7 @@ Weblate or any text editor can open it. Every catalog is compiled into
 `MFGUnlocker.dll`, so the release stays a single file.
 
 Shipped: `zh-CN.po` (Simplified Chinese, Microsoft YaHei UI), `uk-UA.po`
-(Ukrainian, Segoe UI), `it-IT.po` (Italian, Segoe UI), `sv-SE.po` (Swedish,
+(Ukrainian, Segoe UI), `ru-RU.po` (Russian, Segoe UI), `it-IT.po` (Italian, Segoe UI), `sv-SE.po` (Swedish,
 Segoe UI), `tr-TR.po` (Turkish, Segoe UI), `vi-VN.po` (Vietnamese, Segoe UI) and
 `fr-FR.po` (French, Segoe UI).
 

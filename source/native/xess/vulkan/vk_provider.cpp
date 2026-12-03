@@ -45,7 +45,7 @@ constexpr VkImageLayout kGameLayout = VK_IMAGE_LAYOUT_GENERAL;   // prototype: t
     X(vkCmdDispatch) X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateShaderModule) X(vkDestroyShaderModule)              \
     X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) \
-    X(vkGetQueryPoolResults)
+    X(vkGetQueryPoolResults) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences)
 
 struct Device
 {
@@ -300,6 +300,26 @@ std::string TimingFields(Device& d)
     return text;
 }
 
+// vkstage.1 (V1.7.3): whether the game's device is lost, from a fresh fence (a wait of no time answers
+// VK_ERROR_DEVICE_LOST on a lost device, VK_TIMEOUT otherwise). World War Z (V1.7.2 rc.1, RTX 3080 Ti) lost its device
+// right after the provider's preparation: Streamline's next submit answered -4, and no line said at which step.
+// Logged for every stage that finds the device lost. Under gDevice.mutex.
+bool DeviceLost(Device& d, const char* stage)
+{
+    if (!d.device || !d.vkCreateFence || !d.vkDestroyFence || !d.vkWaitForFences) return false;
+    const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    VkResult result = d.vkCreateFence(d.device, &info, nullptr, &fence);
+    if (result == VK_SUCCESS && fence != VK_NULL_HANDLE)
+    {
+        result = d.vkWaitForFences(d.device, 1, &fence, VK_TRUE, 0);
+        d.vkDestroyFence(d.device, fence, nullptr);
+    }
+    if (result != VK_ERROR_DEVICE_LOST) return false;
+    Log("vk_provider_device_lost", std::string("\"stage\":\"") + stage + "\"");
+    return true;
+}
+
 // The xvk device, XeFG's internal entry points on the route's pair (unlocked, ported model) and the copy pipelines.
 // Under gDevice.mutex. ngxprov.1: a refusal is final for the device and, the game having one device, for the
 // process: it is noted for the shim's Refusal and MaxGeneratedFrames.
@@ -316,7 +336,12 @@ bool EnsureDevice(Device& d)
 bool PrepareDevice(Device& d)
 {
     xess_vulkan::ProviderDevice record;
-    if (!xess_vulkan::FindProviderDevice(d.device, record)) { d.reason = "device_not_prepared"; return false; }
+    if (!xess_vulkan::FindProviderDevice(d.device, record)) {
+        // vkdeclined.1: the layer's own refusal of the game's device says why ("intel_adapter", an API version, ...).
+        const std::string why = xess_vulkan::DeviceRefusal();
+        d.reason = why.empty() ? "device_not_prepared" : "device_not_prepared_" + why;
+        return false;
+    }
     d.physical = record.physical;
     d.instance = record.instance;
     d.gipa = record.gipa;
@@ -328,6 +353,8 @@ bool PrepareDevice(Device& d)
     MFG_PROVIDER_FNS(MFG_LOAD)
 #undef MFG_LOAD
     if (!complete) { d.reason = "device_functions"; return false; }
+    // vkstage.1: the device's health before and after each step that creates objects on it.
+    if (DeviceLost(d, "before_preparation")) { d.reason = "device_lost_before_preparation"; return false; }
     std::string why;
     const HMODULE fg = xess_vulkan::ProviderRuntime(why);
     if (!fg) { d.reason = "runtime_" + why; return false; }
@@ -341,11 +368,14 @@ bool PrepareDevice(Device& d)
     desc.recordedFamily = d.family;
     desc.tensorExtensions = record.tensorExtensions; desc.binaryImportSpec = record.binaryImportSpec; desc.imageViewHandleSpec = record.imageViewHandleSpec;
     if (FAILED(xvk::CreateDevice(desc, IID_PPV_ARGS(&d.d3d))) || !d.d3d) { d.reason = "xvk_device"; return false; }
+    if (DeviceLost(d, "xvk_device")) { d.reason = "device_lost_at_xvk_device"; return false; }
     if (!xess_mod::PrepareProvider(d.d3d.Get(), why)) { d.reason = "route_" + why; return false; }
     xess_vulkan::InstallConfiguredTensorCores(d.d3d.Get());
+    if (DeviceLost(d, "tensor_cores")) { d.reason = "device_lost_at_tensor_cores"; return false; }
     if (!xefg_internal::Resolve(fg, d.api, why)) { d.reason = "xefg_" + why; return false; }
     if (!CreatePipelines(d)) { d.reason = "copy_pipelines"; return false; }
     PrepareTiming(d);
+    if (DeviceLost(d, "copy_pipelines")) { d.reason = "device_lost_at_copy_pipelines"; return false; }
     d.ready = true;
     d.reason.clear();
     Log("vk_provider_ready", "\"family\":" + std::to_string(d.family) + ",\"xefg\":\"" + d.api.family + "\",\"generated\":" +
@@ -605,7 +635,15 @@ int32_t VulkanCreateFeature(VkDevice device, VkCommandBuffer, NVSDK_NGX_Paramete
         std::lock_guard lock(gDevice.mutex);
         if (device && gDevice.device && device != gDevice.device) return Ngx(NVSDK_NGX_Result_FAIL_PlatformError);
         if (!EnsureDevice(gDevice)) {
-            Log("vk_provider_refused", "\"reason\":\"" + Escape(gDevice.reason) + "\"");
+            // vkdeclined.1: OptiScaler asks again every frame (4,590 lines in under three minutes on an Arc B390), so
+            // the refusal is logged when its reason changes and then once per 600 calls. Under gDevice.mutex.
+            static std::string loggedReason;
+            static uint64_t refusals = 0;
+            ++refusals;
+            if (loggedReason != gDevice.reason || refusals % 600 == 0) {
+                loggedReason = gDevice.reason;
+                Log("vk_provider_refused", "\"reason\":\"" + Escape(gDevice.reason) + "\",\"calls\":" + std::to_string(refusals));
+            }
             return Ngx(NVSDK_NGX_Result_FAIL_FeatureNotSupported);
         }
         *feature = new Feature();   // XeFG's context comes with the first evaluation, once the inputs are known
@@ -631,6 +669,8 @@ int32_t VulkanEvaluate(VkCommandBuffer command, void* handle, NVSDK_NGX_Paramete
         const NVSDK_NGX_Resource_VK* backbuffer = ImageParameter(parameters, "DLSSG.Backbuffer");
         if (!xvk::BeginRecording(d.d3d.Get(), command)) return Ngx(NVSDK_NGX_Result_FAIL_PlatformError);
         ++f.evaluations;
+        // vkstage.1: once the host has submitted this feature's first evaluations (XeFG's context, then a batch).
+        if (f.evaluations == 2 || f.evaluations == 8) DeviceLost(d, f.evaluations == 2 ? "after_first_evaluation" : "after_evaluations");
         Stamp(d, command, 0);
         // vkprov.3: batches start as ngx_provider::NewBatch says. pluginprov.2: DLSSG.EnableInterp 0 pauses generation
         // for this frame (a menu, a loading screen): no XeFG work, the next batch starts without a previous frame. Each

@@ -62,9 +62,11 @@ under `[FrameGen]`) and choose the frame count in its menu. See
 OptiScaler's frame limit applies to output frames: at 6x, a 117 FPS limit
 leaves about 19.5 real frames per second, so raise or remove it.
 
-**XeMFG in Vulkan games** runs on OptiScaler's XeFG-on-Vulkan path with any
-frame generation input. It needs
-[our OptiScaler build](optiscaler.md#which-optiscaler-build).
+**XeMFG in Vulkan games** runs as
+[OptiScaler's DLSS Frame Generation](#xemfg-as-optiscalers-dlss-frame-generation).
+The XeFG-on-Vulkan output of
+[our OptiScaler build](optiscaler.md#which-optiscaler-build) still works but
+is deprecated and will be removed.
 
 **Dynamic XeMFG** (XeMFG standalone has its own, above) needs OptiScaler with
 Dynamic MFG for XeFG
@@ -93,7 +95,8 @@ generated frame is made when DLSS Frame Generation asks for it, as XeSS Frame
 Generation spreads its own frames.
 
 1. Install MFG Unlocker as an OptiScaler plugin (`MFGUnlocker.asi` in
-   `OptiScaler\plugins`, `LoadAsiPlugins = true` under `[Plugins]`) with
+   `OptiScaler\plugins`, `LoadAsiPlugins = true` under `[Plugins]`) with an
+   OptiScaler nightly from nightly-20261122 on, or
    [our OptiScaler build](optiscaler.md#which-optiscaler-build). MFG Unlocker
    registers its provider with OptiScaler under the name `MFGUnlocker`, so no
    extra DLL is needed. Without the plugin the provider does not load and
@@ -114,10 +117,9 @@ SDK's `libxess_fg.dll`) or 1.3.4.95; with another version the provider stays
 unloaded and OptiScaler says it fell back. In DirectX 12 games the motion
 vectors must cover the same pixel area as the depth (the game's own rectangles
 are used when it passes them), and the game's UI texture is not used (its
-HUD-less image is). With `FGInput = NvngxFG` in Vulkan games, stock OptiScaler
-applies its frame limit to each generated frame once more, which drops the
-frame rate far below the limit; set `FramerateLimit = 0` there, or use our
-OptiScaler build. When the route does not start, the RTXMFG log names the
+HUD-less image is). Dynamic MFG on this route needs
+[our OptiScaler build](optiscaler.md#which-optiscaler-build). When the route
+does not start, the RTXMFG log names the
 reason (`ngx_provider_registered` with `"selected":false`,
 `ngx_provider_unavailable`, or `vk_provider_refused` / `d3d12_provider_refused`).
 

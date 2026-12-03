@@ -36,6 +36,11 @@ void VulkanReady() noexcept;
 void D3D11Ready() noexcept;
 bool PrepareInput() noexcept;
 bool InputReady() noexcept;
+// menustage.1: the menu's funnel (overlay_stage.h) as text for the session log's state lines, appended at `text`
+// (" menu(...)", truncated to `count`): install state and reason, factories wrapped/returned, swap chains
+// wrapped/created, the game's Presents on wrapped chains, input (0 not asked, 1 preparing, 2 ready, 3 failed) and its
+// imports, menu keys seen and menu opens.
+void DescribeStage(wchar_t* text, size_t count) noexcept;
 State Current() noexcept;
 Reason UnavailableReason() noexcept;
 

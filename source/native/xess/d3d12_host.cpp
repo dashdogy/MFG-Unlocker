@@ -28,6 +28,7 @@
 #include "frame_gen_target.h"
 #include "module_list.h"
 #include "live_move_policy.h"
+#include "vulkan/vk_host.h"
 #include <d3d12.h>
 #include <xefg_swapchain.h>
 #include <xefg_swapchain_d3d12.h>
@@ -742,7 +743,12 @@ bool ReplacesFrameGeneration() noexcept
     // its own it would stay On through the move and crash in sl.dlss_g's Present. Switched on, it starts with the move
     // asked for; a move that does not happen gives the game its DLSS-G back (gNativeBeforeOn) when the wait ends.
     if (!gEnabled.load()) return !gHost.chains.empty();
-    return !gHost.chains.empty() || pending || (!gDeclinedWhileOn.load() && !gNativeBeforeOn.load());
+    // vkdeclined.1: before any chain, the hold waits for the game's D3D12 chain to be taken or declined. A Vulkan game
+    // never creates one: in Arknights: Endfield (V1.7.2) the game's DLSS-G stayed Off for as long as the switch was on
+    // while the Vulkan host had declined the device. There the Vulkan host holds DLSS-G for a chain it takes
+    // (xess_vulkan::ReplacesFrameGeneration); otherwise the game keeps its own frame generation.
+    const bool awaitingChain = !gDeclinedWhileOn.load() && !gNativeBeforeOn.load() && !xess_vulkan::VulkanGame();
+    return !gHost.chains.empty() || pending || awaitingChain;
 }
 
 void GameFrameGeneration(bool on) noexcept

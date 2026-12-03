@@ -3,6 +3,7 @@
 #include "ampere_provider_arch.h"
 #include "nvidia_mfg_policy.h"
 #include <iostream>
+#include <string>
 using namespace streamline_ota_policy;
 unsigned checks = 0, failures = 0;
 void Check(bool ok, const char* text)
@@ -46,6 +47,31 @@ int main()
         const auto already = Apply(original | kAllowOta | kLoadDownloadedPlugins, true, true, true, Gpu::eUnknown, gpu);
         Check(!already.allowOtaForced && !already.loadDownloadedPluginsForced
             && !already.fullOtaSuppressed, "already enabled native flags remain accurately reported");
+    }
+    {
+        // GitHub issue 186: an unlisted title that ships no usable provider (Horizon Zero Dawn Remastered) gets NGX's
+        // own OTA on RTX 30, so a signed provider is mapped while Streamline starts; its plug-ins stay the game's.
+        const auto early = Apply(original, false, true, true, Gpu::eUnknown, Gpu::eAmpere, false, false);
+        Check(early.flags == (original | kAllowOta) && early.allowOtaForced && !early.loadDownloadedPluginsForced
+            && !early.fullOtaRequested && !early.fullOtaSuppressed && early.reason == Reason::eProviderAmpere,
+            "unlisted RTX 30 title without a provider gets NGX OTA only");
+        Check(Apply(original, false, true, true, Gpu::eAmpere, Gpu::eUnknown, false, false).flags == (original | kAllowOta),
+            "selected RTX 30 as well");
+        Check(std::string(ReasonName(Reason::eProviderAmpere)) == "rtx30-provider-ota", "provider OTA reason name");
+        Check(Apply(original, false, true, true, Gpu::eUnknown, Gpu::eAmpere, false, true).flags == original,
+            "a game's own usable provider keeps the original flags");
+        Check(Apply(original, false, true, true, Gpu::eAda, Gpu::eUnknown, false, false).flags == original,
+            "RTX 40 without a provider keeps the original flags");
+        Check(Apply(original, false, true, true, Gpu::eConflict, Gpu::eAmpere, false, false).flags == original,
+            "an adapter conflict keeps the original flags");
+        for (unsigned fault = 0; fault < 3; ++fault)
+            Check(Apply(original, false, fault != 0, fault != 1, Gpu::eUnknown, Gpu::eAmpere, fault == 2, false).flags
+                == original, "incompatible host, missing loader or native pin keeps the original flags");
+        const auto already = Apply(original | kAllowOta, false, true, true, Gpu::eUnknown, Gpu::eAmpere, false, false);
+        Check(already.flags == (original | kAllowOta) && !already.allowOtaForced, "a host that allows OTA is reported as is");
+        const auto listed = Apply(original, true, true, true, Gpu::eUnknown, Gpu::eAmpere, false, false);
+        Check(listed.flags == (original | kAllowOta | kLoadDownloadedPlugins) && listed.reason == Reason::eEarlyAmpere,
+            "an official 6x title keeps the coherent downloaded set");
     }
     const auto unknown = Apply(original, true, true, true, Gpu::eUnknown, Gpu::eUnknown);
     Check(unknown.flags == original && unknown.fullOtaRequested && unknown.fullOtaSuppressed

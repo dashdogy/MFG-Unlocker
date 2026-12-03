@@ -86,6 +86,11 @@ private:
     void Escape(const char*) noexcept;
     std::atomic<ULONG> refs_{1};
     ID3D12GraphicsCommandList* real_{};
+    // cudawrap.1: the list the kernels launch on. real_ itself, or the runtime's list a wrapper's real_ forwards to
+    // (wrapped_: its own reference): XeFG's calls still go through the wrapper, which translates its own objects.
+    ID3D12GraphicsCommandList* launch_{};
+    bool wrapped_{};
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> nativeHeap_;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList2> list2_;
     ListState state_{};
     bool escaped_{}, disabled_{}, loggedBind_{};

@@ -65,14 +65,24 @@ int main()
     Check(order.failed, "a repeat completed without flip metering fails the interval");
     Check(!order.Accepts(80, 3, 3, 0xC00, true) && order.Accepts(81, 3, 1, 0xC00, true),
         "a failed interval still recovers only at index 1 of a newer frame");
-    ampere_policy::Feature unobserved{};
-    Check(unobserved.LatchRepeatedOutput(false), "without an observed SetFlipConfig a repeat latches at once");
+    // outputreuse.1: a shared first interval (Indiana Jones on Vulkan, Oblivion Remastered) no longer latches at once.
+    ampere_policy::Feature transient{};
+    Check(!transient.LatchRepeatedOutput(), "one repeated output does not latch the feature");
+    transient.MultiFrameIntervalCompleted();
+    Check(transient.unmeteredRepeats == 0, "a completed multi-frame interval restores the allowance");
+    bool transientLatched = false;
+    for (uint32_t i = 0; i < 3 * ampere_policy::Feature::kUnmeteredRepeatAllowance; ++i)
+    {
+        transientLatched |= transient.LatchRepeatedOutput();
+        transient.MultiFrameIntervalCompleted();
+    }
+    Check(!transientLatched, "repeats with clean multi-frame intervals between them never latch");
     ampere_policy::Feature observed{};
     bool latchedEarly = false;
     for (uint32_t i = 0; i < ampere_policy::Feature::kUnmeteredRepeatAllowance; ++i)
-        latchedEarly |= observed.LatchRepeatedOutput(true);
-    Check(!latchedEarly && observed.LatchRepeatedOutput(true),
-        "while observing, unmetered repeats latch only past the allowance");
+        latchedEarly |= observed.LatchRepeatedOutput();
+    Check(!latchedEarly && observed.LatchRepeatedOutput(),
+        "repeats without a clean interval between latch only past the allowance");
     observed.handle = 1;
     Check(observed.Release(true) && observed.unmeteredRepeats == 0, "release clears the allowance with the feature");
     Batch finished;

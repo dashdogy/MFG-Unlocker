@@ -173,8 +173,9 @@ struct FlipQueue
     // Watchdog: when the gate last made progress or became busy again (presenting threads and meter).
     std::atomic<int64_t> progressNs{};
     // latency: the native chain's maximum frame latency now, moved per batch (AdjustNativeLatency) between baseLatency
-    // (XeFG's own, at most 3) and maxLatency (the raised chain's buffers - 1). After StartQueue only first outputs, on
-    // XeFG's presenter thread, touch maxLatency. buffers is read again after a resize (RefreshNativeCapacity).
+    // (XeFG's own, at most 3) and maxLatency (the chain's capacity, buffers - 1), and back to baseLatency while XeFG
+    // generates nothing (idlelatency.1, RestoreIdleLatency). After StartQueue only first outputs, on XeFG's presenter
+    // thread, touch maxLatency. buffers is read again after a resize (RefreshNativeCapacity).
     std::atomic<uint32_t> buffers{};
     uint32_t baseLatency{}, maxLatency{};
     std::atomic<uint32_t> latency{};
@@ -362,6 +363,9 @@ struct Owner
     // for it as without the queue. Written by the batch's first output.
     std::atomic<bool> sdkPace{};
     std::atomic<unsigned> ungatedLogs{};
+    // idlelatency.1: Presents in a row from none of a batch's sites (XeFG generated nothing for them) while the native
+    // chain's maximum frame latency is above XeFG's own (RestoreIdleLatency).
+    std::atomic<uint32_t> idlePresents{};
     // flip_queue_small_chain written (once per owner).
     std::atomic<bool> smallChainLogged{};
     bool Queued() const noexcept
@@ -2056,8 +2060,8 @@ HWND NativeWindow(const Owner& owner) noexcept
 
 // XeFG waits on its native swap chain's frame-latency waitable before each native Present (0x21F730) and sets the
 // latency to at most 3; with more back buffers (NativeBuffersScope) the queue can hold buffers - 1 Presents. DXGI adds
-// waitable credits when the limit rises. Before the first Present of a new owner. Under OptiScaler the menu caps the
-// buffers (8, 16 with its fix; sdk_pacing.h), so a latency of 7 or 15.
+// waitable credits when the limit rises. Under OptiScaler the menu caps the buffers (8, 16 with its fix; sdk_pacing.h),
+// so a latency of 7 or 15. idlelatency.1: no longer at the queue's start; from the first batch's first output.
 uint32_t RaiseNativeLatency(const Owner& owner, uint32_t latency) noexcept
 {
     try
@@ -2105,12 +2109,12 @@ const char* StartQueue(Owner& owner) noexcept
         queue->buffers.store(buffers, std::memory_order_release);
         queue->window = NativeWindow(owner);
         queue->baseLatency = latency;
-        if (buffers > latency+1)
-        {
-            if (const auto raised = RaiseNativeLatency(owner, buffers-1)) latency = raised;
-            else queue->latencyRefused = true;
-        }
-        queue->maxLatency = latency;
+        // idlelatency.1 (V1.7.3): the limit is raised by the first batch (AdjustNativeLatency, or to the capacity for
+        // a batch that is not gated) and no longer here. Raised at the queue's start it stayed at buffers - 1 (9 on a
+        // 10-buffer chain) while nothing was generated, so up to nine of the game's frames could queue whenever it
+        // outran the display: Starfield's menu lagged with the plug-in loaded and frame generation off. A chain that
+        // refuses the raise is found out by that first batch (latencyRefused).
+        queue->maxLatency = cadence::ChainCapacity(buffers, latency);
         queue->latency.store(latency, std::memory_order_release);
         // pacerfix.2: the display statistics read XeFG's native chain through the table proven here (slots 0-18 cover
         // GetFrameStatistics, slot 16); the stats snapshot and (opt-in) the trace ring are made once, now.
@@ -2136,11 +2140,11 @@ const char* StartQueue(Owner& owner) noexcept
 // next batch's first output), between XeFG's own latency and buffers - 1 (off: buffers - 1). A deeper limit lets whole
 // batches wait after the game's Present returned, where the pacing cannot see them; bounded, the same wait holds the
 // Present and moves before the input. From the batch's first output, outside the owner's gate lock (flip_queue_latency).
-void AdjustNativeLatency(const Owner& owner, FlipQueue& queue, uint32_t outputs) noexcept
+// `wanted` lies between baseLatency and maxLatency; `why`: "batch" (a gated batch), "ungated" (a batch the queue does
+// not gate keeps the whole capacity, as when the limit was raised at the queue's start).
+void ApplyNativeLatency(const Owner& owner, FlipQueue& queue, uint32_t wanted, uint32_t outputs, const char* why) noexcept
 {
     if (queue.maxLatency <= queue.baseLatency) return; // not raised: XeFG's own
-    const uint32_t wanted = latency_pacing::Enabled(latencyMode.load(std::memory_order_acquire))
-        ? std::clamp(outputs+1, queue.baseLatency, queue.maxLatency) : queue.maxLatency;
     const uint32_t current = queue.latency.load(std::memory_order_acquire);
     if (wanted == current) return;
     const uint32_t applied = RaiseNativeLatency(owner, wanted);
@@ -2152,9 +2156,52 @@ void AdjustNativeLatency(const Owner& owner, FlipQueue& queue, uint32_t outputs)
             xess_mod::WriteLog("flip_queue_latency", "\"generation\":"+std::to_string(owner.generation)+
                 ",\"outputs\":"+std::to_string(outputs)+",\"wanted\":"+std::to_string(wanted)+
                 ",\"was\":"+std::to_string(current)+",\"applied\":"+std::to_string(applied)+
-                ",\"buffers\":"+std::to_string(queue.buffers.load())+",\"local_time\":\""+LocalClock()+"\"");
+                ",\"buffers\":"+std::to_string(queue.buffers.load())+",\"why\":\""+why+"\",\"local_time\":\""+
+                LocalClock()+"\"");
         }
         catch (...) {}
+}
+
+void AdjustNativeLatency(const Owner& owner, FlipQueue& queue, uint32_t outputs) noexcept
+{
+    if (queue.maxLatency <= queue.baseLatency) return; // not raised: XeFG's own
+    const uint32_t wanted = latency_pacing::Enabled(latencyMode.load(std::memory_order_acquire))
+        ? std::clamp(outputs+1, queue.baseLatency, queue.maxLatency) : queue.maxLatency;
+    ApplyNativeLatency(owner, queue, wanted, outputs, "batch");
+}
+
+// idlelatency.1 (V1.7.3): a Present from none of a batch's sites is a frame XeFG generated nothing for
+// (FlipBeforePresent's "frame_generation_off"). After kIdlePresents of them in a row the native chain goes back to
+// XeFG's own maximum frame latency, so the game's frames no longer queue up to a batch's limit while frame generation
+// is off; the next batch raises it again. Only the limit in effect changes here (never the capacity), and a refusal
+// changes nothing. Outside the gate lock (a DXGI call); XeFG presents one frame at a time.
+constexpr uint32_t kIdlePresents = 16;
+void RestoreIdleLatency(const Owners& owners, const Invocation& call) noexcept
+{
+    for (const auto& entry : owners)
+    {
+        auto& owner = *entry;
+        if (owner.presenter != uintptr_t(call.presenter)) continue;
+        if (!owner.Queued() || !owner.flipQueue || owner.retired.load(std::memory_order_acquire)
+            || owner.disabled.load(std::memory_order_acquire)) return;
+        auto& queue = *owner.queue;
+        const uint32_t current = queue.latency.load(std::memory_order_acquire);
+        if (current <= queue.baseLatency) { owner.idlePresents.store(0, std::memory_order_relaxed); return; }
+        if (owner.idlePresents.fetch_add(1, std::memory_order_relaxed)+1 < kIdlePresents) return;
+        owner.idlePresents.store(0, std::memory_order_relaxed);
+        const uint32_t applied = RaiseNativeLatency(owner, queue.baseLatency);
+        if (applied) queue.latency.store(applied, std::memory_order_release);
+        if (latencyLimitLogs.fetch_add(1, std::memory_order_relaxed) < 16)
+            try
+            {
+                xess_mod::WriteLog("flip_queue_latency", "\"generation\":"+std::to_string(owner.generation)+
+                    ",\"outputs\":1,\"wanted\":"+std::to_string(queue.baseLatency)+",\"was\":"+std::to_string(current)+
+                    ",\"applied\":"+std::to_string(applied)+",\"buffers\":"+std::to_string(queue.buffers.load())+
+                    ",\"why\":\"idle\",\"local_time\":\""+LocalClock()+"\"");
+            }
+            catch (...) {}
+        return;
+    }
 }
 
 // pacerfix.1: a game resize gives XeFG's native chain the game's buffer count back (NativeBuffersScope raised it only at
@@ -2476,7 +2523,11 @@ bool GateBeforePresent(Route& current, const Owners* owners, const Invocation& c
     const bool first = offset == kFirstReturn && call.generated;
     const bool extra = offset == kExtraReturn && call.generated;
     const bool real = offset == kRealReturn && !call.generated;
-    if (!first && !extra && !real) return false;
+    if (!first && !extra && !real)
+    {
+        if (owners) RestoreIdleLatency(*owners, call); // idlelatency.1
+        return false;
+    }
     if (!owners) return false;
     for (const auto& entry : *owners)
     {
@@ -2485,6 +2536,7 @@ bool GateBeforePresent(Route& current, const Owners* owners, const Invocation& c
         if (!owner.Queued() || !owner.flipQueue || owner.retired.load(std::memory_order_acquire)
             || owner.disabled.load(std::memory_order_acquire)) return false;
         auto& queue = *owner.queue;
+        if (first) owner.idlePresents.store(0, std::memory_order_relaxed);
         uint32_t outputs{}, index{}, smallChain{};
         const char* ungated{};
         const bool mode = GatedPresentMode(call);
@@ -2531,6 +2583,9 @@ bool GateBeforePresent(Route& current, const Owners* owners, const Invocation& c
         }
         if (ungated)
         {
+            // idlelatency.1: a batch the queue does not gate keeps the chain's whole capacity, as before the limit
+            // stopped being raised at the queue's start.
+            ApplyNativeLatency(owner, queue, queue.maxLatency, generated+1, "ungated");
             if (smallChain && !owner.smallChainLogged.exchange(true, std::memory_order_relaxed))
                 try
                 {

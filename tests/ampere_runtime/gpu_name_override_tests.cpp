@@ -81,7 +81,7 @@ struct Adapter
 
 int wmain()
 {
-    // Name rule: NVIDIA plus an RTX 30 name, nothing else.
+    // Name rule: NVIDIA plus an RTX 30/20 name (GeForce or workstation), nothing else.
     using gpu_name_override::Eligible;
     Check(Eligible(0x10DE, L"NVIDIA GeForce RTX 3080"), "desktop RTX 3080 is eligible");
     Check(Eligible(0x10DE, L"NVIDIA GeForce RTX 3060 Laptop GPU"), "laptop RTX 3060 is eligible");
@@ -90,7 +90,16 @@ int wmain()
     Check(!Eligible(0x10DE, L"NVIDIA GeForce RTX 5090"), "RTX 50 is left alone");
     Check(Eligible(0x10DE, L"NVIDIA GeForce RTX 2080 SUPER"), "RTX 20 uses the optional game name override");
     Check(!Eligible(0x10DE, L"NVIDIA GeForce GTX 1660 SUPER"), "GTX 16 is left alone");
-    Check(!Eligible(0x10DE, L"NVIDIA RTX A4000"), "workstation Ampere is left alone");
+    // GitHub issue 214: workstation Ampere and Turing are RTX 30/20 too.
+    Check(Eligible(0x10DE, L"NVIDIA RTX A4500"), "workstation Ampere (RTX A4500) is eligible");
+    Check(Eligible(0x10DE, L"NVIDIA RTX A2000 Laptop GPU"), "laptop workstation Ampere is eligible");
+    Check(Eligible(0x10DE, L"NVIDIA RTX A500 Laptop GPU"), "RTX A500 Laptop is eligible");
+    Check(Eligible(0x10DE, L"Quadro RTX 5000"), "Quadro RTX (Turing) is eligible");
+    Check(Eligible(0x10DE, L"NVIDIA TITAN RTX"), "TITAN RTX (Turing) is eligible");
+    Check(!Eligible(0x10DE, L"NVIDIA RTX 2000 Ada Generation"), "workstation Ada is left alone despite \"RTX 20\"");
+    Check(!Eligible(0x10DE, L"NVIDIA RTX 4000 SFF Ada Generation"), "workstation Ada is left alone");
+    Check(!Eligible(0x10DE, L"NVIDIA RTX PRO 2000 Blackwell"), "workstation Blackwell is left alone");
+    Check(!Eligible(0x10DE, L"NVIDIA RTX Avatar"), "\"RTX A\" needs a model number");
     Check(!Eligible(0x10DE, L"NVIDIA A10G"), "data-centre Ampere is left alone");
     Check(!Eligible(0x1002, L"AMD Radeon RX 6800 (RTX 3080)"), "another vendor never qualifies");
     Check(!Eligible(0x10DE, nullptr), "a missing description never qualifies");
