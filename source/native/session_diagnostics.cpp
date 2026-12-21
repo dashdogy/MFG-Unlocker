@@ -132,7 +132,8 @@ void Describe(ULONG64 address, wchar_t* output, size_t capacity) noexcept
             const wchar_t* slash = wcsrchr(path, L'\\');
             name = slash ? slash + 1 : path;
         }
-        swprintf_s(output, capacity, L"%s+0x%llX", name,
+        // A long module name is cut, not passed to swprintf_s: its overflow ends the process.
+        _snwprintf_s(output, capacity, _TRUNCATE, L"%s+0x%llX", name,
             static_cast<unsigned long long>(address - reinterpret_cast<ULONG64>(base)));
         return;
     }
@@ -179,7 +180,11 @@ void StackText(const ULONG64* frames, size_t count, wchar_t* output, size_t capa
     {
         wchar_t where[160];
         Describe(frames[i], where, _countof(where));
-        const int written = swprintf_s(output + used, capacity - used, L"%s%s", i ? L" < " : L"", where);
+        const wchar_t* separator = i ? L" < " : L"";
+        // Whole frames only, and only those that fit: swprintf_s ends the process (invalid parameter) when the
+        // text is longer than the room left, which long module names reach well within the 12 frames of a line.
+        if (wcslen(separator) + wcslen(where) >= capacity - used) break;
+        const int written = swprintf_s(output + used, capacity - used, L"%s%s", separator, where);
         if (written <= 0) break;
         used += static_cast<size_t>(written);
     }
