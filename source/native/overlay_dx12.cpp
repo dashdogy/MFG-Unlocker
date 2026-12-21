@@ -1,4 +1,6 @@
 #include "overlay_dx12.h"
+#include "ampere_presentation.h"
+#include "d3d12_fence.h"
 #include "adapter_discovery.h"
 #include "overlay_build.h"
 #include "overlay_install.h"
@@ -92,15 +94,14 @@ struct State
 
     bool Wait(UINT64 value)
     {
-        if (!fence || value == 0 || fence->GetCompletedValue() >= value) return true;
-        if (FAILED(device->GetDeviceRemovedReason())) return true;
-        if (FAILED(fence->SetEventOnCompletion(value, fenceEvent))) return false;
-        return WaitForSingleObject(fenceEvent, 3000) == WAIT_OBJECT_0;
+        return d3d12_fence::Wait(fence.Get(), value, fenceEvent, 3000);
     }
 
     bool Drain()
     {
-        for (const auto& frame : frames) if (!Wait(frame.fenceValue)) return false;
+        // Removal allows destruction, but must never make an allocator reusable for rendering.
+        if (device && FAILED(device->GetDeviceRemovedReason())) return true;
+        for (const auto& frame : frames) if (frame.fenceValue && !Wait(frame.fenceValue)) return false;
         return true;
     }
 
@@ -403,6 +404,20 @@ struct Session : State
     // game's chain above Streamline. The base draws the menu on every output
     // frame; the layer above only while the base has not presented for 1 s.
     bool streamlineBase = false, aboveBase = false;
+    // Registered only for a verified native D3D12 layer. The COM references
+    // held by this session bound the lifetime of these identity comparisons.
+    ampere_flip_metering::Presenter presenter{};
+    void RegisterPresenter() noexcept
+    {
+        if (!presenter.queue || retired) return;
+        presenter.chain = telemetryOwner;
+        ampere_flip_metering::gPresentation.Register(presenter);
+    }
+    void RetirePresenter() noexcept
+    {
+        ampere_flip_metering::gPresentation.Retire(presenter.chain);
+        presenter.chain = 0;
+    }
     std::atomic<int64_t> basePresentTicks{0};
     std::atomic<bool> providerPresented{false};
     bool resizing = false;
@@ -532,7 +547,8 @@ Session* CreateSession(IDXGISwapChain* chain, IUnknown* presentedQueue, HMODULE 
     try {
         // Streamline's chain over our proxy of its base: that proxy is the
         // base's identity (beneath it, unwrapping may reach a system chain).
-        const bool aboveBase = !provider && !output && AboveStreamlineBase(chain);
+        const auto layer = !provider && !output ? StreamlineLayerOf(chain) : StreamlineLayer::None;
+        const bool aboveBase = layer == StreamlineLayer::AboveOurBase;
         ComPtr<IDXGISwapChain3> nativeChain, renderingChain;
         ComPtr<ID3D12CommandQueue> queue;
         ComPtr<ID3D12Device> device, swapDevice, nativeDevice;
@@ -584,16 +600,29 @@ Session* CreateSession(IDXGISwapChain* chain, IUnknown* presentedQueue, HMODULE 
         if (FAILED(presentedQueue->QueryInterface(IID_PPV_ARGS(&session->applicationQueue))))
             session->applicationQueue.Reset();
         session->device = nativeDevice;
+        // Unwrapping identifies the underlying device. Only a native return
+        // completes a particular generated output. Never let the outer layer
+        // supply #225's ordered return, even if base placement failed.
+        if (!provider && (!output || streamlineBase) && layer == StreamlineLayer::None
+            && native::SystemDxgiObject(nativeChain.Get(), 39))
+        {
+            session->presenter.luid = uint64_t(a.LowPart) | (uint64_t(uint32_t(a.HighPart)) << 32);
+            session->presenter.device = reinterpret_cast<uintptr_t>(nativeDevice.Get());
+            session->presenter.queue = reinterpret_cast<uintptr_t>(queue.Get());
+            session->presenter.applicationQueue = reinterpret_cast<uintptr_t>(session->applicationQueue.Get());
+        }
         session->presentationArea.store(uint64_t(desc.Width) * desc.Height);
         {
             std::lock_guard lock(gSessionsMutex);
             auto slot = std::find(gSessions.begin(), gSessions.end(), nullptr);
             if (slot == gSessions.end()) return nullptr;
+            session->RegisterPresenter();
             *slot = session.get();
         }
         single_module::Log(provider ? L"MFG_PROXY_UI renderer registered layer=creation-return buffers=layer-local index=layer-local queue=creation-argument device=matched"
             : streamlineBase ? L"MFG_PROXY_UI renderer registered layer=streamline-base buffers=layer-local index=layer-local queue=creation-argument device=matched"
             : aboveBase ? L"MFG_PROXY_UI renderer registered layer=creation-return base=RTXMFG streamline-base buffers=layer-local index=layer-local queue=creation-argument device=matched"
+            : layer == StreamlineLayer::Application ? L"MFG_PROXY_UI renderer registered layer=creation-return base=Streamline application Present only (no generated-output proof)"
             : output ? L"MFG_PROXY_UI renderer registered layer=xefg-output base=OptiScaler XeFG buffers=layer-local index=layer-local queue=creation-argument device=matched"
             : native::SystemDxgiObject(nativeChain.Get(), 39)
             ? L"MFG_PROXY_UI renderer registered layer=creation-return buffers=layer-local index=layer-local queue=creation-argument device=matched"
@@ -630,6 +659,7 @@ bool RetireSession(Session* session) noexcept
     if (session->presents || session->resizing) return false;
     session->platform.RetireInput();
     if (!session->Shutdown(true)) return false;
+    session->RetirePresenter();
     session->retired = true;
     LogOverlapTotals(*session);
     return true;
@@ -640,6 +670,7 @@ void DestroySession(Session* session) noexcept
     if (!session) return;
     {
         std::lock_guard lock(gSessionsMutex);
+        session->RetirePresenter();
         for (auto& slot : gSessions) if (slot == session) slot = nullptr;
     }
     {
@@ -774,7 +805,7 @@ void WaitForOtherPresent(Session& session, UINT flags) noexcept
 }
 }
 
-bool BeginPresent(Session* session, UINT flags, bool partialUpdate) noexcept
+bool BeginPresent(Session* session, UINT flags, bool partialUpdate, uint64_t& presentationOwner) noexcept
 {
     // XeFG's real frame reaches its output chain on the game's thread, inside our Vulkan overlay's
     // forwarding of the game's present; only that scope may be open for the output layer to draw on it.
@@ -782,6 +813,7 @@ bool BeginPresent(Session* session, UINT flags, bool partialUpdate) noexcept
     if (session->outputLayer) WaitForOtherPresent(*session, flags);
     std::lock_guard lock(session->mutex);
     if (session->resizing || session->retired) return false;
+    if (!(flags & DXGI_PRESENT_TEST)) presentationOwner = session->presenter.chain;
     ++session->presents;
     if (session->presents != 1) return true; // Concurrent calls forward; only one UI submission can own a frame.
     session->presentThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
@@ -847,6 +879,7 @@ bool BeginResize(Session* session) noexcept
     ui_input_coherence::InvalidateResources();
     if (!dlss5::DrainPresent(reinterpret_cast<uintptr_t>(session))
         || !session->Shutdown(false)) { session->resizing = false; return false; }
+    session->RetirePresenter();
     return true;
 }
 void EndResize(Session* session, HRESULT result) noexcept
@@ -857,6 +890,7 @@ void EndResize(Session* session, HRESULT result) noexcept
     if (SUCCEEDED(result) && SUCCEEDED(session->swapchain->GetDesc1(&desc)))
         session->presentationArea.store(uint64_t(desc.Width) * desc.Height);
     session->telemetryOwner=gNextTelemetryOwner.fetch_add(1,std::memory_order_relaxed);
+    session->RegisterPresenter();
     session->resizing = false;
     session->wasStillDrawing = false;
 }
@@ -872,14 +906,15 @@ void VerifyResizeQueues(Session* session, UINT count, IUnknown* const* queues) n
     if (!session || !queues) return;
     std::lock_guard lock(session->mutex);
     DXGI_SWAP_CHAIN_DESC1 desc{};
-    if (FAILED(session->swapchain->GetDesc1(&desc))) { session->Disable(); return; }
+    if (FAILED(session->swapchain->GetDesc1(&desc))) { session->presenter = {}; session->Disable(); return; }
     if (!count) count = desc.BufferCount;
-    if (count == 0 || count > 16 || count != desc.BufferCount) { session->Disable(); return; }
+    if (count == 0 || count > 16 || count != desc.BufferCount) { session->presenter = {}; session->Disable(); return; }
     for (UINT i = 0; i < count; ++i) {
         ComPtr<ID3D12CommandQueue> queue;
         ComPtr<IUnknown> a, b;
         if (!native::Unwrap(queues[i], queue) || FAILED(queue.As(&a))
             || FAILED(session->queue.As(&b)) || a.Get() != b.Get()) {
+            session->presenter = {};
             session->Disable();
             RecordFailure(L"MFG_PROXY_UI ResizeBuffers1 changed presentation queue; rendering disabled until recreation");
             return;

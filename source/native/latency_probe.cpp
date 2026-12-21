@@ -3,8 +3,10 @@
 #include "latency_probe_ring.h"
 #include "latency_monitor.h"
 #include "diagnostic_paths.h"
+#include "mod_folder.h"
 #include "single_module.h"
 #include <dxgi.h>
+#include <MinHook.h>
 #include <algorithm>
 #include <atomic>
 #include <cwchar>
@@ -26,22 +28,23 @@ using Queue = Ring<kCapacity>;
 
 struct Switches
 {
-    bool available = true; // [Overlay] LatencyMonitor
-    bool file = false;     // [Diagnostics] LatencyProbe
+    bool available = true;  // [Overlay] LatencyMonitor
+    bool file = false;      // [Diagnostics] LatencyProbe
+    bool inputStart = true; // seatlatency.2: [Overlay] LatencyInputStart, the seat's frames start at the input pump
 };
 
-// RTX40MFG-UI.ini beside the game, as [Overlay] MenuOnOutputFrames.
+// RTX40MFG-UI.ini in MFG-Unlocker\ beside the game, as [Overlay] MenuOnOutputFrames.
 const Switches& ReadSwitches() noexcept
 {
     static const Switches switches = []() noexcept {
         Switches read{};
-        wchar_t path[MAX_PATH]{};
-        const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        wchar_t* slash = length && length < MAX_PATH ? wcsrchr(path, L'\\') : nullptr;
-        if (!slash || wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - path), L"RTX40MFG-UI.ini"))
-            return read;
+        std::wstring settings;
+        try { settings = mod_folder::Path(L"RTX40MFG-UI.ini"); } catch (...) { return read; }
+        if (settings.empty()) return read;
+        const wchar_t* path = settings.c_str();
         read.available = GetPrivateProfileIntW(L"Overlay", L"LatencyMonitor", 1, path) != 0;
         read.file = read.available && GetPrivateProfileIntW(L"Diagnostics", L"LatencyProbe", 0, path) == 1;
+        read.inputStart = read.available && GetPrivateProfileIntW(L"Overlay", L"LatencyInputStart", 1, path) != 0;
         return read;
     }();
     return switches;
@@ -84,6 +87,62 @@ void Push(Kind kind, int64_t qpc, uint16_t sub, uint64_t a, uint64_t b, uint64_t
 uint64_t SyncAndFlags(UINT sync, UINT flags) noexcept
 {
     return (uint64_t(sync) << 32) | flags;
+}
+
+// seatlatency.2: the game window's message pump (WatchInput). PeekMessageW/A are hooked once for the process; only
+// the window's thread is timed.
+using PeekMessageFunction = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
+std::atomic<PeekMessageFunction> gPeekW{nullptr}, gPeekA{nullptr};
+std::atomic<DWORD> gWindowThread{0};
+std::atomic<int64_t> gLastDrain{0};
+std::mutex gInputMutex;
+bool gInputPlaced = false; // under gInputMutex: the hooks were tried
+
+// A PeekMessage that found nothing, over every message and removing, on the window's thread: the pump emptied the
+// queue, so the input the game reads this frame is in. A pump loop ends with one such call; the first after a
+// millisecond without one is the frame's pump, so a game that polls its queue in a loop sends one event at most.
+void NoteDrain(UINT first, UINT last, UINT remove) noexcept
+{
+    if (first || last || !(remove & PM_REMOVE)) return;
+    const DWORD thread = gWindowThread.load(std::memory_order_relaxed);
+    if (!thread || GetCurrentThreadId() != thread || !gRecording.load(std::memory_order_acquire)) return;
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    const int64_t now = counter.QuadPart;
+    const int64_t previous = gLastDrain.exchange(now, std::memory_order_relaxed);
+    if (previous && now - previous < Frequency() / 1000) return;
+    Push(Kind::eInputPump, now, 0, 0, 0, 0, 0);
+}
+
+BOOL WINAPI PeekMessageWTimed(LPMSG message, HWND window, UINT first, UINT last, UINT remove)
+{
+    const BOOL found = gPeekW.load(std::memory_order_acquire)(message, window, first, last, remove);
+    if (!found) NoteDrain(first, last, remove);
+    return found;
+}
+
+BOOL WINAPI PeekMessageATimed(LPMSG message, HWND window, UINT first, UINT last, UINT remove)
+{
+    const BOOL found = gPeekA.load(std::memory_order_acquire)(message, window, first, last, remove);
+    if (!found) NoteDrain(first, last, remove);
+    return found;
+}
+
+// Under gInputMutex. The trampoline is published before the hook is enabled, so the detour never runs without it.
+const wchar_t* PlacePeekHook(const char* name, void* detour, std::atomic<PeekMessageFunction>& original) noexcept
+{
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    void* const target = user32 ? reinterpret_cast<void*>(GetProcAddress(user32, name)) : nullptr;
+    if (!target) return L"not found";
+    void* trampoline = nullptr;
+    if (MH_CreateHook(target, detour, &trampoline) != MH_OK || !trampoline) return L"NOT hooked";
+    original.store(reinterpret_cast<PeekMessageFunction>(trampoline), std::memory_order_release);
+    if (MH_EnableHook(target) != MH_OK)
+    {
+        MH_RemoveHook(target);
+        return L"NOT hooked";
+    }
+    return L"hooked";
 }
 
 // The file's state: the backend's loop is its only thread.
@@ -212,11 +271,15 @@ void LogReadout(const latency_monitor::Stats& stats) noexcept
     const auto counters = gEstimator->ReadCounters();
     // latmon.4: implausible frames by reason (latency_monitor.h Counters), flips clamped to their Present, whether the
     // means are over the last 5 s (widened=1: under 5 frames in the last second), resyncs after queue overflows.
-    wchar_t line[640]{};
+    // seatlatency.2: frames started at the game's input pump (input=/1000 of the window; input_starts= measured), how
+    // their pump was found (same_thread, ahead = one frame back on the game thread, bumped), and hand-overs while the
+    // pumps were not one per hand-over (uneven).
+    wchar_t line[896]{};
     swprintf_s(line, L"Latency monitor: state=%u frames=%u widened=%u mean=%.1f ms 1%%high=%.1f ms real=%.1f ms "
         L"game=%.1f fg=%.1f display=%.1f ms exact=%u/1000 measured=%llu no_start=%llu no_flip=%llu no_outputs=%llu "
         L"implausible=%llu (before_start=%llu before_present=%llu too_long=%llu) clamped=%llu between=%llu "
-        L"inferred=%llu unassigned=%llu overwritten=%llu resyncs=%llu",
+        L"inferred=%llu unassigned=%llu overwritten=%llu resyncs=%llu input=%u/1000 input_starts=%llu "
+        L"(same_thread=%llu ahead=%llu bumped=%llu uneven=%llu) pump_thread=%lu",
         static_cast<uint32_t>(stats.state), stats.frames, stats.widened ? 1u : 0u, Microseconds(stats.meanFirst) / 1000.0,
         Microseconds(stats.p99First) / 1000.0, Microseconds(stats.meanReal) / 1000.0,
         Microseconds(stats.meanGame) / 1000.0, Microseconds(stats.meanFg) / 1000.0,
@@ -227,7 +290,11 @@ void LogReadout(const latency_monitor::Stats& stats) noexcept
         static_cast<unsigned long long>(counters.beforePresent), static_cast<unsigned long long>(counters.tooLong),
         static_cast<unsigned long long>(counters.clamped), static_cast<unsigned long long>(counters.interpolated),
         static_cast<unsigned long long>(counters.inferred), static_cast<unsigned long long>(counters.unassigned),
-        static_cast<unsigned long long>(counters.overwritten), static_cast<unsigned long long>(gResyncs));
+        static_cast<unsigned long long>(counters.overwritten), static_cast<unsigned long long>(gResyncs),
+        stats.inputPermille, static_cast<unsigned long long>(counters.inputStarts),
+        static_cast<unsigned long long>(counters.inputSame), static_cast<unsigned long long>(counters.inputAhead),
+        static_cast<unsigned long long>(counters.inputBumped), static_cast<unsigned long long>(counters.inputUneven),
+        static_cast<unsigned long>(gWindowThread.load(std::memory_order_relaxed)));
     single_module::Log(line);
 }
 }
@@ -274,13 +341,21 @@ void GamePresent(const void* chain, int64_t entry, int64_t returned, HRESULT res
         SyncAndFlags(sync, flags));
 }
 
-void OutputPresent(const void* chain, IDXGISwapChain* native, int64_t entry, int64_t returned, HRESULT result,
+DisplaySample DisplayStatistics(IDXGISwapChain* native) noexcept
+{
+    if (!Recording() || !native) return {};
+    DXGI_FRAME_STATISTICS stats{};
+    const HRESULT hr = native->GetFrameStatistics(&stats);
+    return {hr == S_OK, hr == DXGI_ERROR_FRAME_STATISTICS_DISJOINT, hr == S_OK ? stats.PresentCount : 0u};
+}
+
+DisplaySample OutputPresent(const void* chain, IDXGISwapChain* native, int64_t entry, int64_t returned, HRESULT result,
     UINT sync, UINT flags, uint16_t role) noexcept
 {
-    if (!Recording()) return;
+    if (!Recording()) return {};
     Push(Kind::eOutputPresent, entry, role, uint64_t(returned), uint32_t(result), uint64_t(uintptr_t(chain)),
         SyncAndFlags(sync, flags));
-    if (!native) return;
+    if (!native) return {};
     uint16_t status = 0;
     UINT count = 0;
     if (SUCCEEDED(native->GetLastPresentCount(&count))) status |= kStatsCount;
@@ -292,6 +367,8 @@ void OutputPresent(const void* chain, IDXGISwapChain* native, int64_t entry, int
     Push(Kind::eFrameStats, Now(), status, (uint64_t(count) << 32) | (frame ? stats.PresentCount : 0u),
         frame ? stats.PresentRefreshCount : 0u, frame ? stats.SyncRefreshCount : 0u,
         frame ? uint64_t(stats.SyncQPCTime.QuadPart) : 0u);
+    return {statsResult == S_OK, statsResult == DXGI_ERROR_FRAME_STATISTICS_DISJOINT,
+        statsResult == S_OK ? stats.PresentCount : 0u};
 }
 
 void XefgOutput(uint64_t frame, bool generated) noexcept
@@ -304,6 +381,38 @@ void DlssgState(uint32_t presented, uint32_t status) noexcept
 {
     if (!Recording()) return;
     Push(Kind::eDlssgState, Now(), 0, presented, status, 0, 0);
+}
+
+void WatchInput(HWND window) noexcept
+{
+    const Switches& switches = ReadSwitches();
+    if (!switches.available || !switches.inputStart || !window) return;
+    const DWORD thread = GetWindowThreadProcessId(window, nullptr);
+    if (!thread) return;
+    const DWORD before = gWindowThread.exchange(thread, std::memory_order_relaxed);
+    try
+    {
+        std::lock_guard lock(gInputMutex);
+        wchar_t line[256]{};
+        if (!gInputPlaced)
+        {
+            gInputPlaced = true;
+            const MH_STATUS initialized = MH_Initialize();
+            const bool ready = initialized == MH_OK || initialized == MH_ERROR_ALREADY_INITIALIZED;
+            const wchar_t* wide = ready ? PlacePeekHook("PeekMessageW", reinterpret_cast<void*>(&PeekMessageWTimed), gPeekW)
+                : L"NOT hooked";
+            const wchar_t* narrow = ready ? PlacePeekHook("PeekMessageA", reinterpret_cast<void*>(&PeekMessageATimed), gPeekA)
+                : L"NOT hooked";
+            swprintf_s(line, L"Latency monitor: the game window's message pump is timed on thread %lu, where the seat's "
+                L"frames take their input (PeekMessageW %ls, PeekMessageA %ls)", static_cast<unsigned long>(thread),
+                wide, narrow);
+        }
+        else if (before != thread)
+            swprintf_s(line, L"Latency monitor: the game window's message pump is timed on thread %lu now",
+                static_cast<unsigned long>(thread));
+        if (line[0]) single_module::Log(line);
+    }
+    catch (...) {}
 }
 
 void Flush() noexcept
@@ -381,6 +490,7 @@ void Flush() noexcept
         live.gameUs = Microseconds(stats.meanGame);
         live.fgUs = Microseconds(stats.meanFg);
         live.displayUs = Microseconds(stats.meanDisplay);
+        live.inputPermille = stats.inputPermille;
         if (stats.newest && Frequency() > 0)
             live.ageMs = static_cast<uint64_t>(std::max<int64_t>(0, now - stats.newest) * 1000 / Frequency());
         LogReadout(stats);
@@ -401,10 +511,10 @@ std::string StatusFragment()
     std::snprintf(text, sizeof(text),
         ",\"latencyAvailable\":%s,\"latencyState\":%u,\"latencyFrames\":%u,\"latencyExactPermille\":%u,"
         "\"latencyMeanUs\":%u,\"latencyP99Us\":%u,\"latencyRealUs\":%u,\"latencyGameUs\":%u,\"latencyFgUs\":%u,"
-        "\"latencyDisplayUs\":%u,\"latencyAgeMs\":%llu",
+        "\"latencyDisplayUs\":%u,\"latencyAgeMs\":%llu,\"latencyInputPermille\":%u",
         live.available ? "true" : "false", live.state, live.frames, live.exactPermille, live.meanUs, live.p99Us,
         live.realUs, live.gameUs, live.fgUs, live.displayUs,
-        static_cast<unsigned long long>(std::min<uint64_t>(live.ageMs, UINT32_MAX)));
+        static_cast<unsigned long long>(std::min<uint64_t>(live.ageMs, UINT32_MAX)), live.inputPermille);
     return text;
 }
 }

@@ -1,11 +1,11 @@
-# Building v1.7.3
+# Building v1.8.0
 
-The v1.7.3 release combines the DLSS MFG backend, the built-in menu with its
-translations, RTX 50, RTX 30 and experimental RTX 20 support, XeSS Multi Frame
-Generation (XeMFG) standalone, through OptiScaler or as OptiScaler's DLSS Frame
-Generation provider, including the XeMFG tensor-core kernels, the DLSS 5 stage
-and the RTX Hair conversion, in one DLL. ProductVersion is 1.7.3; FileVersion
-is 1.7.3.5.
+The v1.8.0 release combines the DLSS MFG backend, the scene feed for games
+without DLSS, the built-in menu with its translations, RTX 50, RTX 30 and
+experimental RTX 20 support, XeSS Multi Frame Generation (XeMFG) standalone,
+through OptiScaler or as OptiScaler's DLSS Frame Generation provider, including
+the XeMFG tensor-core kernels, the DLSS 5 stage and the RTX Hair conversion, in
+one DLL. ProductVersion is 1.8.0; FileVersion is 1.8.0.134.
 
 The release target is `RTXMFGUnified`, producing `Release/MFGUnlocker.dll`.
 Use Windows x64, Visual Studio 2022/MSVC 14.38.33130, Windows SDK
@@ -67,7 +67,7 @@ actual paths and a fresh build directory:
     -NativeCacheRoot 'C:/BuildInputs/rtxmfg-sm86' `
     -XessSdkRoot 'C:/SDKs/xess-sdk-3.0.2' `
     -XessProgramsRoot 'C:/BuildInputs/xess-programs' `
-    -BuildDirectory "$PWD/build/v1.7.3" `
+    -BuildDirectory "$PWD/build/v1.8.0" `
     -EnableNgxCreateResultDiagnostics `
     -EnableSessionDiagnostics
 ```
@@ -103,6 +103,15 @@ outputs' normalized SHA-256 values must match
 and outputs. The fixed export map is recorded in `proxy_exports.txt`; generation
 does not scan DLLs on the build machine. Third-party notices, including the
 XeSS program-data notice, remain embedded in the release DLL.
+
+The scene feed's shaders (`source/native/scene_feed/shaders`) are compiled with
+the Windows SDK's `fxc.exe`, and its Unity URP helper
+(`source/native/scene_feed/unity`) with the .NET Framework 4 `csc.exe` that
+Windows includes. Both are embedded in the DLL.
+
+The release ZIP also holds `Only for games without DLSS\RTXMFG-Streamline`:
+NVIDIA's signed `sl.interposer.dll` from the Streamline SDK 2.14.1, unmodified,
+with the two licence files in `source/native/third_party/streamline`.
 
 The Witcher 3 hair converter header is generated from
 `source/native/witcher_dots/converter.hlsl` and `converter_source.h.in`.
@@ -148,6 +157,9 @@ Test projects:
   pairing rules. It maps the Intel driver's XeFG and XeLL files and the XeSS SDK
   3.0.2 runtime without running their code; configure with `XESS_SDK_ROOT` and
   the `INTEL_*` and `XESS_*` fixture paths.
+- `tests/scene_feed`: the scene feed's decisions on the CPU, and its observers,
+  composer, DirectX 11 bridge and OptiScaler route on WARP devices. A test exits
+  77, which counts as skipped, where WARP cannot do what it needs.
 - `tests/localization`: menu translation lookup and Auto language rules,
   the shipped catalogs and whether the Windows fonts they list draw every
   character, the catalog generator's rejections, and that every catalog

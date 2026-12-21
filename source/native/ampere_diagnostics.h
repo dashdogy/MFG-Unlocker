@@ -10,6 +10,119 @@ inline constexpr uint32_t kStartupAdmissionFailure = 174;
 inline constexpr uint32_t kRuntimeDispatchFailure = 176;
 inline constexpr uint32_t kStartupWrapperMissingFailure = 177;
 
+// Only for a route already held off. Keep the first specific refusal ahead of a later generic
+// startup failure (174) or a blocked Create (120). Missing capacity alone does not identify a missing plug-in.
+enum class StartupNote { eOther, ePlugin, eCapacity, eProvider };
+constexpr StartupNote ExplainStartup(uint32_t primary, uint32_t mask) noexcept
+{
+    if (primary == kStartupWrapperMissingFailure) return StartupNote::ePlugin;
+    if (primary == 170) return StartupNote::eCapacity;
+    if (mask & (0x01u | 0x02u | 0x10u | 0x20u | 0x80u)) return StartupNote::eOther;
+    if (mask & 0x04u) return StartupNote::eProvider;
+    return mask == 0x08u ? StartupNote::eCapacity : StartupNote::eOther;
+}
+
+// Issue 184. An untouched zero failure mask does not prove that a Streamline
+// device setup ran. This observer never grants creation or infers capacity.
+enum class Startup : uint32_t { eUnobserved, eInProgress, eRejected, eReady };
+constexpr const char* StartupName(Startup state) noexcept
+{
+    switch (state)
+    {
+    case Startup::eUnobserved: return "never observed";
+    case Startup::eInProgress: return "in progress";
+    case Startup::eRejected: return "rejected";
+    case Startup::eReady: return "ready";
+    default: return "unknown";
+    }
+}
+struct StartupStatus
+{
+    Startup state = Startup::eUnobserved;
+    uint32_t mask = 0;
+};
+
+// Writers hold gCalls. Keep the last completed mask for the existing admission
+// policy during repeat setup. Readers see the current phase and mask together.
+class StartupObserver
+{
+    std::atomic<uint32_t> status_{0};
+public:
+    void Begin() noexcept { status_.store(static_cast<uint32_t>(Startup::eInProgress)); }
+    void Finish(uint32_t mask) noexcept
+    {
+        status_.store((mask << 8) | static_cast<uint32_t>(mask ? Startup::eRejected : Startup::eReady));
+    }
+    StartupStatus Read() const noexcept
+    {
+        const auto value = status_.load();
+        return {static_cast<Startup>(value & 0xffu), value >> 8};
+    }
+};
+
+enum class CreateBlock : uint32_t
+{
+    eNone, eNoOutput, eNoCommand, eInCreate, eInEvaluate, eInRelease,
+    eAttemptActive, eStartup, eFatal, eNoSlot
+};
+constexpr CreateBlock CheckCreate(bool output, bool command, bool creating, bool evaluating,
+    bool releasing, bool attemptActive, bool complete, bool fatal) noexcept
+{
+    if (!output) return CreateBlock::eNoOutput;
+    if (!command) return CreateBlock::eNoCommand;
+    if (creating) return CreateBlock::eInCreate;
+    if (evaluating) return CreateBlock::eInEvaluate;
+    if (releasing) return CreateBlock::eInRelease;
+    if (attemptActive) return CreateBlock::eAttemptActive;
+    if (!complete) return CreateBlock::eStartup;
+    return fatal ? CreateBlock::eFatal : CreateBlock::eNone;
+}
+constexpr const char* BlockName(CreateBlock why) noexcept
+{
+    switch (why)
+    {
+    case CreateBlock::eNoOutput: return "missing output pointer";
+    case CreateBlock::eNoCommand: return "missing command";
+    case CreateBlock::eInCreate: return "recursive Create";
+    case CreateBlock::eInEvaluate: return "inside Evaluate";
+    case CreateBlock::eInRelease: return "inside Release";
+    case CreateBlock::eAttemptActive: return "create attempt already active";
+    case CreateBlock::eStartup: return "startup incomplete";
+    case CreateBlock::eFatal: return "fatal boundary";
+    case CreateBlock::eNoSlot: return "no free create slot";
+    default: return "none";
+    }
+}
+struct CreateRefusal
+{
+    CreateBlock reason = CreateBlock::eNone;
+    uint32_t api = 0; // ampere_backend::GraphicsApi
+    StartupStatus startup{};
+    const char* ApiName() const noexcept { return api == 2 ? "Vulkan" : api == 1 ? "D3D12" : "none"; }
+};
+
+// One immutable record per session. A later successful setup or a busy slot
+// on another thread must not rewrite the original failure's context.
+class FirstCreateRefusal
+{
+    std::atomic<uint64_t> first_{0};
+public:
+    bool Record(CreateRefusal event) noexcept
+    {
+        if (event.reason == CreateBlock::eNone) return false;
+        uint64_t empty = 0;
+        return first_.compare_exchange_strong(empty, static_cast<uint32_t>(event.reason)
+            | (uint64_t{event.api} << 8) | (static_cast<uint64_t>(event.startup.state) << 16)
+            | (uint64_t{event.startup.mask} << 32));
+    }
+    CreateRefusal Read() const noexcept
+    {
+        const auto value = first_.load();
+        return {static_cast<CreateBlock>(value & 0xffu), static_cast<uint32_t>((value >> 8) & 0xffu),
+            {static_cast<Startup>((value >> 16) & 0xffu), static_cast<uint32_t>(value >> 32)}};
+    }
+};
+
 enum class Preparation : uint32_t
 {
     ePending, eEligibility, eVersion, eProfile, eImage, eDescriptorTable,
@@ -86,6 +199,8 @@ struct Snapshot
     uint64_t candidateVersion = 0;
     uint32_t preparationStage = 0;
     uint32_t startupFailureMask = 0;
+    Startup startup = Startup::eUnobserved;
+    CreateRefusal firstCreateRefusal{};
 };
 
 constexpr const char* FailureName(uint32_t code) noexcept
@@ -103,7 +218,7 @@ constexpr const char* FailureName(uint32_t code) noexcept
     case 14: return "CUDA rejected the kernel program before publication";
     case 15: return "early provider load or initialization proof unavailable";
     case 16: return "auxiliary font identity or Ampere transform unavailable";
-    case 120: return "Create rejected before startup admission";
+    case 120: return "Create rejected at admission";
     case 131: return "evaluation inputs or feature lifetime rejected";
     case 140: return "FG preset call site could not be validated";
     case 141: return "FG preset reader layout could not be validated";

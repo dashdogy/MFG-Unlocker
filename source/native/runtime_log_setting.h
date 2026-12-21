@@ -5,7 +5,7 @@
 #include "ui_host.h"
 
 // GitHub issue 122: the runtime log can be turned off from the menu's Diagnostics section, saved as
-// [Diagnostics] Logging=0 in RTX40MFG-UI.ini beside the game executable. It is on by default: a missing file or key,
+// [Diagnostics] Logging=0 in RTX40MFG-UI.ini in MFG-Unlocker beside the game executable. It is on by default: a missing file or key,
 // 1, true, on, and any value that is not 0, false or off keep it on. The patch worker reads it once, before it opens
 // the log, so a change applies at the next game start. Off, the worker neither rotates nor opens the log; the
 // session diagnostics' crash dumps, written beside the log, stop with it. The status file is not a log and stays.

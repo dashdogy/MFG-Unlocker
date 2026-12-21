@@ -9,7 +9,7 @@ struct IDXGISwapChain;
 // (tests/analyze_latency_probe.py): from the game's simulation-start marker of a real frame to the moment the first
 // output carrying that frame is flipped on screen (latency_monitor.h has the rules).
 //
-// Switches in RTX40MFG-UI.ini beside the game, read once per launch:
+// Switches in RTX40MFG-UI.ini in MFG-Unlocker beside the game, read once per launch:
 // - [Overlay] LatencyMonitor=0 turns it all off: no marker wrap, no recording, no Latency row. Default on.
 // - [Diagnostics] LatencyProbe=1 also writes every event to RTXMFG-<game>-<hash>-latency-<pid>.csv in the log
 //   directory (up to 512 MB).
@@ -35,11 +35,24 @@ int64_t Now() noexcept;
 void Marker(uint32_t marker, uint64_t frame, uint32_t source) noexcept;
 void GamePresent(const void* chain, int64_t entry, int64_t returned, HRESULT result, UINT sync, UINT flags,
     uint16_t role) noexcept;
-// Records the output Present, then reads `native` on this thread (the Present has returned; no other call is made).
-void OutputPresent(const void* chain, IDXGISwapChain* native, int64_t entry, int64_t returned, HRESULT result,
+struct DisplaySample
+{
+    bool valid{}, disjoint{};
+    uint32_t presentCount{};
+};
+// On a game-facing native output without a separate output proxy. Only
+// while recording, never an additional Streamline query.
+DisplaySample DisplayStatistics(IDXGISwapChain* native) noexcept;
+// Return the display statistics already read by the output probe.
+DisplaySample OutputPresent(const void* chain, IDXGISwapChain* native, int64_t entry, int64_t returned, HRESULT result,
     UINT sync, UINT flags, uint16_t role) noexcept;
 void XefgOutput(uint64_t frame, bool generated) noexcept;
 void DlssgState(uint32_t presented, uint32_t status) noexcept;
+// seatlatency.2: SceneFeed's seat sets the markers of a game with no Reflex, its frame start on the presenting thread.
+// The game's own input comes in at its window's message pump: from here on PeekMessageW/A are timed on that window's
+// thread (one event per pump, Kind::eInputPump), and the estimator starts the seat's frames there (latency_monitor.h
+// InputStart). Any thread, any time; the hooks go in once. [Overlay] LatencyInputStart=0 leaves them out.
+void WatchInput(HWND window) noexcept;
 
 // The backend's loop only (one thread): starts and stops recording, feeds the estimator, writes the file.
 void Flush() noexcept;
@@ -52,6 +65,7 @@ struct Live
     uint32_t state = 0, frames = 0, exactPermille = 0;
     uint32_t meanUs = 0, p99Us = 0, realUs = 0, gameUs = 0, fgUs = 0, displayUs = 0;
     uint64_t ageMs = UINT64_MAX; // since the newest measured frame's flip
+    uint32_t inputPermille = 0;  // seatlatency.2: frames started at the game's input pump (status only)
 };
 Live ReadLive() noexcept;
 // The status file's latency fields, starting with a comma.

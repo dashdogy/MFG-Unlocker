@@ -25,7 +25,8 @@ static bool Has(const std::string& text,const char* key,uint64_t value) {
         && (text[at+token.size()]==','||text[at+token.size()]=='}');
 }
 static bool ReadFileText(const std::wstring& path,std::string& result){result=ReadText(path);return !result.empty();}
-static std::filesystem::path StatusPath(){return std::filesystem::current_path()/L"RTXMFG-Universal.status.json";}
+// V1.8: in MFG-Unlocker beside this executable (mod_folder.h), as the candidate in this process computes it.
+static std::filesystem::path StatusPath(){return std::filesystem::path(mod_folder::Directory())/L"RTXMFG-Universal.status.json";}
 // Denies (or gives back) the current user's right to create files and folders
 // in one folder, like a protected game install. Restore puts the old DACL back.
 struct CreateDenied {
@@ -170,13 +171,13 @@ int wmain(int argc,wchar_t** argv) {
         return gFailures?1:0;
     }
     if(!wcscmp(argv[1],L"log-toggle")) {
-        // GitHub issue 122: Diagnostics > Write log file in the menu, [Diagnostics] Logging in RTX40MFG-UI.ini beside
-        // the game. On by default; only an explicit off stops the log, from the next launch.
+        // GitHub issue 122: Diagnostics > Write log file in the menu, [Diagnostics] Logging in RTX40MFG-UI.ini in
+        // MFG-Unlocker beside the game. On by default; only an explicit off stops the log, from the next launch.
         const auto ini=runtime_log_setting::Path();
         const auto previous=std::filesystem::path(log).replace_extension(L".previous.log");
         std::error_code ignored;
         std::filesystem::remove(ini,ignored);
-        Check(!ini.empty()&&std::filesystem::path(ini).parent_path()==std::filesystem::path(log).parent_path(),"log setting is saved beside the game");
+        Check(!ini.empty()&&std::filesystem::path(ini).parent_path()==std::filesystem::path(log).parent_path(),"log setting is saved beside the log, in MFG-Unlocker");
         Check(runtime_log_setting::SavedOn(),"log is on without a settings file");
         Check(runtime_log_setting::Save(false)&&!runtime_log_setting::SavedOn(),"menu saves the log off");
         std::filesystem::remove(previous);
@@ -201,9 +202,69 @@ int wmain(int argc,wchar_t** argv) {
         std::filesystem::remove(ini,ignored);
         return gFailures?1:0;
     }
+    if(!wcscmp(argv[1],L"earlier-layout")) {
+        // V1.8: the first launch takes in what an earlier version left beside the executable. Settings keys merge into
+        // MFG-Unlocker's copy (the earlier file's keys win), the control file, window layout, logs and dumps move in,
+        // and files that are not the mod's stay where they are. The candidate does it at load, before its worker reads
+        // a setting or rotates the log.
+        const auto executable=std::filesystem::path(diagnostic_paths::Executable());
+        const auto game=std::filesystem::current_path()/L"earlier-game";
+        const auto folder=game/L"MFG-Unlocker";
+        std::error_code ignored;
+        std::filesystem::remove_all(game,ignored);
+        std::filesystem::create_directories(folder);
+        const auto copy=game/executable.filename();
+        std::filesystem::copy_file(executable,copy,std::filesystem::copy_options::overwrite_existing);
+        const auto earlierIni=game/L"RTX40MFG-UI.ini";
+        const auto folderIni=folder/L"RTX40MFG-UI.ini";
+        WritePrivateProfileStringW(L"EarlierLayout",L"Kept",L"folder",folderIni.c_str());
+        WritePrivateProfileStringW(L"EarlierLayout",L"Replaced",L"folder",folderIni.c_str());
+        WritePrivateProfileStringW(L"EarlierLayout",L"Replaced",L"earlier",earlierIni.c_str());
+        WritePrivateProfileStringW(L"EarlierLayout",L"Added",L"earlier",earlierIni.c_str());
+        const std::wstring name=diagnostic_paths::FileName(copy.wstring());
+        std::ofstream(game/name)<<"EARLIER-LAYOUT-LOG";
+        std::ofstream(game/L"RTXMFG-Universal.json")<<"{\"followGame\":true,\"mode\":\"follow\",\"multiplier\":2,"
+            "\"dynamicTargetFrameRate\":0,\"dlssgPreset\":0,\"vsyncMode\":0,\"reflexFrameLimitFps\":0,"
+            "\"generatedOnlyDebug\":false,\"intervalLogging\":false,\"version\":13}\n";
+        std::ofstream(game/L"RTX40MFG-UI-layout.ini")<<"[Window][Earlier]\nPos=1,1\n";
+        std::ofstream(game/L"RTXMFG-earlier.crash.dmp")<<"EARLIER-DUMP";
+        std::ofstream(game/L"RTXMFG-notes.md")<<"NOT-THE-MODS";
+        std::filesystem::create_directories(game/L"RTXMFG-Streamline");
+        std::ofstream(game/L"RTXMFG-Streamline"/L"sl.interposer.dll")<<"NOT-THE-MODS";
+        const auto value=[&](const wchar_t* key) {
+            wchar_t text[32]{};
+            GetPrivateProfileStringW(L"EarlierLayout",key,L"",text,32,folderIni.c_str());
+            return std::wstring(text);
+        };
+        Child first;
+        Check(first.Start(L"worker-settle",argv[2],L"unused",copy.wstring())&&first.Finish(),"launch over an earlier layout exits cleanly");
+        Check(!std::filesystem::exists(earlierIni)&&value(L"Kept")==L"folder"&&value(L"Replaced")==L"earlier"&&value(L"Added")==L"earlier",
+            "settings: the earlier file's keys merge into MFG-Unlocker's copy, which keeps its others, and the earlier file is gone");
+        Check(!std::filesystem::exists(game/L"RTXMFG-Universal.json")&&std::filesystem::exists(folder/L"RTXMFG-Universal.json")
+            &&!std::filesystem::exists(game/L"RTX40MFG-UI-layout.ini")&&std::filesystem::exists(folder/L"RTX40MFG-UI-layout.ini")
+            &&!std::filesystem::exists(game/L"RTXMFG-earlier.crash.dmp")&&ReadText(folder/L"RTXMFG-earlier.crash.dmp")=="EARLIER-DUMP",
+            "the control file, window layout and dumps move into MFG-Unlocker");
+        Check(ReadText(std::filesystem::path(folder/name).replace_extension(L".previous.log"))=="EARLIER-LAYOUT-LOG",
+            "the earlier log moves in and rotates to .previous.log");
+        Check(ReadText(folder/name).find("earlier files beside the game 5 taken in, 0 left there")!=std::string::npos,
+            "the candidate takes the earlier layout in at load and logs it");
+        Check(!std::filesystem::exists(game/name)&&!std::filesystem::exists(game/L"RTXMFG-Universal.status.json")
+            &&std::filesystem::exists(folder/L"RTXMFG-Universal.status.json"),"the log and status file are written in MFG-Unlocker only");
+        Check(ReadText(game/L"RTXMFG-notes.md")=="NOT-THE-MODS"&&std::filesystem::exists(game/L"RTXMFG-Streamline"/L"sl.interposer.dll"),
+            "files and folders that are not the mod's stay beside the executable");
+        // A key put beside the executable later (an old guide, a tool) is taken in at the next launch.
+        WritePrivateProfileStringW(L"EarlierLayout",L"Later",L"earlier",earlierIni.c_str());
+        Child next;
+        Check(next.Start(L"worker-settle",argv[2],L"unused",copy.wstring())&&next.Finish(),"next launch exits cleanly");
+        Check(!std::filesystem::exists(earlierIni)&&value(L"Later")==L"earlier"&&value(L"Kept")==L"folder"&&value(L"Replaced")==L"earlier",
+            "a key added beside the executable later merges in without dropping the folder's settings");
+        Check(ReadText(folder/name).find("earlier files beside the game 1 taken in, 0 left there")!=std::string::npos,
+            "the next launch takes in only the new file");
+        return gFailures?1:0;
+    }
     if(!wcscmp(argv[1],L"log-location")) {
         const auto executable=std::filesystem::path(diagnostic_paths::Executable());
-        Check(std::filesystem::path(log).parent_path()==executable.parent_path(),"runtime log is in the game folder beside the executable");
+        Check(std::filesystem::path(log).parent_path()==executable.parent_path()/L"MFG-Unlocker","runtime log is in MFG-Unlocker beside the executable");
         const auto game=std::filesystem::current_path()/L"protected-game";
         const auto temp=std::filesystem::current_path()/L"fallback-temp";
         std::filesystem::create_directories(game);std::filesystem::create_directories(temp);
@@ -228,7 +289,8 @@ int wmain(int argc,wchar_t** argv) {
         Check(denied.Restore(),"game folder permissions restored");
         return gFailures?1:0;
     }
-    Check(std::filesystem::path(log).parent_path()==std::filesystem::path(diagnostic_paths::Executable()).parent_path(),"runtime log is in the game folder beside the executable");
+    Check(std::filesystem::path(log).parent_path()==std::filesystem::path(diagnostic_paths::Executable()).parent_path()/L"MFG-Unlocker",
+        "runtime log is in MFG-Unlocker beside the executable");
     Check(diagnostic_paths::FileName(L"C:\\one\\game.exe")!=diagnostic_paths::FileName(L"D:\\two\\game.exe"),"same executable names in different games have different logs");
     Check(diagnostic_paths::PathHash(L"C:\\GAME\\game.exe")==diagnostic_paths::PathHash(L"c:/game/game.exe"),"path identity is insensitive to ASCII case and slash spelling");
     std::ofstream(std::filesystem::path(log))<<"PREVIOUS-LAUNCH-MARKER";
@@ -252,7 +314,7 @@ int wmain(int argc,wchar_t** argv) {
     Check(Has(ReadText(StatusPath()),"pid",next.process.dwProcessId),"same snapshot path now belongs to next launch");
     Check(ReadText(log).find("RESTART-MARKER")==std::string::npos,"next launch overwrites same runtime log");
     size_t snapshots=0;
-    for(const auto& entry:std::filesystem::directory_iterator(std::filesystem::current_path()))
+    for(const auto& entry:std::filesystem::directory_iterator(StatusPath().parent_path()))
         if(entry.path().filename().wstring().ends_with(L".status.json"))++snapshots;
     Check(snapshots==1,"three launches leave exactly one disk status snapshot");
     Check(std::filesystem::exists(log),"stable runtime log is present");

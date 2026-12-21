@@ -1,5 +1,6 @@
 #pragma once
 #include "geometry.h"
+#include "../rtx_hair/vertex_lifetime.h"
 #include "shaders.h"
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -119,7 +120,8 @@ bool InitializeTracking(ID3D12Device5* device,ShaderRewrite rewrite,std::string&
 // signature, root arguments and pipeline the game had bound. False with `error`, and
 // nothing recorded, when those bindings are not established (an untracked list, an
 // unknown root signature).
-using ComputeInjection=std::function<void(ID3D12GraphicsCommandList4* native,const std::function<void()>& restore)>;
+using ComputeInjection=std::function<void(ID3D12GraphicsCommandList4* native,const std::function<void()>& restore,
+    const rtx_hair::VertexUse& recording)>;
 bool InjectCompute(ID3D12GraphicsCommandList4* list,const ComputeInjection& inject,std::string& error);
 // The tracked device, or a proven forwarding wrapper of it.
 bool TrackedDevice(ID3D12Device* device) noexcept;

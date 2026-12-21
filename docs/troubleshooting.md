@@ -1,4 +1,4 @@
-[README](../README.md) · [Install](install.md) · [Using the menu](menu.md) · [Game compatibility](compatibility.md) · [OptiScaler](optiscaler.md) · [XeMFG](xemfg.md) · **Troubleshooting**
+[README](../README.md) · [Install](install.md) · [Using the menu](menu.md) · [Game compatibility](compatibility.md) · [Games without DLSS](scene-feed.md) · [OptiScaler](optiscaler.md) · [XeMFG](xemfg.md) · **Troubleshooting**
 
 # Troubleshooting
 
@@ -9,13 +9,29 @@ that works in your game. Fully close the game before changing any files.
 ## The menu does not appear
 
 - Check that the DLL is beside the actual game executable, not the launcher.
-- Check the filename. If no `RTXMFG-*.log` appeared beside the executable (or
-  in `%TEMP%`), the game did not load that name; see
+- Check the filename. If no `RTXMFG-*.log` appeared in the `MFG-Unlocker`
+  folder beside the executable (or in `%TEMP%`), the game did not load that
+  name; see
   [Choosing a filename](compatibility.md#choosing-a-filename).
 - Remove any leftover older mod files; see [Upgrade](install.md#upgrade).
 - With OptiScaler, MFG Unlocker's settings are in the **MFG Unlocker** tab of
   OptiScaler's menu, or its menu shows beside OptiScaler's only in some cases;
   see [OptiScaler](optiscaler.md#menus).
+
+## A game without DLSS shows no frame generation
+
+- On an RTX card, check that the `RTXMFG-Streamline` folder itself, not the
+  **Only for games without DLSS** folder around it in the download, is beside MFG
+  Unlocker and holds `sl.interposer.dll`. For XeMFG, check the `RTXMFG-XeSS`
+  folder instead.
+- If the menu says your driver is downloading files, wait a minute or two and
+  restart the game. If it says this PC could not get them, update the NVIDIA
+  driver and check the internet connection.
+- Turn the camera for a few seconds. **Status** shows whether the depth and
+  motion vectors were found.
+- Vulkan, DirectX 9 and 32-bit games are not supported.
+
+See [Games without DLSS](scene-feed.md).
 
 ## Frozen picture
 
@@ -34,7 +50,8 @@ cards. Tick **Game FG option: Unlock** in the menu; see
 
 RTX 30 DLSS Frame Generation uses the driver's flip metering by default. To go
 back to the V1.5.0 pacing, set `Rtx30FlipMetering=0` under `[Compatibility]` in
-`RTX40MFG-UI.ini` beside the game executable, then restart the game.
+`MFG-Unlocker\RTX40MFG-UI.ini` beside the game executable, then restart the
+game.
 
 ## Games with anti-cheat
 
@@ -67,9 +84,9 @@ Open a [bug report](https://github.com/dashdogy/MFG-Unlocker/issues/new?template
 - `RTXMFG-<game>-<path-hash>.log` and `RTXMFG-Universal.status.json`;
 - with OptiScaler, also `OptiScaler.log`.
 
-The log and status file are in the game folder, beside the game's executable
-and the mod settings. If that folder cannot be written, the log goes to
-`%TEMP%` instead. Each launch keeps the previous runtime log as
+The log and status file are in the `MFG-Unlocker` folder beside the game's
+executable, with the mod settings. If that folder cannot be written, the log
+goes to `%TEMP%` instead. Each launch keeps the previous runtime log as
 `RTXMFG-<game>-<path-hash>.previous.log` and creates a new log. The status file
 is replaced on each launch, then rewritten when the mod's state changes and
 every 30 seconds.
@@ -77,8 +94,8 @@ every 30 seconds.
 The log is on by default. To stop writing it, untick **Write log file** under
 **Diagnostics** in the menu; with OptiScaler, it is at the bottom of MFG
 Unlocker's tab in OptiScaler's menu. It is saved as `[Diagnostics] Logging=0`
-in `RTX40MFG-UI.ini` beside the game. The change applies at the next game
-start. Tick it again before you report a bug.
+in `MFG-Unlocker\RTX40MFG-UI.ini` beside the game. The change applies at the
+next game start. Tick it again before you report a bug.
 
 Attach the files themselves, not copied lines: reports without the log and
 status files are closed. Screenshots and video are welcome alongside them.

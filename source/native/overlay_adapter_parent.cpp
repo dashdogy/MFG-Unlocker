@@ -128,6 +128,10 @@ void Observe(IUnknown* object) noexcept {
     ObserveAdapter(object,L"MFG_PROXY_UI adapter-parent entry armed from application D3D12 adapter; caller=main-executable adapterReplacement=0 nativeTableWrites=0");
 }
 
+void ObserveEnumerated(IUnknown* adapter) noexcept {
+    ObserveAdapter(adapter,L"MFG_PROXY_UI adapter-parent entry armed from an adapter the menu factory gave the executable (no device gateway); caller=main-executable adapterReplacement=0 nativeTableWrites=0");
+}
+
 void ObserveD3D11(IUnknown* device) noexcept {
     if (!device||gInsideOverlay||native::InsideLoader()||!single_module::OwnsBackend()) return;
     // Never in a D3D12 or Vulkan application, whichever API came first: its adapter-parent route stays as it was.

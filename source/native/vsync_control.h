@@ -18,6 +18,14 @@
 // IMMEDIATE, else MAILBOX, only when the surface lists that mode; no other
 // creation field changes. A change therefore applies to the game's next
 // swapchain, and the status says so until then.
+//
+// vsyncdefault.1: Game that the player never chose in the menu (the control
+// file's "vsyncChosen" absent or 0) is Off on a DirectX 12 chain whose frame
+// generation the mod adds itself (V1.8 SceneFeed's DLSS-G seat): the game set
+// its V-Sync for real frames only, and at the display's refresh rate it holds
+// generated frames there too, which starves the real frame rate (Elden Ring,
+// 24 Nov 2026: 19 real fps at 6x on 120 Hz, and DLSS-G smears; 67 with Off).
+// A choice made in the menu, either way, always stands.
 namespace vsync_control
 {
 enum class Mode : uint32_t { eGame = 0, eOff = 1, eOn = 2 };
@@ -69,10 +77,21 @@ struct Snapshot
     bool vulkanHook = false;
     uint32_t originalPresentMode = 0;
     uint32_t submittedPresentMode = 0;
+    // vsyncdefault.1: the last principal Present ran Off because of the default
+    // above (an unchosen Game on a chain whose frame generation the mod adds).
+    bool defaultOff = false;
 };
 
-// Worker: the saved mode (0 game, 1 off, 2 on). Cheap when unchanged.
-void Configure(uint32_t mode) noexcept;
+// Worker: the saved mode (0 game, 1 off, 2 on), and whether the player chose
+// it in the menu. Cheap when unchanged.
+void Configure(uint32_t mode, bool chosen = false) noexcept;
+
+// The mode a Present runs with: an unchosen mode other than Off is Off on a
+// chain whose frame generation the mod adds.
+inline uint32_t AppliedMode(uint32_t mode, bool chosen, bool frameGenerationAdded) noexcept
+{
+    return !chosen && frameGenerationAdded ? static_cast<uint32_t>(Mode::eOff) : mode;
+}
 Snapshot ReadSnapshot() noexcept;
 
 inline const char* FailureName(Failure failure) noexcept
@@ -107,13 +126,17 @@ struct Submission
     uint64_t configurationGeneration = 0;
     bool changed = false;
     bool report = false;
+    // The mode this Present ran with is Off, and it is Off only by the default.
+    bool off = false;
+    bool defaulted = false;
 };
 
 // Menu swapchain proxy, top-level (non-nested) application Present only.
 // principal: this is the chain the menu treats as the game's main output; only
-// that chain updates the status.
+// that chain updates the status. frameGenerationAdded: the mod adds this
+// chain's frame generation itself (the default above applies).
 Submission BeforeApplicationPresent(uint32_t interval, uint32_t flags,
-    bool principal) noexcept;
+    bool principal, bool frameGenerationAdded = false) noexcept;
 void AfterApplicationPresent(const Submission& submission, HRESULT result) noexcept;
 
 // Vulkan present modes (VkPresentModeKHR values).

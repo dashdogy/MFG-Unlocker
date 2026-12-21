@@ -3,6 +3,7 @@
 // parameter. No ReShade code, API table, add-on registration or DLL is linked.
 #include <Windows.h>
 #include "build_variant.h"
+#include "mod_folder.h"
 #include <string>
 #include <type_traits>
 #include <cstdlib>
@@ -21,17 +22,11 @@ inline std::wstring Wide(const char* text)
     result.resize(count-1);
     return result;
 }
+// The mod's own settings files live in MFG-Unlocker\ beside the game (mod_folder.h), which the first launch makes
+// and moves an earlier version's files into.
 inline std::wstring SettingsPath(const char* filename)
 {
-    wchar_t executable[32768]{};
-    const DWORD count = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
-    if (!count || count >= std::size(executable)) return {};
-    std::wstring path(executable, count);
-    const size_t end = path.find_last_of(L"\\/");
-    if (end == std::wstring::npos) return {};
-    path.resize(end+1);
-    path += Wide(filename);
-    return path;
+    return mod_folder::Path(Wide(filename));
 }
 // [section] key: 1, true or on (any case) is eOn; 0, false or off is eOff; any
 // other value is eInvalid; no path, key or value is `missing`.
@@ -69,7 +64,7 @@ bool get_config_value(api::effect_runtime*, const char* section,
     {
         // Read-only migration preserves the former panel's UI-only custom
         // target preference. The backend JSON remains authoritative for mode.
-        const auto previous = standalone_ui::SettingsPath("ReShade.ini");
+        const auto previous = mod_folder::GamePath(L"ReShade.ini");
         count = GetPrivateProfileStringW(wideSection.c_str(), wideKey.c_str(), L"", text, static_cast<DWORD>(std::size(text)), previous.c_str());
     }
     if (!count || count >= std::size(text)-1) return false;

@@ -22,12 +22,15 @@
 #include "single_module.h"
 #include "optiscaler_host.h"
 #include "ampere_backend.h"
+#include "ampere_provider_arch.h"
 #include "overlay_back_buffers.h"
 #include "overlay_native.h"
 #include "xemfg_host_common.h"
 #include "frame_gen_target.h"
 #include "module_list.h"
 #include "live_move_policy.h"
+#include "game_inputs/game_inputs.h"
+#include "scene_feed/live_types.h"
 #include "vulkan/vk_host.h"
 #include <d3d12.h>
 #include <xefg_swapchain.h>
@@ -61,8 +64,11 @@ using Microsoft::WRL::ComPtr;
 using xemfg_standalone::Source;
 using xemfg_host::Escape, xemfg_host::Narrow, xemfg_host::Log, xemfg_host::Now, xemfg_host::Milliseconds;
 
-std::atomic<bool> gEnabled{false};
+std::atomic<bool> gEnabled{false}, gBlockHudless{false};
 std::atomic<uint32_t> gFrames{2};
+// fgoff.1: the menu's XeMFG Off (frame count 1). XeFG stays disabled, as at Dynamic MFG's 1X, and gFrames keeps the
+// last count for when it comes back.
+std::atomic<bool> gOff{false};
 // The game's DLSS Frame Generation request (Streamline SetOptions) and FSR frame generation switch (ffxConfigure).
 std::atomic<bool> gDlssgSeen{false}, gGameFrameGeneration{false}, gFsrFrameGeneration{false};
 // A chain the host declined while on (the game keeps it: its DLSS-G is not held then).
@@ -97,6 +103,9 @@ std::atomic<bool> gDlssgEverApplied{false}, gDlssgRetired{false}, gDlssgReleaseW
 // genswap.1 (d3d12_host.h BehindStreamline): the chains the host owns, the upscaler evaluations seen while the game
 // never set DLSS-G options, and whether the route was found in charge since its last announced end.
 std::atomic<uint32_t> gChainCount{0};
+// All host chains share the very same retained XeLL device (EnsureXell).
+// Only admission of another device after the old chains retire clears this.
+std::atomic<HRESULT> gRemovedPresent{S_OK};
 std::atomic<uint64_t> gUndrivenEvaluations{0};
 std::atomic<bool> gBehindAnnounced{false};
 
@@ -193,13 +202,17 @@ struct Chain
     HWND window = nullptr;
     uint32_t width = 0, height = 0;
     bool invertedDepth = true;
-    bool enabledApplied = false;
-    uint32_t framesApplied = 0;
+    bool queueReassigned = false;
+    bool refreshSize = false;
+    xemfg_standalone::GenerationControl control;
     // xemfglive.1: moved here while the game's DLSS-G was applied On; generation waits until it is applied Off.
     bool awaitDlssgOff = false;
     uint64_t presents = 0;
     int64_t lastPresent = 0;
     uint32_t presentingId = 0;
+    uint64_t generation = 0, sequence = 0;
+    uintptr_t queueIdentity = 0; // never dereferenced
+    xemfg_standalone::PresentFailures failures{};
     const char* lastWhy = "start";
     bool conventionLogged = false;
     bool generating = false;
@@ -219,10 +232,11 @@ struct Host
 {
     std::mutex mutex;
     std::vector<std::shared_ptr<Chain>> chains;
+    uint64_t nextGeneration = 0;
     xell_context_handle_t xell = nullptr;
     ComPtr<ID3D12Device> xellDevice;
     xemfg_standalone::FrameIds ids;
-    xemfg_standalone::FrameRing<kRing> ring;
+    xemfg_standalone::FrameRing<kRing> ring, constants;
     uint32_t viewport = UINT32_MAX;     // Streamline: the first viewport that tagged depth and motion vectors
     uint32_t latestToken = 0;
     uint64_t streamlineMs = 0;          // the last Streamline depth + motion vectors
@@ -261,6 +275,29 @@ struct Host
 };
 Host gHost;
 
+// The token offset, source hold and chosen viewport describe the old chain only.
+// Keep the XeLL present sequence monotonic across a change of the active chain.
+void ResetInputRouteLocked() noexcept
+{
+    for (const auto& chain : gHost.chains) {
+        if (chain->presentingId) {
+            gHost.ids.Discarded(chain->presentingId);
+            chain->presentingId = 0;
+        }
+        chain->presentStart = 0;
+        chain->generating = chain->dynamicOff = chain->dynamicRan = false;
+    }
+    gHost.ring.Clear();
+    gHost.constants.Clear();
+    gHost.ids.LeaveTokens();
+    gHost.viewport = UINT32_MAX;
+    gHost.latestToken = gHost.renderToken = gHost.presentToken = 0;
+    gHost.markerBuildId = gHost.markerPresentId = 0;
+    gHost.streamlineMs = gHost.markersMs = gHost.renderMarkersMs = gHost.sleepMs = 0;
+    gHost.frameSleepTicks = 0;
+    gHost.lastSource = Source::eNone;
+}
+
 uint64_t NowMs() noexcept { return GetTickCount64(); }
 
 std::shared_ptr<Chain> FindLocked(IDXGISwapChain* key)
@@ -274,7 +311,7 @@ std::shared_ptr<Chain> FindLocked(IDXGISwapChain* key)
 // The chain inputs go to: the newest one (one game window).
 std::shared_ptr<Chain> ActiveLocked()
 {
-    return gHost.chains.empty() ? nullptr : gHost.chains.back();
+    return gHost.chains.empty() || FAILED(gRemovedPresent.load()) ? nullptr : gHost.chains.back();
 }
 
 void NoteReason(const std::string& reason)
@@ -315,7 +352,21 @@ ComPtr<ID3D12GraphicsCommandList> NativeList(void* list)
 bool Tag(const Chain& chain, ID3D12GraphicsCommandList* list, uint32_t id, xefg_swapchain_resource_type_t type,
     ID3D12Resource* resource, const xemfg_standalone::Area& area, uint32_t state, bool onlyNow)
 {
-    if (!resource || !area.width || !area.height || (onlyNow && !list)) return false;
+    if (!resource || !area.width || !area.height || (onlyNow && !list) || state == UINT_MAX) return false;
+    // The game may render offscreen views on a second device. Never put those
+    // resources or a foreign command list into this swap chain's XeFG context.
+    ComPtr<ID3D12Device> owner;
+    if (!gHost.xellDevice || FAILED(resource->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != gHost.xellDevice.Get())
+        return false;
+    if (onlyNow) {
+        const auto kind = list->GetType();
+        if (kind != D3D12_COMMAND_LIST_TYPE_DIRECT && kind != D3D12_COMMAND_LIST_TYPE_COMPUTE) return false;
+        ComPtr<ID3D12Device> device;
+        if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || device.Get() != owner.Get()) return false;
+    }
+    const auto desc = resource->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1
+        || uint64_t(area.x) + area.width > desc.Width || uint64_t(area.y) + area.height > desc.Height) return false;
     xefg_swapchain_d3d12_resource_data_t data{};
     data.type = type;
     data.validity = onlyNow ? XEFG_SWAPCHAIN_RV_ONLY_NOW : XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
@@ -357,24 +408,24 @@ void TagUpscalerFrame(const UpscalerFrame& in)
     std::lock_guard lock(gHost.mutex);
     if (!xemfg_standalone::SourceAdmitted(in.source, now, gHost.streamlineMs)) return;
     auto chain = ActiveLocked();
-    if (!chain || !chain->fg) return;
+    if (!chain || !chain->fg || chain->queueReassigned || chain->control.restart) return;
     const uint32_t id = BuildIdLocked(now);
     auto& record = gHost.ring.At(id);
     if (record.depth && record.motion) return;   // one evaluation per frame
-    if (!xemfg_standalone::Claim(record, in.source)) return;
     auto list = NativeList(in.list);
-    if (!list) return;
+    if (!list || !in.depthArea.width || !in.depthArea.height || !in.motionArea.width || !in.motionArea.height) return;
+    if (in.depthArea.width != in.motionArea.width || in.depthArea.height != in.motionArea.height) return;
+    if (!xemfg_standalone::Claim(record, in.source)) return;
     record.depthWidth = in.depthArea.width;
     record.depthHeight = in.depthArea.height;
     record.motionWidth = in.motionArea.width;
     record.motionHeight = in.motionArea.height;
-    // XeFG reads depth and motion vectors at one size: display-size vectors are not tagged (this frame shows why).
-    if (record.depthWidth != record.motionWidth || record.depthHeight != record.motionHeight) {
-        record.depth = record.motion = true;
-        return;
-    }
     record.depth = Tag(*chain, list.Get(), id, XEFG_SWAPCHAIN_RES_DEPTH, in.depth, in.depthArea, in.depthState, true);
     record.motion = Tag(*chain, list.Get(), id, XEFG_SWAPCHAIN_RES_MOTION_VECTOR, in.motion, in.motionArea, in.motionState, true);
+    if (!record.depth && !record.motion) {
+        record.source = Source::eNone;   // neither was submitted, leave SceneFeed eligible
+        return;
+    }
     record.jitterX = in.jitterX;
     record.jitterY = in.jitterY;
     record.motionScaleX = in.motionScaleX;
@@ -393,6 +444,7 @@ void TagUpscalerFrame(const UpscalerFrame& in)
 // ---------------------------------------------------------------- the XeLL context of the game's device
 bool EnsureXell(ID3D12Device* device, std::string& reason)
 {
+    if (gHost.xellDevice.Get() == device && FAILED(gRemovedPresent.load())) { reason = "device_removed"; return false; }
     if (gHost.xell && gHost.xellDevice.Get() == device) return true;
     Runtime& rt = gRuntime;
     if (gHost.xell) {
@@ -400,7 +452,7 @@ bool EnsureXell(ID3D12Device* device, std::string& reason)
         xess_mod::VulkanHostCallScope scope;
         rt.xellDestroyContext(gHost.xell);
         gHost.xell = nullptr;
-        gHost.xellDevice.Reset();
+        if (SUCCEEDED(gRemovedPresent.load())) gHost.xellDevice.Reset();
     }
     xess_mod::VulkanHostCallScope scope;
     xell_context_handle_t xell = nullptr;
@@ -415,13 +467,14 @@ bool EnsureXell(ID3D12Device* device, std::string& reason)
     }
     gHost.xell = xell;
     gHost.xellDevice = device;
+    gRemovedPresent.store(S_OK);
     gHost.limitIntervalUs = 0;
     return true;
 }
 
 void Marker(uint32_t id, xell_latency_marker_type_t marker)
 {
-    if (!gHost.xell || !id) return;
+    if (!gHost.xell || !id || FAILED(gRemovedPresent.load())) return;
     xess_mod::VulkanHostCallScope scope;
     gRuntime.xellAddMarkerData(gHost.xell, id, marker);
 }
@@ -431,11 +484,11 @@ void Marker(uint32_t id, xell_latency_marker_type_t marker)
 // minimum interval, which XeLL holds for the frames XeFG presents (standalone_policy.h LimitIntervalUs).
 void ApplyFpsLimitLocked()
 {
-    if (!gHost.xell) return;
+    if (!gHost.xell || FAILED(gRemovedPresent.load())) return;
     const auto chain = ActiveLocked();
-    const uint32_t perBase = chain && chain->generating ? chain->framesApplied : 1;
+    const uint32_t perBase = chain && chain->generating ? chain->control.frames : 1;
     // Dynamic MFG's "Use target as cap" holds the presented rate at its target instead.
-    const double capFps = chain ? chain->dynamic.CapFps() : 0.0;
+    const double capFps = chain && chain->dynamicRan ? chain->dynamic.CapFps() : 0.0;
     uint32_t fps = capFps > 0.0 ? uint32_t(capFps + 0.5) : gFpsLimit.load();
     // pacerfix.2: with neither, while the flip queue presents with V-Sync, the output rate is held just under the
     // display's refresh (standalone_policy.h AutoCapFps), so the game does not run ahead of the vblanks into the queue.
@@ -658,6 +711,16 @@ bool LivePrepareFailed(std::string& reason) noexcept
     }
 }
 
+// Called outside both the host and live-preparation locks. A cached live
+// context must not bypass a failure already observed for this device.
+bool DeviceUnavailable(ID3D12Device* device)
+{
+    if (!device || FAILED(device->GetDeviceRemovedReason())) return true;
+    if (SUCCEEDED(gRemovedPresent.load())) return false;
+    std::lock_guard lock(gHost.mutex);
+    return FAILED(gRemovedPresent.load()) && gHost.xellDevice.Get() == device;
+}
+
 bool QueueDevice(IUnknown* queue, ComPtr<ID3D12Device>& device) noexcept
 {
     ComPtr<ID3D12CommandQueue> native;
@@ -667,10 +730,20 @@ bool QueueDevice(IUnknown* queue, ComPtr<ID3D12Device>& device) noexcept
 } // namespace
 
 // ---------------------------------------------------------------- configuration
-void Configure(bool enabled, uint32_t frames) noexcept
+bool BlockHudless() noexcept
 {
+    const bool requested = gBlockHudless.load();
+    if (!requested) return false;
+    return xemfg_standalone::BlockHudless(gEnabled.load(), optiscaler_host::Detected(), requested);
+}
+
+void Configure(bool enabled, uint32_t frames, bool blockHudless) noexcept
+{
+    gBlockHudless.store(blockHudless);
     const bool was = gEnabled.exchange(enabled);
-    const uint32_t previous = gFrames.exchange(std::clamp<uint32_t>(frames ? frames : 2, 2, 6));
+    const bool off = xess_streamline_provider::XemfgOff(frames);
+    const bool wasOff = gOff.exchange(off);
+    const uint32_t previous = off ? gFrames.load() : gFrames.exchange(std::clamp<uint32_t>(frames ? frames : 2, 2, 6));
     // xemfglive.1: a new generation for the menu proxies (each asks once for the resize that moves its chain), and a
     // move awaited from the last one ends.
     if (was != enabled) {
@@ -681,8 +754,9 @@ void Configure(bool enabled, uint32_t frames) noexcept
         std::lock_guard lock(gHost.mutex);
         gHost.moveReason.clear();
     }
-    if (was != enabled || previous != gFrames.load())
+    if (was != enabled || previous != gFrames.load() || wasOff != off)
         Log("d3d12_config", std::string("\"enabled\":") + (enabled ? "true" : "false") + ",\"frames\":" + std::to_string(gFrames.load()) +
+            ",\"off\":" + (off ? "true" : "false") +
             ",\"generation\":" + std::to_string(gSwitchGeneration.load()));
 }
 
@@ -855,6 +929,7 @@ bool TakeOver(ID3D12CommandQueue* native, HWND window, const DXGI_SWAP_CHAIN_DES
         Runtime& rt = LoadRuntime();
         if (queueDesc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) reason = "queue_type";
         else if (FAILED(native->GetDevice(IID_PPV_ARGS(&device))) || !device) reason = "device";
+        else if (DeviceUnavailable(device.Get())) reason = "device_removed";
         else if (!rt.ready) reason = rt.reason;
         else {
             // XeFG creates the real chain on a system factory: a factory proxy above us (Streamline's) sees the
@@ -914,9 +989,9 @@ bool TakeOver(ID3D12CommandQueue* native, HWND window, const DXGI_SWAP_CHAIN_DES
                 reason = "xefg_proxy";
             else {
                 const uint32_t frames = gFrames.load();
-                rt.xefgSwapChainSetNumInterpolatedFrames(chain->fg, frames - 1);
-                chain->framesApplied = frames;
-                rt.xefgSwapChainSetEnabled(chain->fg, 0);
+                if (const char* refused = chain->control.Apply(rt, chain->fg, frames, false, 0,
+                        XEFG_SWAPCHAIN_RESULT_SUCCESS, XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT, true))
+                    reason = refused;
             }
         }
         if (!reason.empty()) {
@@ -924,6 +999,7 @@ bool TakeOver(ID3D12CommandQueue* native, HWND window, const DXGI_SWAP_CHAIN_DES
             if (chain->fg) { xess_mod::VulkanHostCallScope scope; rt.xefgSwapChainDestroy(chain->fg); }
             return false;
         }
+        chain->queueIdentity = reinterpret_cast<uintptr_t>(native);
         chain->window = window;
         chain->width = desc->Width;
         chain->height = desc->Height;
@@ -940,15 +1016,26 @@ bool TakeOver(ID3D12CommandQueue* native, HWND window, const DXGI_SWAP_CHAIN_DES
             chain->keys.push_back(version3.Get());
         {
             std::lock_guard lock(gHost.mutex);
-            gHost.chains.push_back(chain);
-            gChainCount.store(uint32_t(gHost.chains.size()));
-            gHost.ring.Clear();
-            gHost.reason.clear();
+            // A prepared context can outlive a failed Present on the original chain.
+            if (gHost.xellDevice.Get() != device.Get() || FAILED(gRemovedPresent.load())) reason = "device_changed_or_removed";
+            else {
+                chain->generation = ++gHost.nextGeneration;
+                gHost.chains.push_back(chain);
+                gChainCount.store(uint32_t(gHost.chains.size()));
+                ResetInputRouteLocked();
+                gHost.reason.clear();
+            }
+        }
+        if (!reason.empty()) {
+            proxy.Reset();
+            xess_mod::VulkanHostCallScope scope;
+            rt.xefgSwapChainDestroy(chain->fg);
+            return false;
         }
         Log("d3d12_takeover", "\"width\":" + std::to_string(chain->width) + ",\"height\":" + std::to_string(chain->height) +
             ",\"format\":" + std::to_string(int(desc->Format)) + ",\"buffers\":" + std::to_string(desc->BufferCount) +
             ",\"flags\":" + std::to_string(desc->Flags) + ",\"inverted_depth\":" + (chain->invertedDepth ? "true" : "false") +
-            ",\"frames\":" + std::to_string(chain->framesApplied) + ",\"live\":" + (live ? "true" : "false") +
+            ",\"frames\":" + std::to_string(chain->control.frames) + ",\"live\":" + (live ? "true" : "false") +
             ",\"await_dlssg_off\":" + (chain->awaitDlssgOff ? "true" : "false") +
             ",\"prepared\":" + (prepared ? "true" : "false") +
             ",\"context_ms\":" + std::to_string(uint32_t(Milliseconds(contextDone - started))) +
@@ -970,6 +1057,7 @@ std::shared_ptr<Chain> Remove(IDXGISwapChain* key)
 {
     std::lock_guard lock(gHost.mutex);
     auto chain = FindLocked(key);
+    if (chain && chain == ActiveLocked()) ResetInputRouteLocked();
     if (chain) gHost.chains.erase(std::find(gHost.chains.begin(), gHost.chains.end(), chain));
     gChainCount.store(uint32_t(gHost.chains.size()));
     return chain;
@@ -1015,7 +1103,7 @@ void ChainReleased(IDXGISwapChain* chain, const char* why) noexcept
 // ---------------------------------------------------------------- live switching (xemfglive.1)
 Move WantedMove(bool hostChain) noexcept
 {
-    if (optiscaler_host::Detected()) return Move::eNone;
+    if (optiscaler_host::Detected() || (gChainCount.load() && FAILED(gRemovedPresent.load()))) return Move::eNone;
     if (gMoveBlockedGeneration.load() == gSwitchGeneration.load()) return Move::eNone;
     // xemfglive.5: with the game's DLSS-G held until a restart, XeFG keeps the chain when switched off.
     if (hostChain) return gEnabled.load() || gDlssgRetired.load() ? Move::eNone : Move::eToNative;
@@ -1052,6 +1140,81 @@ void PrepareRoute(IUnknown* queue) noexcept
             || !device)
             return;
         xess_streamline_provider::Prewarm(device.Get());
+    } catch (...) {}
+}
+
+bool RouteFitsBehindStreamline(ID3D12Device* device) noexcept
+{
+    try {
+        if (!device || gRuntimeFailed.load()) return false;
+        // xemfgcold.1: this runs before the seat's Streamline exists, so it never selects the GPU family (that stays
+        // with the seat's slSetD3DDevice, as without XeMFG); NVAPI's inventory stands in until a device has selected it
+        // (streamline_provider_policy.h EarlyNativeProgram).
+        const bool selected = gpu_dispatch::Selected() != gpu_dispatch::Family::eUnknown;
+        bool inventory = false;
+        uint32_t inventoryArchitecture = 0;
+        if (!selected) {
+            if (!ampere_provider_arch::Detected()) ampere_provider_arch::DetectAndArm();
+            const auto hardware = ampere_provider_arch::Read();
+            inventoryArchitecture = hardware.singleGpuArchitecture;
+            inventory = xess_streamline_provider::EarlyNativeProgram(hardware.detected, hardware.physicalGpuCount,
+                hardware.singleGpuArchitecture);
+        }
+        xess_streamline_provider::RouteInputs in;
+        in.key = xess_streamline_provider::Key(xess_streamline_provider::KeyValue());
+        in.optiScaler = optiscaler_host::Detected();
+        in.refused = xess_streamline_provider::Refused();
+        in.nativeProgram = selected ? gpu_dispatch::UsesNativeProgram() : inventory;
+        in.translatedRoute = ampere_backend::XefgStandInAvailable();   // genswap30.1: RTX 30/20
+        // SceneFeed's Streamline loads its DLSS-G plug-in when it starts, and its seat sets DLSS-G options every frame.
+        in.routeLoaded = true;
+        in.dlssgDriven = true;
+        in.hostOwnsChain = gChainCount.load() != 0;
+        in.dlssgRetired = gDlssgRetired.load();
+        const bool fits = xess_streamline_provider::BehindStreamline(in);
+        char family[48]{};
+        if (selected) snprintf(family, sizeof(family), "selected");
+        else snprintf(family, sizeof(family), "nvapi_inventory_0x%X", inventoryArchitecture);
+        Log("d3d12_scenefeed_route", std::string("\"fits\":") + (fits ? "true" : "false") + ",\"native_program\":" +
+            (in.nativeProgram ? "true" : "false") + ",\"gpu_family\":\"" + family + "\"" +
+            ",\"translated_route\":" + (in.translatedRoute ? "true" : "false") +
+            ",\"refused\":" + (in.refused ? "true" : "false") + ",\"key\":" + std::to_string(xess_streamline_provider::KeyValue()));
+        return fits;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool PrepareBehindStreamline(ID3D12Device* device) noexcept
+{
+    try {
+        const bool prepared = device && BehindStreamline() && xess_streamline_provider::Prewarm(device) && BehindStreamline();
+        Log("d3d12_scenefeed_route_prepared", std::string("\"prepared\":") + (prepared ? "true" : "false") +
+            ",\"route_loaded\":" + (xess_streamline_provider::RouteLoaded() ? "true" : "false") +
+            ",\"refused\":" + (xess_streamline_provider::Refused() ? "true" : "false"));
+        return prepared;
+    } catch (...) {
+        return false;
+    }
+}
+
+void SceneSeatChain() noexcept
+{
+    try {
+        gNativeBeforeOn = true;   // a chain the host did not take (CreateSwapChain's streamline_route decline does the same)
+        if (gEnabled.load())
+            Log("d3d12_takeover_declined", std::string("\"reason\":\"scenefeed_streamline_route\",\"behind_streamline\":") +
+                (BehindStreamline() ? "true" : "false"));
+    } catch (...) {}
+}
+
+void SceneSeatSwitched(IUnknown* queue) noexcept
+{
+    try {
+        if (!gEnabled.load()) return;
+        PrepareRoute(queue);
+        // No chain of SceneFeed's DLSS-G seat moves to XeFG's own swap chain: the menu's restart note says why.
+        if (!BehindStreamline() && !optiscaler_host::Detected()) MoveResult(Move::eToXefg, "scenefeed_dlssg_seat");
     } catch (...) {}
 }
 
@@ -1217,7 +1380,8 @@ void BeginLivePrepare(IUnknown* queue) noexcept
 {
     try {
         ComPtr<ID3D12Device> device;
-        if (!gEnabled.load() || optiscaler_host::Detected() || !QueueDevice(queue, device)) return;
+        if (!gEnabled.load() || optiscaler_host::Detected() || !QueueDevice(queue, device)
+            || DeviceUnavailable(device.Get())) return;
         xefg_swapchain_handle_t stale = nullptr;
         {
             std::lock_guard lock(gPrepare.mutex);
@@ -1257,6 +1421,7 @@ bool EnsureLivePrepared(IUnknown* queue, std::string& reason) noexcept
     try {
         ComPtr<ID3D12Device> device;
         if (!QueueDevice(queue, device)) { reason = "not_d3d12"; return false; }
+        if (DeviceUnavailable(device.Get())) { reason = "device_removed"; return false; }
         xefg_swapchain_handle_t stale = nullptr;
         {
             std::unique_lock lock(gPrepare.mutex);
@@ -1434,27 +1599,42 @@ void LogVideoMemory(IUnknown* queue, const char* point) noexcept
     } catch (...) {}
 }
 
-void ChainResized(IDXGISwapChain* key) noexcept
+void ChainResized(IDXGISwapChain* key, bool sameQueue) noexcept
 {
     try {
         void* fg = nullptr;
         {
             std::lock_guard lock(gHost.mutex);
             auto chain = FindLocked(key);
-            if (chain) fg = chain->fg;
+            if (!chain || FAILED(gRemovedPresent.load())) return;
+            // Even a same-size resize replaces the buffers behind previously accepted tags.
+            if (chain == ActiveLocked()) ResetInputRouteLocked();
+            chain->queueReassigned |= !sameQueue;
+            chain->refreshSize = true;
+            chain->generating = chain->dynamicOff = chain->dynamicRan = false;
+            fg = chain->fg;
         }
         if (fg) sdk_pacing::RecheckCapacity(fg);
     } catch (...) {}
 }
 
-void BeforePresent(IDXGISwapChain* key) noexcept
+HRESULT RemovedPresentResult() noexcept { return gRemovedPresent.load(); }
+
+PresentTicket BeforePresent(IDXGISwapChain* key, bool partial) noexcept
 {
     try {
         const uint64_t now = NowMs();
         std::lock_guard lock(gHost.mutex);
         auto chain = FindLocked(key);
-        if (!chain || !chain->fg) return;
+        if (!chain || !chain->fg || FAILED(gRemovedPresent.load())) return {};
         Runtime& rt = gRuntime;
+        if (chain != ActiveLocked()) {
+            // Tags are submitted only to the newest chain. An older window can
+            // still present, but must not consume that chain's token or inputs.
+            xess_mod::VulkanHostCallScope scope;
+            chain->control.Stop(rt, chain->fg, XEFG_SWAPCHAIN_RESULT_SUCCESS);
+            return {chain->generation, 0, 0, gSwitchGeneration.load(), false};
+        }
         uint32_t pending[kRing]{};
         const size_t count = gHost.ring.Pending(gHost.ids.Last(), pending, kRing);
         const uint32_t id = xemfg_standalone::PresentId(gHost.ids.Last(), gHost.markerPresentId, pending, count);
@@ -1463,16 +1643,19 @@ void BeforePresent(IDXGISwapChain* key) noexcept
         const float frameMs = float(Milliseconds(ticks - chain->lastPresent));
         chain->lastPresent = ticks;
         // The output aspect after the game's ResizeBuffers (XeFG's proxy resizes itself).
-        if ((chain->presents % 120) == 0) {
+        if (chain->refreshSize || (chain->presents % 120) == 0) {
             DXGI_SWAP_CHAIN_DESC desc{};
             if (SUCCEEDED(key->GetDesc(&desc)) && desc.BufferDesc.Width && desc.BufferDesc.Height) {
                 chain->width = desc.BufferDesc.Width;
                 chain->height = desc.BufferDesc.Height;
+                chain->refreshSize = false;
             }
         }
         const auto* record = gHost.ring.Find(id);
         xemfg_standalone::GenerationInputs inputs;
         inputs.enabled = gEnabled.load();
+        inputs.queueReassigned = chain->queueReassigned;
+        inputs.partial = partial;
         inputs.depth = record && record->depth;
         inputs.motion = record && record->motion;
         inputs.sizesMatch = !record || (record->depthWidth == record->motionWidth && record->depthHeight == record->motionHeight);
@@ -1480,6 +1663,10 @@ void BeforePresent(IDXGISwapChain* key) noexcept
         inputs.gameFrameGeneration = gGameFrameGeneration.load();
         inputs.fsrFrameGeneration = gFsrFrameGeneration.load();
         const char* why = xemfg_standalone::WhyNotGenerating(inputs);
+        if (!why && chain->refreshSize) why = "resize_dimensions";
+        if (!why && record && !xemfg_standalone::OverlaysCurrent(*record, BlockHudless())) why = "withdrawn_overlay";
+        if (!why && record && gHost.viewport != UINT32_MAX && !xemfg_standalone::AcceptsView(record, gHost.viewport))
+            why = "different_viewport";
         // xemfglive.1: a chain moved while the game's DLSS-G was applied On generates once the hold reached the provider.
         if (chain->awaitDlssgOff && !gDlssgApplied.load()) chain->awaitDlssgOff = false;
         if (!why && chain->awaitDlssgOff) why = "dlssg_still_on";
@@ -1518,7 +1705,9 @@ void BeforePresent(IDXGISwapChain* key) noexcept
         bool dynamicOff = false;
         const double sleepMs = Milliseconds(gHost.frameSleepTicks);
         gHost.frameSleepTicks = 0;
-        if (!why && gHost.dynamic.enabled) {
+        // fgoff.1: the menu's Off holds XeFG at 1X the way Dynamic's 1X does (its count kept, back on in microseconds).
+        const bool fixedOff = gOff.load();
+        if (!why && gHost.dynamic.enabled && !fixedOff) {
             if (!chain->dynamicRan) chain->dynamic.Restart();
             if (!chain->refreshCheckedMs || now - chain->refreshCheckedMs >= 2000) {
                 chain->refreshCheckedMs = now;
@@ -1531,7 +1720,7 @@ void BeforePresent(IDXGISwapChain* key) noexcept
             frame.presentMs = chain->lastPresentMs;
             frame.refreshFps = double(chain->refreshHz);
             frame.focus = xemfg_standalone::WindowFocus(chain->window);
-            frame.frames = chain->dynamicOff ? 1 : chain->framesApplied ? chain->framesApplied : frames;
+            frame.frames = chain->dynamicOff ? 1 : chain->control.frames ? chain->control.frames : frames;
             auto settings = gHost.dynamic;
             settings.maxFrames = frames;
             settings.limitFps = gFpsLimit.load();
@@ -1550,17 +1739,17 @@ void BeforePresent(IDXGISwapChain* key) noexcept
             if (!gHost.dynamic.enabled && chain->dynamic.Active()) chain->dynamic.Reset();
             chain->dynamicRan = false;
             frame_gen_target::Publish(frame_gen_target::Source::eXemfg, false, 0.0f, 0, 0);
+            if (!why && fixedOff) dynamicOff = true;
         }
-        const bool enabled = !why && !dynamicOff;
-        if (enabled != chain->enabledApplied) {
-            rt.xefgSwapChainSetEnabled(chain->fg, enabled ? 1 : 0);
-            chain->enabledApplied = enabled;
+        const char* refused = chain->control.Apply(rt, chain->fg, why || dynamicOff ? 0u : frames, !why && !dynamicOff, id,
+            XEFG_SWAPCHAIN_RESULT_SUCCESS, XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT);
+        if (refused) {
+            why = refused;
+            chain->dynamicRan = dynamicOff = false;
+            frame_gen_target::Publish(frame_gen_target::Source::eXemfg, false, 0.0f, 0, 0);
         }
-        if (!dynamicOff && frames != chain->framesApplied &&
-            rt.xefgSwapChainSetNumInterpolatedFrames(chain->fg, frames - 1) == XEFG_SWAPCHAIN_RESULT_SUCCESS)
-            chain->framesApplied = frames;
+        const bool enabled = chain->control.Generating();
         chain->dynamicOff = dynamicOff;
-        rt.xefgSwapChainSetPresentId(chain->fg, id);
         if (!MarkersRecent(now)) {
             Marker(id, XELL_SIMULATION_END);
             Marker(id, XELL_RENDERSUBMIT_START);
@@ -1569,7 +1758,7 @@ void BeforePresent(IDXGISwapChain* key) noexcept
         }
         chain->presentingId = id;
         if (why != chain->lastWhy && (!why || !chain->lastWhy || strcmp(why, chain->lastWhy))) {
-            Log("d3d12_generation", std::string("\"frame\":") + std::to_string(id) + ",\"generating\":" + (why ? "false" : "true") +
+            Log("d3d12_generation", std::string("\"frame\":") + std::to_string(id) + ",\"generating\":" + (enabled ? "true" : "false") +
                 (why ? std::string(",\"why\":\"") + why + "\"" : std::string()) + ",\"source\":\"" +
                 xemfg_standalone::SourceName(record ? record->source : Source::eNone) + "\"");
             chain->lastWhy = why;
@@ -1580,23 +1769,71 @@ void BeforePresent(IDXGISwapChain* key) noexcept
         // pacerfix.1: the low-latency pacing times the game thread's wait in XeFG's Present (EndGamePresent in AfterPresent).
         // pacerfix.2: on this context, whose flip queue takes the wait as evidence.
         sdk_pacing::BeginGamePresent(chain->fg);
-    } catch (...) {}
+        return {chain->generation, ++chain->sequence, id, gSwitchGeneration.load(), enabled};
+    } catch (...) { return {}; }
 }
 
-void AfterPresent(IDXGISwapChain* key, HRESULT result) noexcept
+void AfterPresent(IDXGISwapChain* key, HRESULT result, PresentTicket ticket) noexcept
 {
     // pacerfix.1: first, before the host's lock (its wait is not the Present's), and before the sleep point below.
-    sdk_pacing::EndGamePresent();
+    if (ticket.sequence) sdk_pacing::EndGamePresent();
+    if (!ticket.chain) return;
     try {
+        using xemfg_standalone::ClassifyPresent, xemfg_standalone::PresentOutcome, xemfg_standalone::PresentReason;
         uint32_t next = 0;
         bool sleep = false;
         xell_context_handle_t xell = nullptr;
         {
             const uint64_t now = NowMs();
-            std::lock_guard lock(gHost.mutex);
+            std::unique_lock lock(gHost.mutex);
             auto chain = FindLocked(key);
-            if (!chain || !chain->fg || !chain->presentingId) return;
-            const uint32_t id = chain->presentingId;
+            if (!chain || !chain->fg || chain->generation != ticket.chain) return;
+            const bool current = ticket.Current(chain->generation, chain->sequence, chain->presentingId);
+            const uint32_t id = ticket.frame;
+            const auto outcome = ClassifyPresent(result);
+            if (outcome != PresentOutcome::eAccepted) {
+                const bool first = chain->failures.Begin(ticket, result);
+                const bool query = outcome == PresentOutcome::eFailed || outcome == PresentOutcome::eRemoved;
+                // Capture the failed generation before dropping the frame or releasing the lock.
+                const auto queue = chain->queueReassigned ? uintptr_t{} : chain->queueIdentity;
+                ComPtr<ID3D12Device> device;
+                if (query) device = gHost.xellDevice;
+                if (outcome == PresentOutcome::eRemoved) {
+                    HRESULT good = S_OK;
+                    gRemovedPresent.compare_exchange_strong(good, result);
+                }
+                if (current || outcome == PresentOutcome::eRemoved) {
+                    if (current && !query && !MarkersRecent(now)) Marker(id, XELL_PRESENT_END);
+                    ResetInputRouteLocked(); // discards the outstanding id exactly once
+                    gHost.reason = PresentReason(outcome);
+                }
+                if (!query) return;
+                lock.unlock();
+                const HRESULT removal = device ? device->GetDeviceRemovedReason() : S_OK;
+                lock.lock();
+                const bool lost = chain->failures.Confirm(result, removal, first);
+                // No context teardown here. A retired device cannot poison a replacement.
+                if (lost && device && gHost.xellDevice.Get() == device.Get()) {
+                    HRESULT good = S_OK;
+                    gRemovedPresent.compare_exchange_strong(good, result);
+                    ResetInputRouteLocked();
+                    gHost.fps = {};
+                    gHost.reason = "device_removed";
+                    frame_gen_target::Publish(frame_gen_target::Source::eXemfg, false, 0.0f, 0, 0);
+                }
+                lock.unlock();
+                if (first || lost)
+                    Log("d3d12_present_failure", "\"chain_generation\":" + std::to_string(ticket.chain) +
+                        ",\"switch_generation\":" + std::to_string(ticket.move) + ",\"frame\":" + std::to_string(id) +
+                        ",\"tick_ms\":" + std::to_string(now) + ",\"queue\":" + std::to_string(queue) +
+                        ",\"generating\":" + (ticket.generating ? "true" : "false") +
+                        ",\"first\":" + (first ? "true" : "false") + ",\"hresult\":" + std::to_string(result) +
+                        ",\"removal_queried\":" + (device ? "true" : "false") +
+                        ",\"removal_reason\":" + std::to_string(removal) + ",\"reason\":\"" +
+                        PresentReason(ClassifyPresent(result, removal)) + "\"");
+                return;
+            }
+            if (!current || chain != ActiveLocked()) return;
             chain->presentingId = 0;
             const bool markers = MarkersRecent(now);
             if (!markers) Marker(id, XELL_PRESENT_END);
@@ -1681,12 +1918,33 @@ uint32_t PresentIdFromTokenLocked(uint32_t token)
     const int64_t offset = gHost.ids.Offset();
     const uint64_t anchors = gHost.ids.Anchors();
     const uint32_t id = gHost.ids.FromPresentToken(token);
+    if (gHost.ids.Anchors() != anchors) {
+        // Queued Streamline inputs belonged to the old offset. A fallback tagged
+        // against the actual next present remains valid.
+        gHost.ring.ForgetStreamline();
+        gHost.constants.Clear();
+        gHost.markerBuildId = 0;
+    }
     if (gHost.ids.Anchors() != anchors && gHost.anchorLogs++ < 8)
         Log("d3d12_frame_ids_anchored", std::string("\"token\":") + std::to_string(token) + ",\"offset\":" +
             std::to_string(offset) + ",\"new_offset\":" + std::to_string(gHost.ids.Offset()) + ",\"id\":" + std::to_string(id) +
             ",\"render_token\":" + std::to_string(gHost.renderToken) + ",\"latest_token\":" + std::to_string(gHost.latestToken) +
             ",\"streamline_refused\":" + std::to_string(gHost.streamlineRefused));
     return id;
+}
+}
+
+namespace
+{
+bool AcceptViewportLocked(uint32_t viewport) noexcept
+{
+    if (viewport == UINT32_MAX) return false;
+    if (gHost.viewport == UINT32_MAX || gHost.viewport == viewport) return true;
+    if (!gHost.ring.ViewDrained(gHost.ids.Last(), NowMs(), gHost.streamlineMs)) return false;
+    gHost.viewport = UINT32_MAX;
+    gHost.constants.Clear();
+    gHost.streamlineMs = 0;
+    return true;
 }
 }
 
@@ -1697,8 +1955,8 @@ void StreamlineTags(uint32_t viewport, bool framed, uint32_t frame, const sl::Re
     try {
         std::lock_guard lock(gHost.mutex);
         auto chain = ActiveLocked();
-        if (!chain || !chain->fg) return;
-        if (gHost.viewport != UINT32_MAX && gHost.viewport != viewport) return;
+        if (!chain || !chain->fg || chain->queueReassigned || chain->control.restart) return;
+        if (!AcceptViewportLocked(viewport)) return;
         // tagframe.1: a legacy tag belongs to the frame being rendered (standalone_policy.h LegacyTagToken).
         const bool renderMarkers = gHost.renderMarkersMs && NowMs() - gHost.renderMarkersMs < 1000;
         const uint32_t token = framed ? frame
@@ -1713,30 +1971,71 @@ void StreamlineTags(uint32_t viewport, bool framed, uint32_t frame, const sl::Re
         if (framed && frame > gHost.latestToken) gHost.latestToken = frame;
         const uint32_t id = gHost.ids.FromToken(token);
         if (!id) { NoteStreamlineRefusedLocked("tags", token); return; }
-        auto& record = gHost.ring.At(id);
-        if (!xemfg_standalone::Claim(record, Source::eStreamline)) return;
-        auto list = NativeList(commandList);
-        for (uint32_t i = 0; i < count; ++i) {
-            const auto& tag = tags[i];
-            xefg_swapchain_resource_type_t type;
-            if (tag.type == sl::kBufferTypeDepth) type = XEFG_SWAPCHAIN_RES_DEPTH;
-            else if (tag.type == sl::kBufferTypeMotionVectors) type = XEFG_SWAPCHAIN_RES_MOTION_VECTOR;
-            else if (tag.type == sl::kBufferTypeHUDLessColor) type = XEFG_SWAPCHAIN_RES_HUDLESS_COLOR;
-            else if (tag.type == sl::kBufferTypeUIColorAndAlpha) type = XEFG_SWAPCHAIN_RES_UI;
-            else continue;
-            const auto* resource = tag.resource;
-            if (!resource || !resource->native || resource->state == UINT_MAX) continue;
-            const auto validity = xemfg_standalone::StreamlineValidity(uint32_t(tag.lifecycle), list != nullptr);
-            if (validity == xemfg_standalone::Validity::eSkip) continue;
-            auto* d3d = static_cast<ID3D12Resource*>(resource->native);
-            const D3D12_RESOURCE_DESC desc = d3d->GetDesc();
-            const auto area = xemfg_standalone::TagArea(tag.extent.left, tag.extent.top, tag.extent.width, tag.extent.height,
-                                                        uint32_t(desc.Width), desc.Height);
-            if (!Tag(*chain, list.Get(), id, type, d3d, area, resource->state, validity == xemfg_standalone::Validity::eOnlyNow)) continue;
-            if (type == XEFG_SWAPCHAIN_RES_DEPTH) { record.depth = true; record.depthWidth = area.width; record.depthHeight = area.height; }
-            else if (type == XEFG_SWAPCHAIN_RES_MOTION_VECTOR) { record.motion = true; record.motionWidth = area.width; record.motionHeight = area.height; }
+        if (!xemfg_standalone::AcceptsView(gHost.ring.Find(id), viewport)) return;
+        using xemfg_standalone::SlInput;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        bool triedList = false;
+        const bool block = BlockHudless();
+        // A single slSetTag call can put UI before depth. Establish whose view
+        // the motion/depth pair belongs to before adding optional composition.
+        // A HUD-only call cannot claim a view or displace an upscaler frame.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& tag = tags[i];
+                SlInput kind;
+                xefg_swapchain_resource_type_t type;
+                if (tag.type == sl::kBufferTypeDepth) { kind = SlInput::eDepth; type = XEFG_SWAPCHAIN_RES_DEPTH; }
+                else if (tag.type == sl::kBufferTypeMotionVectors) { kind = SlInput::eMotion; type = XEFG_SWAPCHAIN_RES_MOTION_VECTOR; }
+                else if (tag.type == sl::kBufferTypeHUDLessColor) { kind = SlInput::eHudless; type = XEFG_SWAPCHAIN_RES_HUDLESS_COLOR; }
+                else if (tag.type == sl::kBufferTypeUIColorAndAlpha) { kind = SlInput::eUi; type = XEFG_SWAPCHAIN_RES_UI; }
+                else continue;
+                const bool overlay = xemfg_standalone::OverlayTag(kind);
+                if (overlay != (pass != 0)) continue;
+                auto* previous = gHost.ring.Find(id);
+                if (overlay && !xemfg_standalone::OverlayView(previous, gHost.viewport, viewport)) continue;
+                const auto* resource = tag.resource;
+                xemfg_standalone::Area area{};
+                const auto submit = [&]() {
+                    // Streamline also describes Vulkan handles here. Never treat
+                    // those handles or their command buffer as COM interfaces.
+                    if ((overlay && block) || !resource || !resource->native || resource->state == UINT_MAX
+                        || resource->view || resource->memory || resource->type != sl::ResourceType::eTex2d) return false;
+                    ComPtr<ID3D12Resource> native;
+                    if (!single_overlay::native::Unwrap(static_cast<IUnknown*>(resource->native), native) || !native) return false;
+                    const auto desc = native->GetDesc();
+                    if (desc.Width > UINT32_MAX) return false;
+                    area = xemfg_standalone::TagArea(tag.extent.left, tag.extent.top, tag.extent.width, tag.extent.height,
+                                                    uint32_t(desc.Width), desc.Height);
+                    if (!area.width || !area.height) return false;
+                    if (overlay && (area.width != chain->width || area.height != chain->height)) return false;
+                    const auto validity = xemfg_standalone::StreamlineValidity(uint32_t(tag.lifecycle), commandList != nullptr);
+                    if (!triedList && validity == xemfg_standalone::Validity::eOnlyNow) {
+                        list = NativeList(commandList);
+                        triedList = true;
+                    }
+                    return validity != xemfg_standalone::Validity::eSkip && Tag(*chain, list.Get(), id, type, native.Get(),
+                        area, resource->state, validity == xemfg_standalone::Validity::eOnlyNow);
+                };
+                if (!submit()) {
+                    xemfg_standalone::WithdrawTag(previous, viewport, kind);
+                    continue;
+                }
+                auto& record = gHost.ring.At(id);
+                if (overlay) {
+                    xemfg_standalone::OverlayResult(record, viewport, kind, true);
+                    continue;
+                }
+                xemfg_standalone::Claim(record, Source::eStreamline);
+                record.viewport = viewport;
+                if (const auto* constants = gHost.constants.Find(id))
+                    xemfg_standalone::SetStreamlineConstants(record, *constants);
+                if (kind == SlInput::eDepth) { record.depth = true; record.depthWidth = area.width; record.depthHeight = area.height; }
+                else { record.motion = true; record.motionWidth = area.width; record.motionHeight = area.height; }
+            }
         }
-        if (record.depth && record.motion) {
+        const auto* inputs = gHost.ring.Find(id);
+        if (inputs && inputs->source == Source::eStreamline && inputs->depth && inputs->motion
+            && inputs->depthWidth == inputs->motionWidth && inputs->depthHeight == inputs->motionHeight) {
             if (gHost.viewport == UINT32_MAX) gHost.viewport = viewport;
             if (!gHost.streamlineMs || NowMs() - gHost.streamlineMs >= 1000) ++gInputFrames;
             gHost.streamlineMs = NowMs();
@@ -1750,12 +2049,16 @@ void StreamlineConstants(const sl::Constants& constants, uint32_t frame, uint32_
     if (!Wanted()) return;
     try {
         std::lock_guard lock(gHost.mutex);
-        if (!ActiveLocked() || (gHost.viewport != UINT32_MAX && gHost.viewport != viewport)) return;
+        if (!ActiveLocked() || !AcceptViewportLocked(viewport)) return;
         if (frame > gHost.latestToken) gHost.latestToken = frame;
         const uint32_t id = gHost.ids.FromToken(frame);
         if (!id) { NoteStreamlineRefusedLocked("constants", frame); return; }
-        auto& record = gHost.ring.At(id);
-        if (!xemfg_standalone::Claim(record, Source::eStreamline)) return;
+        auto* inputs = gHost.ring.Find(id);
+        if (!xemfg_standalone::AcceptsView(inputs, viewport)) return;
+        auto& record = gHost.constants.At(id);
+        record = xemfg_standalone::FrameRecord{};
+        record.id = id;
+        record.viewport = viewport;
         const auto valid = [](float value) { return std::isfinite(value) && std::fabs(value) < 1e30f; };
         record.jitterX = valid(constants.jitterOffset.x) ? constants.jitterOffset.x : 0.0f;
         record.jitterY = valid(constants.jitterOffset.y) ? constants.jitterOffset.y : 0.0f;
@@ -1771,6 +2074,7 @@ void StreamlineConstants(const sl::Constants& constants, uint32_t frame, uint32_
         record.cameraNear = valid(constants.cameraNear) ? constants.cameraNear : 0.0f;
         record.cameraFar = valid(constants.cameraFar) ? constants.cameraFar : 0.0f;
         record.cameraVerticalFov = valid(constants.cameraFOV) ? constants.cameraFOV : 0.0f;
+        if (inputs) xemfg_standalone::SetStreamlineConstants(*inputs, record);
     } catch (...) {}
 }
 
@@ -1843,9 +2147,70 @@ void LatencySleep(uint32_t frame, bool slept) noexcept
 }
 
 // ---------------------------------------------------------------- DLSS Super Resolution (NGX D3D12 evaluate)
+// SceneFeed's frame (d3d12_host.h). As TagUpscalerFrame, with the outcome reported: the feed stands down while another
+// source delivers. The frame keeps the host's synthetic camera (BeforePresent), as every upscaler-fed frame does.
+SceneTag TagSceneFrame(ID3D12GraphicsCommandList* list, const scene_feed::live::FeedFrame& frame, uint64_t& submission) noexcept
+{
+    submission = 0;
+    const bool screen = frame.screenDepth && frame.screenMotion;
+    auto* const depth = screen ? frame.screenDepth : frame.depth;
+    auto* const motion = screen ? frame.screenMotion : frame.motion;
+    const uint32_t width = frame.width, height = frame.height;
+    const bool invertedKnown = frame.reversedKnown, inverted = frame.reversed;
+    if (!list || !depth || !motion || !width || !height || !Wanted()) return SceneTag::eIdle;
+    try {
+        const uint64_t now = NowMs();
+        std::lock_guard lock(gHost.mutex);
+        if (!xemfg_standalone::SourceAdmitted(Source::eScene, now, gHost.streamlineMs)) return SceneTag::eYielded;
+        auto chain = ActiveLocked();
+        if (!chain || !chain->fg || chain->queueReassigned || chain->control.restart) return SceneTag::eIdle;
+        const uint32_t id = BuildIdLocked(now);
+        auto& record = gHost.ring.At(id);
+        if (record.depth && record.motion) return record.source == Source::eScene ? SceneTag::eTagged : SceneTag::eYielded;
+        if (!xemfg_standalone::Claim(record, Source::eScene)) return SceneTag::eYielded;
+        static uint64_t nextSubmission = 0;  // protected by gHost.mutex, independent of per-chain IDs
+        submission = record.sceneSubmission = ++nextSubmission;
+        xemfg_standalone::Area area;
+        area.width = width;
+        area.height = height;
+        record.depthWidth = record.motionWidth = width;
+        record.depthHeight = record.motionHeight = height;
+        record.depth = Tag(*chain, list, id, XEFG_SWAPCHAIN_RES_DEPTH, depth, area,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        record.motion = Tag(*chain, list, id, XEFG_SWAPCHAIN_RES_MOTION_VECTOR, motion, area,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        record.jitterX = frame.jitterX;
+        record.jitterY = screen ? -frame.jitterY : frame.jitterY;
+        record.motionScaleX = record.motionScaleY = 1.0f;   // pixels already
+        record.reset = frame.reset;
+        record.depthInvertedKnown = invertedKnown;
+        record.depthInverted = inverted;
+        record.cameraNear = record.cameraFar = record.cameraVerticalFov = record.frameTimeMs = 0.0f;
+        if (invertedKnown) gObservedInverted = inverted;
+        if (!record.depth || !record.motion) {
+            gHost.ring.CancelScene(submission);
+            return SceneTag::eIdle;
+        }
+        ++gInputFrames;
+        LogSource(Source::eScene);
+        return SceneTag::eTagged;
+    } catch (...) { return SceneTag::eIdle; }
+}
+
+void CancelSceneFrame(uint64_t submission) noexcept
+{
+    if (!submission) return;
+    try {
+        std::lock_guard lock(gHost.mutex);
+        gHost.ring.CancelScene(submission);
+    } catch (...) {}
+}
+
 void CaptureDlssEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters) noexcept
 {
     if (!list || !parameters) return;
+    // V1.8: SceneFeed reads the game's DLSS Super Resolution too (game_inputs.h), whatever this host wants.
+    game_inputs::OnDlssEvaluate(list, parameters);
     // genswap.1: while the game has never set DLSS-G options and XeMFG could start here, its upscaling evaluations are
     // counted: enough of them without DLSS-G end the Streamline route (streamline_provider_policy.h BehindStreamline).
     const bool wanted = Wanted();
@@ -1908,336 +2273,88 @@ void CaptureDlssEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parame
     } catch (...) {}
 }
 
-// ---------------------------------------------------------------- XeSS Super Resolution (libxess, D3D12)
+// ---------------------------------------------------------------- the game's upscaler calls (game_inputs.h, V1.8)
+// XeSS Super Resolution and the FidelityFX API are hooked by the game inputs tap, which hands each call here before
+// SceneFeed sees it: its depth and vectors are tagged for XeFG on the game's list, as this host's own hooks did before.
 namespace
 {
-// libxess's public D3D12 structures (xess_d3d12.h, XeSS 1.x/2.x, 8-byte packing = natural alignment here).
-struct XessCoord { uint32_t x, y; };
-struct XessExecuteParams
+Source SourceOf(game_inputs::Runtime runtime) noexcept
 {
-    ID3D12Resource* color;
-    ID3D12Resource* velocity;
-    ID3D12Resource* depth;
-    ID3D12Resource* exposureScale;
-    ID3D12Resource* responsiveMask;
-    ID3D12Resource* output;
-    float jitterOffsetX, jitterOffsetY;
-    float exposureScaleValue;
-    uint32_t resetHistory;
-    uint32_t inputWidth, inputHeight;
-    XessCoord inputColorBase, inputMotionVectorBase, inputDepthBase, inputResponsiveMaskBase, reserved0, outputColorBase;
-    ID3D12DescriptorHeap* descriptorHeap;
-    uint32_t descriptorHeapOffset;
-};
-static_assert(offsetof(XessExecuteParams, inputColorBase) == 72 && sizeof(XessExecuteParams) == 136);
-struct XessInitParams
-{
-    XessCoord outputResolution;
-    int32_t qualitySetting;
-    uint32_t initFlags;
-};
-constexpr uint32_t kXessHighResMv = 1u << 0, kXessInvertedDepth = 1u << 1, kXessNdcVelocity = 1u << 4;
-struct XessVersion { uint16_t major, minor, patch, reserved; };
-using XessExecuteFn = int32_t(*)(void* context, ID3D12GraphicsCommandList* list, const XessExecuteParams* params);
-using XessGetInitParamsFn = int32_t(*)(void* context, void* params);
-using XessGetScaleFn = int32_t(*)(void* context, float* x, float* y);
-using XessGetVersionFn = int32_t(*)(XessVersion* version);
-
-struct XessModule { HMODULE module; XessExecuteFn execute; XessGetInitParamsFn initParams; XessGetScaleFn velocityScale; };
-std::mutex gHookMutex;
-std::vector<XessModule> gXess;
-std::unordered_set<void*> gHooked;
-
-template<size_t Slot> int32_t XessExecuteHook(void* context, ID3D12GraphicsCommandList* list, const XessExecuteParams* params)
-{
-    XessModule module{};
-    {
-        std::lock_guard lock(gHookMutex);
-        if (Slot < gXess.size()) module = gXess[Slot];
+    switch (runtime) {
+    case game_inputs::Runtime::eXess: return Source::eXess;
+    case game_inputs::Runtime::eFsr: case game_inputs::Runtime::eFsr2: case game_inputs::Runtime::eFsr3: return Source::eFsr;
+    default: return Source::eNone;
     }
-    if (!module.execute) return -1;
-    if (params && list && params->depth && params->velocity && Wanted()) {
-        try {
-            alignas(16) uint8_t initBuffer[256]{};   // a later libxess may write a longer structure
-            uint32_t flags = 0;
-            bool flagsKnown = false;
-            if (module.initParams && module.initParams(context, initBuffer) == 0) {
-                flags = reinterpret_cast<const XessInitParams*>(initBuffer)->initFlags;
-                flagsKnown = true;
-            }
-            float scaleX = 1, scaleY = 1;
-            if (module.velocityScale) module.velocityScale(context, &scaleX, &scaleY);
-            UpscalerFrame in;
-            in.source = Source::eXess;
-            in.list = list;
-            in.depth = params->depth;
-            in.motion = params->velocity;
-            in.depthArea = {params->inputDepthBase.x, params->inputDepthBase.y, params->inputWidth, params->inputHeight};
-            in.motionArea = {params->inputMotionVectorBase.x, params->inputMotionVectorBase.y, params->inputWidth, params->inputHeight};
-            if (flags & kXessHighResMv) {
-                const auto* init = reinterpret_cast<const XessInitParams*>(initBuffer);
-                in.motionArea.width = init->outputResolution.x;
-                in.motionArea.height = init->outputResolution.y;
-            }
-            const auto scale = xemfg_standalone::XessMotionScale(scaleX, scaleY, (flags & kXessNdcVelocity) != 0,
-                                                                 in.motionArea.width, in.motionArea.height);
-            in.motionScaleX = scale.first;
-            in.motionScaleY = scale.second;
-            in.jitterX = params->jitterOffsetX;
-            in.jitterY = params->jitterOffsetY;
-            in.reset = params->resetHistory != 0;
-            in.invertedKnown = flagsKnown;
-            in.inverted = (flags & kXessInvertedDepth) != 0;
-            TagUpscalerFrame(in);
-        } catch (...) {}
-    }
-    return module.execute(context, list, params);
-}
-constexpr XessExecuteFn kXessHooks[] = {&XessExecuteHook<0>, &XessExecuteHook<1>};
-
-// ---------------------------------------------------------------- FSR 3.1+ (FidelityFX API, D3D12 modules)
-// The FidelityFX API's public structures (ffx_api.h, ffx_upscale.h, ffx_framegeneration.h; MIT, AMD).
-struct FfxHeader { uint64_t type; FfxHeader* next; };
-struct FfxResourceDescription { uint32_t type, format, width, height, depth, mipCount, flags, usage; };
-struct FfxResource { void* resource; FfxResourceDescription description; uint32_t state; };
-struct FfxFloat2 { float x, y; };
-struct FfxDimensions { uint32_t width, height; };
-struct FfxDispatchUpscale
-{
-    FfxHeader header;
-    void* commandList;
-    FfxResource color, depth, motionVectors, exposure, reactive, transparencyAndComposition, output;
-    FfxFloat2 jitterOffset, motionVectorScale;
-    FfxDimensions renderSize, upscaleSize;
-    bool enableSharpening;
-    float sharpness, frameTimeDelta, preExposure;
-    bool reset;
-    float cameraNear, cameraFar, cameraFovAngleVertical, viewSpaceToMetersFactor;
-    uint32_t flags;
-};
-struct FfxCreateUpscale { FfxHeader header; uint32_t flags; FfxDimensions maxRenderSize, maxUpscaleSize; void* message; };
-struct FfxConfigureFrameGeneration
-{
-    FfxHeader header;
-    void* swapChain;
-    void* presentCallback;
-    void* presentCallbackUserContext;
-    void* frameGenerationCallback;
-    void* frameGenerationCallbackUserContext;
-    bool frameGenerationEnabled;
-};
-constexpr uint64_t kFfxCreateUpscale = 0x00010000u, kFfxDispatchUpscale = 0x00010001u, kFfxConfigureFrameGeneration = 0x00020002u;
-constexpr uint32_t kFfxDisplayResolutionMv = 1u << 1, kFfxDepthInverted = 1u << 3, kFfxDepthInfinite = 1u << 4;
-using FfxCreateFn = uint32_t(*)(void** context, FfxHeader* desc, const void* callbacks);
-using FfxDestroyFn = uint32_t(*)(void** context, const void* callbacks);
-using FfxConfigureFn = uint32_t(*)(void** context, const FfxHeader* desc);
-using FfxDispatchFn = uint32_t(*)(void** context, const FfxHeader* desc);
-
-struct FfxModule { HMODULE module; FfxCreateFn create; FfxDestroyFn destroy; FfxConfigureFn configure; FfxDispatchFn dispatch; };
-std::vector<FfxModule> gFfx;
-std::unordered_map<void*, uint32_t> gFfxFlags;   // upscale context -> its create flags
-
-// The chain entry of `type`, bounded and fault-safe (no C++ objects in this frame).
-const FfxHeader* FindFfx(const FfxHeader* desc, uint64_t type) noexcept
-{
-    __try {
-        for (int i = 0; desc && i < 8; ++i, desc = desc->next)
-            if (desc->type == type) return desc;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return nullptr;
 }
 
-template<size_t Slot> FfxModule FfxAt()
+void OnGameCall(const game_inputs::Call& call) noexcept
 {
-    std::lock_guard lock(gHookMutex);
-    return Slot < gFfx.size() ? gFfx[Slot] : FfxModule{};
+    const Source source = SourceOf(call.runtime);
+    if (source == Source::eNone || !call.list || !call.depth.resource || !call.motion.resource || !Wanted()) return;
+    try {
+        UpscalerFrame in;
+        in.source = source;
+        in.list = call.list;
+        in.depth = call.depth.resource;
+        in.motion = call.motion.resource;
+        in.depthState = call.depth.state;
+        in.motionState = call.motion.state;
+        in.depthArea = xemfg_standalone::Area{call.depth.x, call.depth.y, call.depth.width, call.depth.height};
+        in.motionArea = xemfg_standalone::Area{call.motion.x, call.motion.y, call.motion.width, call.motion.height};
+        in.jitterX = call.jitterX;
+        in.jitterY = call.jitterY;
+        in.motionScaleX = call.motionScaleX;
+        in.motionScaleY = call.motionScaleY;
+        in.reset = call.reset;
+        in.invertedKnown = call.flagsKnown;
+        in.inverted = call.inverted;
+        in.cameraNear = call.cameraNear;
+        in.cameraFar = call.flagsKnown && call.infinite ? INFINITY : call.cameraFar;
+        in.cameraVerticalFov = call.cameraFovY;
+        in.frameTimeMs = call.frameTimeMs;
+        TagUpscalerFrame(in);
+    } catch (...) {}
 }
 
-template<size_t Slot> uint32_t FfxCreateHook(void** context, FfxHeader* desc, const void* callbacks)
+// The tap places its hooks while XeMFG could run here (xemfglive.1: also while it is off but could be switched on live).
+bool HooksWanted() noexcept { return Ready() && !optiscaler_host::Detected(); }
+
+void OnGameFrameGeneration(bool on) noexcept
 {
-    const auto module = FfxAt<Slot>();
-    if (!module.create) return 1;
-    const uint32_t result = module.create(context, desc, callbacks);
-    if (result == 0 && context && *context) {
-        if (const auto* upscale = reinterpret_cast<const FfxCreateUpscale*>(FindFfx(desc, kFfxCreateUpscale))) {
-            std::lock_guard lock(gHookMutex);
-            gFfxFlags[*context] = upscale->flags;
+    if (gFsrFrameGeneration.exchange(on) != on)
+        Log("d3d12_game_fsr_frame_generation", std::string("\"on\":") + (on ? "true" : "false"));
+}
+
+// The tap's hooks on the modules this host reads (XeSS SR on D3D12, the FidelityFX API), logged as this host's own
+// hooks logged them before V1.8.
+void OnUpscalerHooked(const game_inputs::HookEvent& event) noexcept
+{
+    try {
+        const std::string module = Escape(Narrow(std::wstring(event.module)));
+        if (event.runtime == game_inputs::Runtime::eXess) {
+            if (event.refused)
+                Log("d3d12_upscaler_refused", "\"upscaler\":\"xess\",\"version\":\"" + std::to_string(event.major) + "."
+                    + std::to_string(event.minor) + "\"");
+            else
+                Log("d3d12_upscaler_hooked", "\"upscaler\":\"xess\",\"module\":\"" + module + "\",\"version\":\""
+                    + std::to_string(event.major) + "." + std::to_string(event.minor) + "." + std::to_string(event.patch) + "\"");
+        } else if (event.runtime == game_inputs::Runtime::eFsr) {
+            Log("d3d12_upscaler_hooked", "\"upscaler\":\"fsr\",\"module\":\"" + module + "\",\"complete\":"
+                + (event.complete ? "true" : "false"));
         }
-    }
-    return result;
-}
-
-template<size_t Slot> uint32_t FfxDestroyHook(void** context, const void* callbacks)
-{
-    const auto module = FfxAt<Slot>();
-    if (!module.destroy) return 1;
-    if (context && *context) { std::lock_guard lock(gHookMutex); gFfxFlags.erase(*context); }
-    return module.destroy(context, callbacks);
-}
-
-template<size_t Slot> uint32_t FfxConfigureHook(void** context, const FfxHeader* desc)
-{
-    const auto module = FfxAt<Slot>();
-    if (!module.configure) return 1;
-    if (const auto* fg = reinterpret_cast<const FfxConfigureFrameGeneration*>(FindFfx(desc, kFfxConfigureFrameGeneration))) {
-        const bool on = fg->frameGenerationEnabled;
-        if (gFsrFrameGeneration.exchange(on) != on)
-            Log("d3d12_game_fsr_frame_generation", std::string("\"on\":") + (on ? "true" : "false"));
-    }
-    return module.configure(context, desc);
-}
-
-template<size_t Slot> uint32_t FfxDispatchHook(void** context, const FfxHeader* desc)
-{
-    const auto module = FfxAt<Slot>();
-    if (!module.dispatch) return 1;
-    const auto* upscale = Wanted() ? reinterpret_cast<const FfxDispatchUpscale*>(FindFfx(desc, kFfxDispatchUpscale)) : nullptr;
-    if (upscale && upscale->commandList && upscale->depth.resource && upscale->motionVectors.resource) {
-        try {
-            uint32_t flags = 0;
-            bool flagsKnown = false;
-            {
-                std::lock_guard lock(gHookMutex);
-                if (context) if (auto found = gFfxFlags.find(*context); found != gFfxFlags.end()) { flags = found->second; flagsKnown = true; }
-            }
-            UpscalerFrame in;
-            in.source = Source::eFsr;
-            in.list = static_cast<ID3D12GraphicsCommandList*>(upscale->commandList);
-            in.depth = static_cast<ID3D12Resource*>(upscale->depth.resource);
-            in.motion = static_cast<ID3D12Resource*>(upscale->motionVectors.resource);
-            bool known = xemfg_standalone::FfxStateToD3d12(upscale->depth.state, in.depthState) &&
-                         xemfg_standalone::FfxStateToD3d12(upscale->motionVectors.state, in.motionState);
-            in.depthArea.width = upscale->renderSize.width;
-            in.depthArea.height = upscale->renderSize.height;
-            const D3D12_RESOURCE_DESC motionDesc = in.motion->GetDesc();
-            // Display-resolution vectors: the create flag, or (context created before our hook) a motion-vector
-            // resource wider than the render size and as wide as the output.
-            const bool displayMv = flagsKnown ? (flags & kFfxDisplayResolutionMv) != 0
-                : upscale->upscaleSize.width && uint32_t(motionDesc.Width) >= upscale->upscaleSize.width &&
-                  upscale->upscaleSize.width > upscale->renderSize.width;
-            in.motionArea = displayMv ? xemfg_standalone::Area{0, 0, upscale->upscaleSize.width, upscale->upscaleSize.height}
-                                      : in.depthArea;
-            in.jitterX = upscale->jitterOffset.x;
-            in.jitterY = upscale->jitterOffset.y;
-            in.motionScaleX = upscale->motionVectorScale.x;
-            in.motionScaleY = upscale->motionVectorScale.y;
-            in.reset = upscale->reset;
-            in.invertedKnown = flagsKnown;
-            in.inverted = (flags & kFfxDepthInverted) != 0;
-            in.cameraNear = upscale->cameraNear;
-            in.cameraFar = flagsKnown && (flags & kFfxDepthInfinite) ? INFINITY : upscale->cameraFar;
-            in.cameraVerticalFov = upscale->cameraFovAngleVertical;
-            in.frameTimeMs = upscale->frameTimeDelta;
-            if (known) TagUpscalerFrame(in);
-        } catch (...) {}
-    }
-    return module.dispatch(context, desc);
-}
-
-constexpr FfxCreateFn kFfxCreateHooks[] = {&FfxCreateHook<0>, &FfxCreateHook<1>, &FfxCreateHook<2>, &FfxCreateHook<3>};
-constexpr FfxDestroyFn kFfxDestroyHooks[] = {&FfxDestroyHook<0>, &FfxDestroyHook<1>, &FfxDestroyHook<2>, &FfxDestroyHook<3>};
-constexpr FfxConfigureFn kFfxConfigureHooks[] = {&FfxConfigureHook<0>, &FfxConfigureHook<1>, &FfxConfigureHook<2>, &FfxConfigureHook<3>};
-constexpr FfxDispatchFn kFfxDispatchHooks[] = {&FfxDispatchHook<0>, &FfxDispatchHook<1>, &FfxDispatchHook<2>, &FfxDispatchHook<3>};
-
-bool HookExport(HMODULE module, const char* name, void* detour, void** original)
-{
-    void* target = reinterpret_cast<void*>(GetProcAddress(module, name));
-    HMODULE owner = nullptr;
-    if (!target || gHooked.contains(target) ||
-        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            static_cast<LPCWSTR>(target), &owner) || owner != module)
-        return false;
-    if (MH_CreateHook(target, detour, original) != MH_OK) return false;
-    if (MH_EnableHook(target) != MH_OK) { MH_RemoveHook(target); return false; }
-    gHooked.insert(target);
-    return true;
-}
-
-std::wstring BaseName(HMODULE module)
-{
-    wchar_t name[MAX_PATH]{};
-    return GetModuleBaseNameW(GetCurrentProcess(), module, name, MAX_PATH) ? std::wstring(name) : std::wstring();
-}
-
-void HookXess(HMODULE module)
-{
-    auto version = reinterpret_cast<XessGetVersionFn>(GetProcAddress(module, "xessGetVersion"));
-    XessVersion v{};
-    if (!version || version(&v) != 0 || v.major < 1 || v.major > 2) {
-        Log("d3d12_upscaler_refused", "\"upscaler\":\"xess\",\"version\":\"" + std::to_string(v.major) + "." + std::to_string(v.minor) + "\"");
-        return;
-    }
-    const size_t slot = gXess.size();
-    if (slot >= std::size(kXessHooks)) return;
-    XessModule entry{module};
-    entry.initParams = reinterpret_cast<XessGetInitParamsFn>(GetProcAddress(module, "xessD3D12GetInitParams"));
-    entry.velocityScale = reinterpret_cast<XessGetScaleFn>(GetProcAddress(module, "xessGetVelocityScale"));
-    void* original = nullptr;
-    gXess.push_back(entry);
-    if (!HookExport(module, "xessD3D12Execute", reinterpret_cast<void*>(kXessHooks[slot]), &original)) { gXess.pop_back(); return; }
-    gXess[slot].execute = reinterpret_cast<XessExecuteFn>(original);
-    Log("d3d12_upscaler_hooked", "\"upscaler\":\"xess\",\"module\":\"" + Escape(Narrow(BaseName(module))) + "\",\"version\":\"" +
-        std::to_string(v.major) + "." + std::to_string(v.minor) + "." + std::to_string(v.patch) + "\"");
-}
-
-void HookFfx(HMODULE module)
-{
-    const size_t slot = gFfx.size();
-    if (slot >= std::size(kFfxDispatchHooks)) return;
-    gFfx.push_back(FfxModule{module});
-    void *create = nullptr, *destroy = nullptr, *configure = nullptr, *dispatch = nullptr;
-    // Creation and configuration first: the dispatch reads their records.
-    const bool hooked = HookExport(module, "ffxCreateContext", reinterpret_cast<void*>(kFfxCreateHooks[slot]), &create) &&
-                        HookExport(module, "ffxDestroyContext", reinterpret_cast<void*>(kFfxDestroyHooks[slot]), &destroy) &&
-                        HookExport(module, "ffxConfigure", reinterpret_cast<void*>(kFfxConfigureHooks[slot]), &configure);
-    gFfx[slot].create = reinterpret_cast<FfxCreateFn>(create);
-    gFfx[slot].destroy = reinterpret_cast<FfxDestroyFn>(destroy);
-    gFfx[slot].configure = reinterpret_cast<FfxConfigureFn>(configure);
-    if (hooked && HookExport(module, "ffxDispatch", reinterpret_cast<void*>(kFfxDispatchHooks[slot]), &dispatch))
-        gFfx[slot].dispatch = reinterpret_cast<FfxDispatchFn>(dispatch);
-    // A partial set keeps its trampolines (they forward); its slot stays taken.
-    Log("d3d12_upscaler_hooked", "\"upscaler\":\"fsr\",\"module\":\"" + Escape(Narrow(BaseName(module))) + "\",\"complete\":" +
-        (gFfx[slot].dispatch ? "true" : "false"));
+    } catch (...) {}
 }
 } // namespace
 
 void DiscoverUpscalers() noexcept
 {
-    // xemfglive.1: also while XeMFG is off but could be switched on live (Ready): the hooks pass the calls through until
-    // XeMFG wants inputs, and switching on finds them in place.
-    if (!Ready() || optiscaler_host::Detected()) return;
-    try {
-        // sdkscan.1: psapi's list without the fixed 2048 cap, Toolhelp's when psapi fails (worker thread only).
-        std::vector<HMODULE> modules;
-        xess_mod::ModuleListStats listing;
-        if (!xess_mod::LoadedModules(modules, listing, xess_mod::ToolhelpList::eFallback))
-            return;
-        static std::unordered_set<HMODULE> seen;
-        std::lock_guard lock(gHookMutex);
-        const auto init = MH_Initialize();
-        if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) return;
-        for (size_t i = 0; i < modules.size(); ++i) {
-            const HMODULE module = modules[i];
-            if (!module || module == single_module::Self() || seen.contains(module)) continue;
-            const bool xess = GetProcAddress(module, "xessD3D12Execute") && GetProcAddress(module, "xessGetVersion");
-            std::wstring name;
-            bool ffx = false;
-            if (!xess && GetProcAddress(module, "ffxDispatch") && GetProcAddress(module, "ffxCreateContext")) {
-                name = BaseName(module);
-                for (auto& c : name) c = wchar_t(towlower(c));
-                ffx = name.rfind(L"amd_fidelityfx", 0) == 0 && name.find(L"dx12") != std::wstring::npos;
-            }
-            if (!xess && !ffx) continue;
-            // Hooked modules stay loaded for the process (our trampolines point into them).
-            HMODULE pinned = nullptr;
-            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                                    reinterpret_cast<LPCWSTR>(module), &pinned) || pinned != module)
-                continue;
-            seen.insert(module);
-            if (xess) HookXess(module);
-            else HookFfx(module);
-        }
-    } catch (...) {}
+    static std::once_flag registered;
+    std::call_once(registered, [] {
+        game_inputs::SetXemfgObserver(&OnGameCall, &HooksWanted);
+        game_inputs::SetFrameGenerationObserver(&OnGameFrameGeneration);
+        game_inputs::SetHookObserver(&OnUpscalerHooked);
+    });
+    game_inputs::Discover();
 }
 
 // ---------------------------------------------------------------- status
@@ -2268,11 +2385,23 @@ Snapshot ReadSnapshot() noexcept
         std::lock_guard lock(gHost.mutex);
         snapshot.source = uint32_t(gHost.lastSource);
         snapshot.reason = gHost.reason;
+        if (!gHost.chains.empty()) {
+            const auto& last = gHost.chains.back();
+            snapshot.presentGeneration = last->generation;
+            snapshot.presentFailures = last->failures;
+            if (FAILED(gRemovedPresent.load())) {
+                snapshot.reason = "device_removed";
+                snapshot.restartNeeded = true;
+                snapshot.state = "restart";
+                return snapshot;
+            }
+        }
         if (auto chain = ActiveLocked()) {
             snapshot.active = true;
             // Dynamic MFG's 1X (generation off) is XeMFG at work, at one presented frame per game frame.
             snapshot.generating = chain->generating || chain->dynamicOff;
-            snapshot.frames = chain->dynamicOff ? 1 : chain->framesApplied;
+            snapshot.frames = chain->dynamicOff ? 1 : chain->control.frames;
+            snapshot.restartNeeded = chain->queueReassigned || chain->control.restart;
             snapshot.dynamic = chain->dynamicRan;
             snapshot.dynamicCap = chain->dynamicRan && chain->dynamic.CapActive();
             snapshot.dynamicTargetMilli = chain->dynamicRan ? uint32_t(chain->dynamic.TargetFps() * 1000.0 + 0.5) : 0;
@@ -2285,18 +2414,19 @@ Snapshot ReadSnapshot() noexcept
         // xemfglive.1: a move asked for is under way ("switching"); switched off while XeFG still has the chain
         // ("returning", until the game's next resize); a running game's chain that did not move ("restart", with why).
         snapshot.moving = MovePending();
-        snapshot.restartNeeded = snapshot.enabled && !snapshot.active && gNativeBeforeOn.load() && !snapshot.moving;
+        snapshot.restartNeeded = snapshot.enabled && (snapshot.restartNeeded ||
+            (!snapshot.active && gNativeBeforeOn.load() && !snapshot.moving));
         // xemfglive.5: switched off once the game's DLSS-G is held until a restart ("held").
         snapshot.dlssgRetired = gDlssgRetired.load();
         snapshot.state = !snapshot.enabled ? (snapshot.dlssgRetired ? "held"
                 : snapshot.active && !optiscaler_host::Detected() ? "returning" : "off")
             : optiscaler_host::Detected() ? "optiscaler"
-            : snapshot.active ? (snapshot.generating ? "active" : "waiting")
+            : snapshot.active ? (snapshot.restartNeeded ? "restart" : snapshot.generating ? "active" : "waiting")
             : gRuntimeFailed.load() ? "unavailable"
             : snapshot.moving ? "switching"
             : snapshot.restartNeeded ? "restart"
             : "waiting";
-        if ((snapshot.state == "restart" || snapshot.state == "returning") && !gHost.moveReason.empty())
+        if (((snapshot.state == "restart" && !snapshot.active) || snapshot.state == "returning") && !gHost.moveReason.empty())
             snapshot.reason = gHost.moveReason;
         if (gRuntimeFailed.load() && snapshot.reason.empty()) snapshot.reason = gRuntime.reason;
         // genswap.1: behind Streamline XeFG is the game's DLSS-G feature. "switching" while that feature is re-created;

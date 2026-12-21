@@ -1,4 +1,4 @@
-[README](../README.md) · [Install](install.md) · [Using the menu](menu.md) · [Game compatibility](compatibility.md) · **OptiScaler** · [XeMFG](xemfg.md) · [Troubleshooting](troubleshooting.md)
+[README](../README.md) · [Install](install.md) · [Using the menu](menu.md) · [Game compatibility](compatibility.md) · [Games without DLSS](scene-feed.md) · **OptiScaler** · [XeMFG](xemfg.md) · [Troubleshooting](troubleshooting.md)
 
 # OptiScaler
 
@@ -8,33 +8,34 @@ plugin, for both DLSS MFG and XeMFG. Use a current OptiScaler 10 build; the
 
 ## Which OptiScaler build
 
-MFG Unlocker V1.7.3 works with a current upstream OptiScaler 10 nightly,
+MFG Unlocker V1.8.0 works with a current upstream OptiScaler 10 nightly,
 nightly-20261122 or newer: DLSS MFG, XeMFG, and
 [XeMFG as OptiScaler's DLSS Frame Generation](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation),
-which is also how XeMFG runs in Vulkan games now. The **MFG Unlocker** tab in
+which is also how XeMFG runs in Vulkan games. The **MFG Unlocker** tab in
 OptiScaler's menu (OptiScaler's plugin tabs) needs a nightly from 4 November
 2026 on.
 
-Our OptiScaler build is optional:
-[OptiScaler for MFG Unlocker V1.7.2](https://github.com/dashdogy/OptiScaler/releases/tag/mfgunlocker-v1.7.2) (dashdogy/OptiScaler),
-unchanged for V1.7.3. Install OptiScaler as usual from its nightly-20261122,
-then replace `OptiScaler.dll` with the one from that release, keeping the name
-it was installed under. It adds what stock OptiScaler does not have yet:
+**[OptiScaler for MFG Unlocker V1.8.0](https://github.com/dashdogy/OptiScaler/releases/tag/mfgunlocker-v1.8.0)**
+(dashdogy/OptiScaler) is needed for one thing: the **Plugin** FG input, through
+which MFG Unlocker feeds [games without DLSS](#scene-feed) to OptiScaler's
+upscalers and frame generation. Install OptiScaler as usual from its
+nightly-20261219, then replace `OptiScaler.dll` with the one from that release,
+keeping the name it was installed under. It also fixes a crash with OptiScaler's
+menu open in DirectX 11 games, and missing upscaling in Vulkan games that look
+for NGX's extension list before starting it.
 
-- Dynamic MFG with the `DLSSG` output, including
-  [XeMFG as OptiScaler's DLSS Frame Generation](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation),
-  and its **Use as FPS limit** option.
-- Games keep their own Streamline plugins instead of OptiScaler's newer ones
-  where their Streamline refuses newer plugins (Modern Warfare 4 lost DLSS) or
-  their older Streamline interposer cannot hook them (Like a Dragon: Pirate
-  Yakuza in Hawaii crashed).
-- Crash fixes for Assassin's Creed Mirage, World War Z on Vulkan, Dead Space
-  on exit, Marvel's Spider-Man: Miles Morales after a GPU hang, and Metro 2033
-  Redux and Metro: Last Light Redux. Red Dead Redemption 2 keeps DLSS Frame
-  Generation on Vulkan, and Crimson Desert on AMD turns XeFG off instead of
-  crashing while RTSS runs.
-- `FGOutput = XeFG` in Vulkan games. This is deprecated and will be removed:
-  in Vulkan games, run XeMFG as OptiScaler's DLSS Frame Generation instead.
+The earlier build,
+[OptiScaler for MFG Unlocker V1.7.2](https://github.com/dashdogy/OptiScaler/releases/tag/mfgunlocker-v1.7.2),
+stays available. Keep it if you use Dynamic MFG with the `DLSSG` output, its
+**Use as FPS limit** option, or its game fixes that are not in OptiScaler yet:
+the V1.8.0 build has none of these.
+
+**Vulkan games with `FGOutput = XeFG`:** only the V1.7.2 build can do this, and
+it is deprecated. Before you move to the V1.8.0 build or a nightly, switch those
+games to
+[XeMFG as OptiScaler's DLSS Frame Generation](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation)
+(`FGOutput = DLSSG` and `FGNvngxReplacement = MFGUnlocker`). Otherwise the game
+runs without generated frames and shows no error.
 
 ## Install as a plugin
 
@@ -51,17 +52,67 @@ it was installed under. It adds what stock OptiScaler does not have yet:
 Do not also install MFG Unlocker under a proxy filename. On RTX 30 the DLSS MFG
 route is experimental; if it does not start, use XeMFG.
 
+## When upscaling or the provider is missing
+
+Some Vulkan games look for `NVSDK_NGX_VULKAN_RequiredExtensions` before
+starting NGX. If upscaling is missing at launch, check that the NGX proxy the
+game loaded exports this name. Our V1.7.2 OptiScaler build lacks it and our
+V1.8.0 build has it.
+
+If the provider is listed but frame generation stays off, check the OptiScaler
+log from startup. A game and OptiScaler can each load a different
+`sl.dlss_g.dll`. If the same address and mapped path appear under both roles
+before a feature lookup fails, use our V1.8.0 build, which keeps one role per
+loaded module. Include the log from that launch and the
+[provider messages](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation) when
+reporting a failure.
+
 ## Menus
 
-With OptiScaler, its menu owns the frame generation controls. With our
-OptiScaler build or an upstream nightly from 4 November 2026 on, the DLSS
-presets and [DLSS 5](menu.md#dlss-5) are in the **MFG Unlocker** tab of
-OptiScaler's menu. With older builds, or MFG Unlocker under a proxy filename,
-MFG Unlocker's menu shows beside OptiScaler's only while the game runs DLSS
-Super Resolution, DLAA, Ray Reconstruction or DLSS 5, and offers them there
-(hidden in Forza Motorsport and Forza Horizon). In `RTXMFG-Universal.json`,
-`"optiScalerUi": "shared"` keeps MFG Unlocker's menu instead of the tab, and
-`"optiScalerUi": "optiscaler"` hides MFG Unlocker's menu in every game.
+Set frame generation in OptiScaler's menu. With our OptiScaler build or an
+upstream nightly from 4 November 2026 on, open **MFG Unlocker** under
+**Plugins** for the DLSS presets, [DLSS 5](menu.md#dlss-5) and the
+[Scene feed](#scene-feed).
+
+In `RTXMFG-Universal.json`, `"optiScalerUi": "shared"` puts the controls in
+MFG Unlocker's own menu beside OptiScaler. `"optiScalerUi": "optiscaler"`
+hides that separate menu. Older hosts and proxy installs need a running
+DLSS feature to show the shared menu.
+Forza Motorsport and Forza Horizon hide the separate menu by default.
+
+## Scene feed
+
+In [games without DLSS](scene-feed.md), MFG Unlocker can hand OptiScaler the
+frame's depth, motion vectors and camera. OptiScaler's upscaler (DLSS, FSR or
+XeSS) and its frame generation then run on them, which is how AMD and Intel
+cards get upscaling in these games.
+
+This needs [our OptiScaler build](#which-optiscaler-build) and MFG Unlocker
+installed as its [plugin](#install-as-a-plugin):
+
+1. On an RTX card, copy `sl.interposer.dll` from **Only for games without DLSS**
+   in MFG Unlocker's download into `OptiScaler\streamline`. AMD and Intel cards
+   don't need it.
+2. In OptiScaler's menu, set **FG Input** to **Plugin (MFGUnlocker)** and
+   restart the game.
+3. Open the **MFG Unlocker** tab and set the quality under **Scene feed**.
+
+Games with their own DLSS Frame Generation, FSR or XeFG inputs don't need this.
+Set **FG Input** to the game's own there, not **Plugin**.
+
+**DLSS quality** sets the size the game is asked to render at. **Auto** follows
+OptiScaler's own ratio, which is 1.0 in a game with no upscaler, so it runs at
+native size and gains no frame rate: pick **Quality** or lower to upscale. The
+tab shows the sizes in use, and the resolution or screen percentage to set
+yourself in games that pick their own. Some games keep the last size after you
+quit; select **DLAA** to go back to the full one. When FSR or XeSS does the work
+the tab says **Upscaler** and **Upscaling quality** instead. The choice is saved
+as `OptiDlssMode` under `[SceneFeed]` in `MFG-Unlocker\RTX40MFG-UI.ini`.
+
+**Upscaling only** gives a game OptiScaler's upscaling without frame generation,
+and works with a stock OptiScaler too. Set **FG Input** and **FG Output** to
+None, tick **Upscaling only** in the **MFG Unlocker** tab, restart, and choose
+the upscaler in OptiScaler's **Upscaling** tab.
 
 ## Uninstall
 

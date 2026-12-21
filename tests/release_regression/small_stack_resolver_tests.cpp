@@ -47,7 +47,7 @@ int wmain(int argc,wchar_t** argv) {
     // the limited-stack worker; otherwise this test could bypass the regression.
     bool ready=false;
     for(unsigned i=0;i<200&&!ready;++i) {
-        std::ifstream file("RTXMFG-Universal.status.json");
+        std::ifstream file("MFG-Unlocker\\RTXMFG-Universal.status.json");
         const std::string status{std::istreambuf_iterator<char>(file),{}};
         file.close();
         ready=status.find("\"mainResolverDiscoveryInstalled\":true")!=std::string::npos

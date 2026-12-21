@@ -155,11 +155,13 @@ int wmain()
         "no path means off");
     std::filesystem::remove_all(directory, error);
 
-    // Menu toggle: the executable's own RTX40MFG-UI.ini, other settings kept.
+    // Menu toggle: the executable's own RTX40MFG-UI.ini in MFG-Unlocker, other settings kept.
     {
         wchar_t executable[MAX_PATH]{};
         GetModuleFileNameW(nullptr, executable, MAX_PATH);
-        const auto ini = std::filesystem::path(executable).parent_path() / L"RTX40MFG-UI.ini";
+        const auto ini = std::filesystem::path(executable).parent_path() / L"MFG-Unlocker" / L"RTX40MFG-UI.ini";
+        std::error_code folderError;
+        std::filesystem::create_directories(ini.parent_path(), folderError);
         std::filesystem::remove(ini);
         Check(!gpu_name_override::SavedOn(), "nothing saved reads as off");
         std::ofstream(ini) << "[Overlay]\nToggleKey=8\n";

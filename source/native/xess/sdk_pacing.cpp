@@ -1,5 +1,6 @@
 #include "sdk_pacing.h"
 #include "sdk_pacing_meter.h"
+#include "queue_failure.h"
 #include "pacing_trace.h"
 #include "pacing_diag.h"
 #include "latency_pacing.h"
@@ -87,6 +88,8 @@ struct StatsSnapshot
     uint64_t generation{}, batches{};
     uint32_t outputs{}, buffers{}, maxLatency{}, sync{}, vendor{};
     int64_t interval{}, target{}, latency{}, cap{}, productionP50{}, productionP90{}, floor{}, gateLead{}, passMedian{};
+    int64_t firstFlipDelay{-1};
+    bool hasSlotSample{};
     int64_t waitBaseline{}; // pacerfix.3
     int32_t correctionPpm{};
     uint64_t lateFirsts{}, hitches{}, coupled{}, coupledIdle{}, coupledFull{}, coupledLead{}, deep{}, kept{}, deepRefused{},
@@ -154,7 +157,21 @@ struct FlipQueue
     std::array<Item, kItemCapacity> items{};
     size_t itemHead{}, itemCount{};
     std::atomic<uint64_t> issued{}; // the highest gate value queued as a Wait (written under mutex)
-    bool exited{};     // every issued value is released and no more are signalled (mutex)
+    bool exited{};     // final gate release attempted, no more are signalled (mutex)
+    QueueFailure firstFailure{};
+    HRESULT releaseResult = S_OK;
+    void FailLocked(QueueFailure event) noexcept
+    {
+        if (!firstFailure.Record(event)) return;
+        failed.store(true, std::memory_order_release);
+        if (wake) SetEvent(wake);
+        if (readyEvent) SetEvent(readyEvent);
+    }
+    void FailReady(QueueFailure event) noexcept
+    {
+        std::lock_guard lock(mutex);
+        FailLocked(event);
+    }
     std::atomic<uint64_t> signaled{};
     std::atomic<bool> stop{}, failed{}, reset{}, metered{};
     // A gated Present blocked in the native Present (the queue was full): the next batch's hand-over followed our
@@ -954,12 +971,13 @@ bool WaitQueueReady(FlipQueue& queue, uint64_t value) noexcept
     for (;;)
     {
         const auto completed = queue.ready->GetCompletedValue();
-        if (completed == UINT64_MAX) { queue.failed.store(true, std::memory_order_release); return false; } // removed
+        if (completed == UINT64_MAX) { queue.FailReady({QueueOperation::eReadyRemoved, value}); return false; }
         if (completed >= value) return true;
-        if (queue.stop.load(std::memory_order_acquire)) return false;
+        if (queue.stop.load(std::memory_order_acquire) || queue.failed.load(std::memory_order_acquire)) return false;
         const auto elapsed = GetTickCount64()-began;
         if (elapsed >= kQueueReadyTimeoutMs) { ++queue.readyTimeouts; return false; }
-        if (FAILED(queue.ready->SetEventOnCompletion(value, queue.readyEvent))) return false;
+        const HRESULT armed = queue.ready->SetEventOnCompletion(value, queue.readyEvent);
+        if (FAILED(armed)) { queue.FailReady({QueueOperation::eReadyEvent, value, armed}); return false; }
         WaitForSingleObject(queue.readyEvent, DWORD(kQueueReadyTimeoutMs-elapsed));
     }
 }
@@ -982,11 +1000,11 @@ ReadyWait WaitReadyUntil(FlipQueue& queue, uint64_t value, int64_t deadline, HAN
     for (;;)
     {
         const auto completed = queue.ready->GetCompletedValue();
-        if (completed == UINT64_MAX) { queue.failed.store(true, std::memory_order_release); return ReadyWait::kFailed; }
+        if (completed == UINT64_MAX) { queue.FailReady({QueueOperation::eReadyRemoved, value}); return ReadyWait::kFailed; }
         const auto now = NowNs();
         if (!now) return ReadyWait::kFailed;
         if (completed >= value) { readyNs = now; return ReadyWait::kReady; }
-        if (queue.stop.load(std::memory_order_acquire)) return ReadyWait::kFailed;
+        if (queue.stop.load(std::memory_order_acquire) || queue.failed.load(std::memory_order_acquire)) return ReadyWait::kFailed;
         if (now >= deadline) return ReadyWait::kDeadline;
         if (GetTickCount64()-began >= kQueueReadyTimeoutMs) { ++queue.readyTimeouts; return ReadyWait::kFailed; }
         const int64_t left = deadline-now;
@@ -1020,6 +1038,7 @@ HRESULT QueueSignal(FlipQueue& queue, uint64_t value) noexcept
         queue.signaled.store(value, std::memory_order_release);
         queue.progressNs.store(NowNs(), std::memory_order_relaxed);
     }
+    else queue.FailLocked({QueueOperation::eGateSignal, value, result});
     return result;
 }
 
@@ -1027,8 +1046,10 @@ HRESULT QueueSignal(FlipQueue& queue, uint64_t value) noexcept
 void ReleaseQueue(FlipQueue& queue) noexcept
 {
     if (queue.exited) return;
-    if (queue.issued) queue.gate->Signal(queue.issued);
-    queue.signaled.store(queue.issued, std::memory_order_release);
+    const auto value = queue.issued.load();
+    if (value) queue.releaseResult = queue.gate->Signal(value);
+    if (FAILED(queue.releaseResult)) queue.FailLocked({QueueOperation::eRelease, value, queue.releaseResult});
+    else queue.signaled.store(value, std::memory_order_release);
     queue.exited = true;
 }
 
@@ -1037,6 +1058,14 @@ std::string Milliseconds(int64_t ns)
     char text[32]{};
     sprintf_s(text, "%.3f", double(ns)/1e6);
     return text;
+}
+
+// Log these on the shorter display line. The stats line keeps the original signed
+// latency_ms for existing readers and stays inside the single-module log budget.
+std::string FirstFlipTiming(bool hasSlot, int64_t phase, int64_t delay)
+{
+    return std::string(",\"slot_minus_submit_ms\":") + (hasSlot ? Milliseconds(phase) : "null") +
+        ",\"first_flip_estimate_ms\":" + (delay >= 0 ? Milliseconds(delay) : "null");
 }
 
 // ---- The gate's pass latency ---------------------------------------------------------------------------------------
@@ -1179,6 +1208,7 @@ void CALLBACK StatsCallback(PTP_CALLBACK_INSTANCE, void* context) noexcept
             ",\"failures\":"+std::to_string(s->displayFailures)+",\"disjoint\":"+std::to_string(s->displayDisjoint)+
             ",\"composition\":"+std::to_string(s->compositionMode)+
             ",\"composition_off\":"+(s->compositionOff ? "true" : "false")+",\"pass_p50_ms\":"+Milliseconds(s->passMedian)+
+            FirstFlipTiming(s->hasSlotSample, s->latency, s->firstFlipDelay)+
             ",\"local_time\":\""+LocalClock()+"\"");
         // sleepsight.1: the host's measured low-latency sleep (the game's Reflex / XeLL / Anti-Lag 2 sleep) the clock saw,
         // only where it is measured: first outputs that carried it and their mean sleep since the last line, then (since
@@ -1226,6 +1256,7 @@ void RecordQueueStats(const std::shared_ptr<FlipQueue>& pointer, const FlipQueue
     const auto& clock = queue.clock;
     s->generation = queue.generation; s->batches = queue.batches; s->outputs = item.outputs;
     s->interval = clock.Interval(); s->target = clock.Target(); s->latency = clock.Latency(); s->cap = clock.Cap();
+    s->hasSlotSample = clock.HasSlotSample(); s->firstFlipDelay = clock.FirstFlipDelay();
     s->productionP50 = clock.ProductionQuantile(0.5); s->productionP90 = clock.ProductionQuantile(0.9);
     s->correctionPpm = clock.CorrectionPpm(); s->lateFirsts = clock.LateFirsts(); s->hitches = clock.Hitches();
     s->coupled = clock.Coupled(); s->compensated = clock.Compensated(); s->waitBaseline = clock.WaitBaseline();
@@ -1282,6 +1313,7 @@ void LogClockEvents(FlipQueue& queue, const FlipQueue::Item& item, const cadence
                 ",\"batches\":"+std::to_string(queue.batches)+",\"outputs\":"+std::to_string(item.outputs)+
                 ",\"reason\":\"previous_real_frame_not_held\",\"previous_hold_ms\":"+Milliseconds(previousHold)+
                 ",\"interval_ms\":"+Milliseconds(release.interval)+",\"latency_ms\":"+Milliseconds(release.latency)+
+                FirstFlipTiming(clock.HasSlotSample(), release.latency, clock.FirstFlipDelay())+
                 ",\"target_ms\":"+Milliseconds(release.target)+",\"correction_ppm\":"+std::to_string(clock.CorrectionPpm())+
                 ",\"full\":"+(item.full ? "true" : "false")+",\"production_p50_ms\":"+Milliseconds(clock.ProductionQuantile(0.5))+
                 ",\"deep_refused\":"+std::to_string(clock.DeepRefused())+",\"deep\":"+std::to_string(clock.Deep())+
@@ -1840,7 +1872,7 @@ void QueueThread(std::shared_ptr<FlipQueue> queue) noexcept
         const HRESULT result = QueueSignal(*queue, item.value);
         const bool readyAtSignal = wait == ReadyWait::kReady;
         bool ready = readyAtSignal;
-        if (wait == ReadyWait::kDeadline)
+        if (SUCCEEDED(result) && wait == ReadyWait::kDeadline)
         {
             // Signalled ahead: readiness only for the clock (the gate is open; the GPU no longer waits on this thread).
             ready = WaitQueueReady(*queue, item.value);
@@ -1938,15 +1970,20 @@ void QueueThread(std::shared_ptr<FlipQueue> queue) noexcept
         }
         queue->lastSignalNs = signaledNs;
         queue->lastGateOpenNs = ready ? (std::max)(signaledNs, readyNs) : signaledNs;
-        if (FAILED(result)) { queue->failed.store(true, std::memory_order_release); break; }
+        if (FAILED(result)) break;
     }
     // Release every Wait this owner ever queued; no Present may stay gated.
-    uint64_t issued{};
+    uint64_t issued{}, released{};
+    QueueFailure failure{};
+    HRESULT releaseResult = S_OK;
     {
         std::lock_guard lock(queue->mutex);
         queue->itemHead = queue->itemCount = 0;
         issued = queue->issued;
         ReleaseQueue(*queue);
+        failure = queue->firstFailure;
+        releaseResult = queue->releaseResult;
+        released = queue->signaled.load();
     }
     if (timer) CloseHandle(timer);
     // pacerfix.2: no V-Sync refresh or schedule is published for a queue that stopped.
@@ -1957,7 +1994,11 @@ void QueueThread(std::shared_ptr<FlipQueue> queue) noexcept
     try
     {
         xess_mod::WriteLog("flip_queue_stopped", "\"generation\":"+std::to_string(queue->generation)+
-            ",\"released_gate\":"+std::to_string(issued)+",\"failed\":"+(queue->failed.load() ? "true" : "false")+
+            ",\"released_gate\":"+std::to_string(released)+",\"failed\":"+(queue->failed.load() ? "true" : "false")+
+            ",\"issued_gate\":"+std::to_string(issued)+",\"release_result\":"+std::to_string(releaseResult)+
+            ",\"first_operation\":\""+OperationName(failure.operation)+"\",\"first_fence\":"+std::to_string(failure.fence)+
+            ",\"first_hresult\":"+(failure.HasResult() ? std::to_string(failure.result) : "null")+
+            ",\"stop_requested\":"+(queue->stop.load() ? "true" : "false")+
             ",\"late_firsts\":"+std::to_string(queue->clock.LateFirsts())+",\"ready_timeouts\":"+
             std::to_string(queue->readyTimeouts)+",\"gate_pass_samples\":"+std::to_string(queue->passLead.Samples())+
             ",\"gate_pass_p50_ns\":"+std::to_string(queue->passLead.Median())+",\"gate_lead_ns\":"+
@@ -2610,17 +2651,18 @@ bool GateBeforePresent(Route& current, const Owners* owners, const Invocation& c
         if (first) AdjustNativeLatency(owner, queue, outputs); // latency.1, before this batch queues
         const auto now = NowNs();
         std::lock_guard lock(queue.mutex);
-        if (queue.exited || queue.stop.load(std::memory_order_acquire)) return false;
+        if (queue.exited || queue.stop.load(std::memory_order_acquire)
+            || queue.failed.load(std::memory_order_acquire)) return false;
         const uint64_t signaled = queue.signaled.load(std::memory_order_acquire);
         if (queue.issued > signaled && now-queue.progressNs.load(std::memory_order_relaxed) > kQueueStallNs)
         {
             // Watchdog: Waits pending with no progress (meter thread starved or gone): release them, stop gating.
+            queue.FailLocked({QueueOperation::eWatchdog, queue.issued.load()});
             ReleaseQueue(queue);
-            queue.failed.store(true, std::memory_order_release);
             try
             {
                 xess_mod::WriteLog("flip_queue_watchdog", "\"generation\":"+std::to_string(owner.generation)+
-                    ",\"released_gate\":"+std::to_string(queue.issued)+",\"signaled\":"+std::to_string(signaled)+
+                    ",\"released_gate\":"+std::to_string(queue.signaled.load())+",\"signaled\":"+std::to_string(signaled)+
                     ",\"local_time\":\""+LocalClock()+"\"");
             }
             catch (...) {}
@@ -2632,12 +2674,14 @@ bool GateBeforePresent(Route& current, const Owners* owners, const Invocation& c
         FlipQueue::Item reserved{};
         reserved.value = value;
         if (!queue.PushItem(reserved)) return false;
-        if (FAILED(owner.flipQueue->Signal(queue.ready.Get(), value))
-            || FAILED(owner.flipQueue->Wait(queue.gate.Get(), value)))
+        const auto failure = SubmitGate(value,
+            [&] { return owner.flipQueue->Signal(queue.ready.Get(), value); },
+            [&] { return owner.flipQueue->Wait(queue.gate.Get(), value); });
+        if (failure.operation != QueueOperation::eNone)
         {
             // A ready value alone holds nothing; a failed Wait queued nothing.
             --queue.itemCount;
-            queue.failed.store(true, std::memory_order_release);
+            queue.FailLocked(failure);
             return false;
         }
         // A sampled output's pass Signal right behind its gate Wait. Measurement only: a failure turns it off

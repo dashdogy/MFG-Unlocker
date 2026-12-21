@@ -1,5 +1,5 @@
 // GPU name override in the shipping DLL. The runner's case directory
-// holds RTX40MFG-UI.ini beside this executable; the mode adds the setting before
+// holds RTX40MFG-UI.ini in MFG-Unlocker beside this executable; the mode adds the setting before
 // the DLL loads. Off and unrecognized values must leave dxgi.dll untouched. On
 // must publish the detours from the worker before startup status, and on a GPU
 // that is not RTX 30 every description stays real.
@@ -45,7 +45,10 @@ int wmain(int argc, wchar_t** argv)
     SetEnvironmentVariableW(L"RTX_MFG_STATUS_PATH", (directory / L"startup.status.json").c_str());
     wchar_t self[MAX_PATH]{};
     GetModuleFileNameW(nullptr, self, MAX_PATH);
-    const auto ini = std::filesystem::path(self).parent_path() / L"RTX40MFG-UI.ini";
+    const auto folder = std::filesystem::path(self).parent_path() / L"MFG-Unlocker";
+    std::error_code folderError;
+    std::filesystem::create_directories(folder, folderError);
+    const auto ini = folder / L"RTX40MFG-UI.ini";
     if (mode == L"on" && !WritePrivateProfileStringW(L"Compatibility", L"GpuNameOverride", L"1", ini.c_str())) return 2;
     if (mode == L"invalid" && !WritePrivateProfileStringW(L"Compatibility", L"GpuNameOverride", L"maybe", ini.c_str())) return 2;
 

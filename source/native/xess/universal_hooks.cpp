@@ -176,6 +176,35 @@ template<auto H> constexpr bool kHostLifecycle = false;
 template<> constexpr bool kHostLifecycle<&Hook_xefgSwapChainDestroy> = true;
 template<> constexpr bool kHostLifecycle<&Hook_xefgSwapChainD3D12InitFromSwapChain> = true;
 template<> constexpr bool kHostLifecycle<&Hook_xefgSwapChainD3D12InitFromSwapChainDesc> = true;
+// Observe only the three ordinary host calls already forwarded directly.
+// The observer releases fgMutex before entering the SDK and never queries it.
+template<auto H> constexpr xess_host::Operation kObserve = xess_host::Operation::eOther;
+template<> constexpr xess_host::Operation kObserve<&Hook_xefgSwapChainSetEnabled> = xess_host::Operation::eEnable;
+template<> constexpr xess_host::Operation kObserve<&Hook_xefgSwapChainSetPresentId> = xess_host::Operation::ePresentId;
+template<> constexpr xess_host::Operation kObserve<&Hook_xefgSwapChainGetLastPresentStatus> = xess_host::Operation::eStatus;
+template<auto Member, auto Hook, class Value>
+auto ForwardObserved(xefg_swapchain_handle_t handle, Value value)
+{
+    constexpr auto op = kObserve<Hook>;
+    uint32_t argument{};
+    if constexpr (op != xess_host::Operation::eStatus) argument = value;
+    if (tVulkanHostCall) return (original.*Member)(handle, value);
+    const DWORD incoming = GetLastError();
+    const auto call = BeginHostObservation(handle, op, argument);
+    SetLastError(incoming);
+    const auto result = (original.*Member)(handle, value);
+    if (call.generation) {
+        const DWORD error = GetLastError();
+        xess_host::Sample sample{};
+        if constexpr (op == xess_host::Operation::eStatus)
+            if (result == XEFG_SWAPCHAIN_RESULT_SUCCESS && value)
+                sample = {true, value->isFrameGenEnabled != 0, static_cast<uint32_t>(value->framesPresented),
+                    static_cast<int32_t>(value->frameGenResult)};
+        FinishHostObservation(handle, call, argument, static_cast<int32_t>(result), sample);
+        SetLastError(error);
+    }
+    return result;
+}
 // Names the gateway's entry point once per process; defined after `entries`.
 void LogFirstCall(void* gateway, void* caller) noexcept;
 // hosthandle.1: names the entry point and the module a host context's call came from, once per entry point.
@@ -203,7 +232,11 @@ struct Gateway<Member, Hook, Result(*)(Args...)> {
         }
         const bool host = xemfg_standalone::HostRoutedCall(hostCaller, hostHandle);
         if constexpr (!kHostLifecycle<Hook>)
-            if (host && HostOwnedFirst(args...)) return (original.*Member)(args...);
+            if (host && HostOwnedFirst(args...)) {
+                if constexpr (kObserve<Hook> != xess_host::Operation::eOther)
+                    return ForwardObserved<Member, Hook>(args...);
+                else return (original.*Member)(args...);
+            }
         HostCallScope scope(host);
         return Hook(args...);
     }
@@ -635,6 +668,7 @@ struct SeenModules
 };
 }
 HMODULE Self() noexcept { return selfReady.load(std::memory_order_acquire) ? selfModule : nullptr; }
+bool StandaloneHostCall() noexcept { return tVulkanHostCall; }
 VulkanHostCallScope::VulkanHostCallScope() noexcept : previous(tVulkanHostCall) { tVulkanHostCall = true; }
 VulkanHostCallScope::~VulkanHostCallScope() { tVulkanHostCall = previous; }
 GatewaySleepScope::GatewaySleepScope() noexcept : previous(tGatewaySleep) { tGatewaySleep = true; }

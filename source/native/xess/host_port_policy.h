@@ -4,6 +4,37 @@
 
 namespace xess_host_port
 {
+// The recorded Intel generator publishes a portable model on the same SDK image
+// that a public native context would use. Serialize under State::fgMutex, including
+// the period before the public Create has returned a handle. A context outside
+// our lifetime tracking precludes taking the image for the rest of this process.
+class IntelRecording
+{
+    unsigned creating_{};
+    bool untracked_{}, claimed_{};
+
+public:
+    bool BeginPublic() noexcept
+    {
+        if (claimed_) return false;
+        ++creating_;
+        return true;
+    }
+    void FinishPublic(bool untracked) noexcept
+    {
+        if (creating_) --creating_;
+        else untracked_ = true;
+        untracked_ |= untracked;
+    }
+    bool Claim(bool hostLive, bool trackedLive, bool uncertain, bool published) noexcept
+    {
+        if (claimed_ || creating_ || untracked_ || hostLive || trackedLive || uncertain || published) return false;
+        claimed_ = true;
+        return true;
+    }
+    bool Claimed() const noexcept { return claimed_; }
+};
+
 struct PortState
 {
     bool trackedContexts = false;   // a tracked context (the game's own XeFG) is alive

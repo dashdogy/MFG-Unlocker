@@ -13,11 +13,15 @@ bool ProviderList::Bind(ID3D12GraphicsCommandList* real) noexcept
     // DXIL port ("list_device": Dragon's Dogma 2 and Wuthering Waves, V1.7.2). The route's checks then apply to the
     // runtime's list behind it, where the kernels launch; everything else is still recorded through the wrapper.
     ID3D12GraphicsCommandList* native = nullptr;
-    if (!recordable && !disabled_ && reason == "list_device" && (native = NativeList(real)) != nullptr)
+    if (!recordable && !disabled_ && (reason == "list_device" || reason == "list_table") &&
+        (native = NativeList(real)) != nullptr)
     {
         std::string inner;
         recordable = CanRecord(native, inner);
-        try { reason = recordable ? inner + "_unwrapped" : "unwrapped_" + inner; } catch (...) { recordable = false; }
+        try {
+            if (recordable && native->GetType() != real->GetType()) { recordable = false; inner = "type_mismatch"; }
+            reason = recordable ? inner + "_unwrapped" : "unwrapped_" + inner;
+        } catch (...) { recordable = false; }
         if (!recordable) { native->Release(); native = nullptr; }
     }
     if (!recordable)

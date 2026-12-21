@@ -349,6 +349,15 @@ msgstr "Bağlanma yöntemi kullanılamıyor"
 msgid "Waiting for DLSS"
 msgstr "DLSS bekleniyor"
 
+msgid "Restart with other DLSS 5 add-ons disabled to give MFGUnlocker ownership of the provider."
+msgstr "Sağlayıcıyı MFGUnlocker yönetebilsin diye diğer DLSS 5 eklentilerini kapatıp yeniden başlatın."
+
+msgid "%s runs DLSS 5 in this game, so MFG Unlocker passes it through and these settings are locked. Turn DLSS 5 off in %s to use them."
+msgstr "%s bu oyunda DLSS 5'i çalıştırıyor, bu yüzden MFG Unlocker onu geçiriyor ve bu ayarlar kilitli. Bunları kullanmak için %s içinde DLSS 5'i kapatın."
+
+msgid "Left to %s"
+msgstr "%s tarafından yönetiliyor"
+
 msgid "This game evaluates DLSS on a deferred DirectX 11 context. DLSS 5 needs the immediate context, so it leaves the frame as is."
 msgstr "Bu oyun DLSS'i ertelenmiş bir DirectX 11 bağlamında çalıştırıyor. DLSS 5 anlık bağlama ihtiyaç duyduğundan kareyi olduğu gibi bırakır."
 
@@ -487,15 +496,24 @@ msgstr "En fazla %u preset. Başka birini kaydetmek için birini silin."
 msgid "The presets file could not be read or written."
 msgstr "Preset dosyası okunamadı veya yazılamadı."
 
+msgid "Added from other DLSS 5 mods: %s."
+msgstr "Diğer DLSS 5 modlarından eklendi: %s."
+
+msgid "No DLSS 5 settings from other mods were found beside the game."
+msgstr "Oyunun yanında diğer modlara ait DLSS 5 ayarı bulunamadı."
+
+msgid "The DLSS 5 settings from other mods are already in Presets."
+msgstr "Diğer modların DLSS 5 ayarları zaten Preset'ler arasında."
+
 msgid "Some settings in this code need a newer MFG Unlocker and were left out."
 msgstr "Bu koddaki bazı ayarlar daha yeni bir MFG Unlocker gerektirdiği için atlandı."
 
 msgid ""
 "Saves the current DLSS 5 settings as a preset under this name; a preset with the same name is replaced.\n"
-"Presets are kept beside the game."
+"Presets are kept in the MFG-Unlocker folder beside the game."
 msgstr ""
 "Geçerli DLSS 5 ayarlarını bu adla preset olarak kaydeder; aynı adlı bir preset'in yerine geçer.\n"
-"Preset'ler oyunun yanında saklanır."
+"Preset'ler oyunun yanındaki MFG-Unlocker klasöründe saklanır."
 
 msgid ""
 "Export copies the current settings to the clipboard as a code starting with DLSS5-, to share with other players.\n"
@@ -503,6 +521,13 @@ msgid ""
 msgstr ""
 "Dışa aktar, geçerli ayarları diğer oyuncularla paylaşmak için DLSS5- ile başlayan bir kod olarak panoya kopyalar.\n"
 "İçe aktar, yapıştırılan bir kodu uygular ve preset olarak kaydeder. Alan boşken İçe aktar panoyu okur."
+
+msgid ""
+"Adds the DLSS 5 settings other mods saved beside the game as presets: RenoDX DLSS and RenoDX DLSS5 (ReShade.ini) and OptiScaler builds with DLSS 5 (OptiScaler.ini).\n"
+"New settings are also added on their own when Presets first show. Settings with no match here keep their defaults."
+msgstr ""
+"Diğer modların oyunun yanına kaydettiği DLSS 5 ayarlarını preset olarak ekler: RenoDX DLSS ve RenoDX DLSS5 (ReShade.ini) ile DLSS 5 içeren OptiScaler sürümleri (OptiScaler.ini).\n"
+"Yeni ayarlar, Preset'ler ilk kez gösterildiğinde de kendiliğinden eklenir. Burada karşılığı olmayan ayarlar varsayılan değerlerinde kalır."
 
 msgid "Subtle"
 msgstr "Hafif"
@@ -527,6 +552,9 @@ msgstr "İçe aktar"
 
 msgid "Export"
 msgstr "Dışa aktar"
+
+msgid "From mods"
+msgstr "Modlardan"
 
 msgid "Paste a code"
 msgstr "Bir kod yapıştırın"
@@ -741,9 +769,6 @@ msgstr "Otomatik çözünürlük ölçeği, kalite tabanı olan %.0f%% değerind
 
 msgid "Auto Resolution Scale runs at %.0f%% of up to %.0f%% to keep DLSS 5 within its budget, and rises again with headroom."
 msgstr "Otomatik çözünürlük ölçeği %.0f%% değerinde çalışıyor (en fazla %.0f%%); böylece DLSS 5 bütçesi içinde kalır ve pay olduğunda yeniden yükselir."
-
-msgid "Restart with other DLSS 5 add-ons disabled to give MFGUnlocker ownership of the provider."
-msgstr "Sağlayıcıyı MFGUnlocker yönetebilsin diye diğer DLSS 5 eklentilerini kapatıp yeniden başlatın."
 
 msgid "The Present stage does not run with XeMFG standalone. Choose Auto or an upscaling stage."
 msgstr "Sunum aşaması bağımsız XeMFG ile çalışmaz. Otomatik'i veya bir ölçekleme aşamasını seçin."
@@ -1067,6 +1092,9 @@ msgstr ""
 "XeMFG'nin sunduğu kare hızını sınırlar.\n"
 "XeLL, oyunun karelerini buna göre ayarlar."
 
+msgid "Caps the game's frame rate through Reflex."
+msgstr "Oyunun kare hızını Reflex ile sınırlar."
+
 msgid ""
 "Caps the game's frame rate through Reflex.\n"
 "Paused while Dynamic MFG is on; the saved limit is kept."
@@ -1152,8 +1180,8 @@ msgstr "Hazır"
 msgid "waiting for game hair"
 msgstr "oyundan saç verisi bekleniyor"
 
-msgid "Universal hair runs the game's own RTX 50 hair on this GPU. It is on by default; set Universal=0 under [RtxHair] in RTXMFG.RtxHair.ini beside the game to turn it off."
-msgstr "Evrensel saç, oyunun kendi RTX 50 saçını bu GPU'da çalıştırır. Varsayılan olarak açıktır; kapatmak için oyunun yanındaki RTXMFG.RtxHair.ini dosyasında [RtxHair] altına Universal=0 yazın."
+msgid "Universal hair runs the game's own RTX 50 hair on this GPU. It is on by default; set Universal=0 under [RtxHair] in RTXMFG.RtxHair.ini in the MFG-Unlocker folder beside the game to turn it off."
+msgstr "Evrensel saç, oyunun kendi RTX 50 saçını bu GPU'da çalıştırır. Varsayılan olarak açıktır; kapatmak için oyunun yanındaki MFG-Unlocker klasöründe bulunan RTXMFG.RtxHair.ini dosyasında [RtxHair] altına Universal=0 yazın."
 
 msgid "%s updates"
 msgstr "%s güncelleme"
@@ -1224,6 +1252,18 @@ msgstr "Oyunun ayarlarından DLSS veya XeSS kare oluşturmayı açın."
 msgid "Game FG"
 msgstr "Oyundaki FG"
 
+msgid "XeMFG in its place"
+msgstr "Yerine XeMFG"
+
+msgid "Off in the game"
+msgstr "Oyunda kapalı"
+
+msgid "None"
+msgstr "Yok"
+
+msgid "XeMFG runs on the scene feed"
+msgstr "XeMFG sahne beslemesiyle çalışıyor"
+
 msgid "GPU"
 msgstr "GPU"
 
@@ -1266,10 +1306,10 @@ msgid "This GPU is not an RTX 30 card; the game sees its real name."
 msgstr "Bu GPU bir RTX 30 kartı değil; oyun kartın gerçek adını görür."
 
 msgid ""
-"Writes the MFG Unlocker log beside the game. Bug reports need it.\n"
+"Writes the MFG Unlocker log to the MFG-Unlocker folder beside the game. Bug reports need it.\n"
 "Turn it off to stop writing the log. Applies after a game restart."
 msgstr ""
-"MFG Unlocker log dosyasını oyunun yanına yazar. Hata raporları için gereklidir.\n"
+"MFG Unlocker log dosyasını oyunun yanındaki MFG-Unlocker klasörüne yazar. Hata raporları için gereklidir.\n"
 "Log dosyasının yazılmasını durdurmak için kapatın. Oyunu yeniden başlattıktan sonra geçerli olur."
 
 msgid "The log setting could not be saved."
@@ -1297,6 +1337,9 @@ msgstr ""
 "MFG Unlocker, XeSS çoklu kare oluşturmayı OptiScaler olmadan kendisi çalıştırır; oyunun DLSS kare oluşturmasının ya da DLSS, XeSS veya FSR 3.1 ölçeklendirmesinin girdilerini kullanır. Oyunun kendi kare oluşturmasının yerini alır.\n"
 "Açıp kapatmak hemen uygulanır: MFG Unlocker, oyunun swap chain'ini devretmesi için oyun penceresini kısa süreliğine yeniden boyutlandırır. Oyun bunu yok sayarsa, oyunun bir sonraki çözünürlük veya pencere modu değişikliğinde ya da yeniden başlatmadan sonra uygulanır."
 
+msgid "Dynamic (unavailable)"
+msgstr "Dinamik (kullanılamıyor)"
+
 msgid "Dynamic"
 msgstr "Dinamik"
 
@@ -1305,6 +1348,9 @@ msgstr "MFG modu"
 
 msgid "Dynamic changes how many frames XeMFG generates every game frame, so its frame rate follows the target, up to the frames set. The target is not a limit."
 msgstr "Dinamik, XeMFG'nin her oyun karesinde ürettiği kare sayısını değiştirir; böylece kare hızı ayarlanan sayıya kadar hedefi izler. Hedef bir sınır değildir."
+
+msgid "Off: no frame generation. Upscaling keeps running."
+msgstr "Kapalı: kare oluşturma yok. Ölçeklendirme çalışmaya devam eder."
 
 msgid "Up to"
 msgstr "Azami"
@@ -1347,6 +1393,18 @@ msgstr "Hedefi sınır olarak kullan"
 
 msgid "Holds XeMFG's frame rate at the target with the FPS limit and uses the fewest frames that reach it, never 1X."
 msgstr "XeMFG'nin kare hızını FPS sınırıyla hedefte tutar ve hedefe ulaşan en az kareyi kullanır, asla 1X değil."
+
+msgid "Use XeMFG's swap chain"
+msgstr "XeMFG takas zincirini kullan"
+
+msgid "After a restart, XeMFG takes over presentation so Dynamic MFG and the FPS limit can work in DirectX 12 games with DLSS Frame Generation. Use borderless or windowed mode."
+msgstr "Yeniden başlatıldığında XeMFG, DLSS Kare Oluşturma kullanan DirectX 12 oyunlarında Dinamik MFG ve FPS sınırının çalışabilmesi için kare sunumunu devralır. Kenarlıksız veya pencereli modu kullanın."
+
+msgid "Restart needed"
+msgstr "Yeniden başlatma gerekli"
+
+msgid "XeMFG on DirectX 12 interpolates the whole picture, including the HUD. This can smooth menus but may distort text."
+msgstr "DirectX 12’de XeMFG, arayüz dahil tüm görüntüyü ara karelere dönüştürür. Menüler daha akıcı olabilir ancak metinler bozulabilir."
 
 msgid "The game's folder path is too long (260 characters or more) for XeMFG to search it."
 msgstr "Oyun klasörünün yolu, XeMFG'nin içinde arama yapabilmesi için çok uzun (260 karakter veya daha fazla)."
@@ -1420,6 +1478,9 @@ msgstr "XeMFG başlatılamadı: %s"
 msgid "Turn on DLSS frame generation in the game's settings. XeMFG replaces it."
 msgstr "Oyunun ayarlarından DLSS kare oluşturmayı açın. XeMFG onun yerini alır."
 
+msgid "Dynamic MFG does not apply while XeMFG runs in the scene feed's DLSS frame generation. The frame count above is used."
+msgstr "XeMFG sahne beslemesinin DLSS kare oluşturmasında çalışırken Dinamik MFG uygulanmaz. Yukarıdaki kare sayısı kullanılır."
+
 msgid "Dynamic MFG does not apply while XeMFG runs as the game's DLSS frame generation. The frame count above is used."
 msgstr "XeMFG oyunun DLSS kare oluşturması olarak çalışırken Dinamik MFG uygulanmaz. Yukarıdaki kare sayısı kullanılır."
 
@@ -1431,6 +1492,15 @@ msgstr "Oyunun hareket vektörleri ekran çözünürlüğünde. XeMFG bunları h
 
 msgid "Waiting for the game's DLSS, XeSS or FSR 3.1 upscaling, or its DLSS frame generation."
 msgstr "Oyunun DLSS, XeSS veya FSR 3.1 ölçeklendirmesi ya da DLSS kare oluşturması bekleniyor."
+
+msgid "No generated frames"
+msgstr "Üretilen kare yok"
+
+msgid "Waiting"
+msgstr "Bekleniyor"
+
+msgid "Not verified"
+msgstr "Doğrulanmadı"
 
 msgid "Dynamic, %ux"
 msgstr "Dinamik, %ux"
@@ -1444,14 +1514,14 @@ msgstr "Başlatılıyor"
 msgid "Waiting for a resize"
 msgstr "Yeniden boyutlandırma bekleniyor"
 
-msgid "Waiting"
-msgstr "Bekleniyor"
-
-msgid "Restart needed"
-msgstr "Yeniden başlatma gerekli"
-
 msgid "Inputs"
 msgstr "Girdiler"
+
+msgid "Scene feed"
+msgstr "Sahne beslemesi"
+
+msgid "through Streamline DLSS-G"
+msgstr "Streamline DLSS-G üzerinden"
 
 msgid ""
 "Shows the real and XeMFG frame rates in the top-left corner\n"
@@ -1475,6 +1545,12 @@ msgstr "XeMFG, oyun girdinizi okuduktan sonra, ekranda sonraki kareler için yer
 msgid "The low-latency pacing setting could not be saved."
 msgstr "Düşük gecikmeli tempo ayarı kaydedilemedi."
 
+msgid "Not used"
+msgstr "Kullanılmıyor"
+
+msgid "Streamline paces XeMFG's frames"
+msgstr "XeMFG karelerinin temposunu Streamline ayarlar"
+
 msgid "for XeMFG's frames"
 msgstr "XeMFG kareleri için"
 
@@ -1493,14 +1569,344 @@ msgstr "%.1f ms daha erken"
 msgid "of %.1f ms the game waited in Present"
 msgstr "oyunun Present içinde beklediği %.1f ms içinden"
 
+msgid "pick the resolution in the game's options"
+msgstr "oyunun ayarlarından çözünürlüğü seçin"
+
+msgid "pick the %s quality in the game's options"
+msgstr "oyunun ayarlarından %s kalitesini seçin"
+
+msgid "DLSS quality"
+msgstr "DLSS kalitesi"
+
+msgid "Set in the game"
+msgstr "Oyunda ayarlanır"
+
+msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
+msgstr "DLSS, oyunun kendi ölçekleyicisine verdiği kareyi alır; bu yüzden DLSS'in hangi çözünürlükten ölçekleyeceğine oyun karar verir: kaliteyi (Kalite, Dengeli, Performans) oyunun grafik ayarlarından seçin. Oyunun ölçekleyicisi kapalıyken bu ayar geri gelir."
+
+msgid "Game's resolution"
+msgstr "Oyunun çözünürlüğü"
+
+msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
+msgstr "Kendi DLSS ayarı olmayan bir oyunda DLSS'in büyüttüğü çözünürlük. DirectX 11 yolunda tam ekran çalışan bir Unity oyunu mod tarafından bu çözünürlüğe ayarlanır ve mod kaldırıldıktan sonra da onu korur: pencere boyutuna dönmek için DLAA'yı seçin. Diğer oyunlar kendi çözünürlüğünü seçer: burada gösterileni oyunun ayarlarından seçin. “Oyunun çözünürlüğü” oyunu olduğu gibi bırakır. Ekranından daha düşük bir çözünürlükte tam ekran çalışan bir DirectX 12 oyunu, ekranın çözünürlüğüne ölçeklenir."
+
+msgid "Set the game's resolution to %s"
+msgstr "Oyunun çözünürlüğünü %s olarak ayarlayın"
+
+msgid "this game picks its own resolution"
+msgstr "bu oyun kendi çözünürlüğünü seçer"
+
+msgid "Set the game's screen percentage to %s"
+msgstr "Oyunun ekran yüzdesini %s olarak ayarlayın"
+
+msgid "Unreal Engine: r.ScreenPercentage in its Engine.ini, with r.TemporalAA.Upsampling=1"
+msgstr "Unreal Engine: Engine.ini dosyasında r.ScreenPercentage, r.TemporalAA.Upsampling=1 ile"
+
+msgid "Applied"
+msgstr "Uygulanan"
+
+msgid "Asking the game for %s"
+msgstr "Oyundan %s isteniyor"
+
+msgid "The game kept its resolution"
+msgstr "Oyun kendi çözünürlüğünü korudu"
+
+msgid "set the game to full screen first"
+msgstr "önce oyunu tam ekrana alın"
+
+msgid "DLAA only in DirectX 12 games"
+msgstr "DirectX 12 oyunlarında yalnızca DLAA"
+
+msgid "Needs DLSS"
+msgstr "DLSS gerektirir"
+
+msgid "Sharp"
+msgstr "Keskin"
+
+msgid "Texture mip bias"
+msgstr "Doku mip sapması"
+
+msgid "Sharpens textures while DLSS upscales, so they keep the detail they have at the output size. Auto matches the output size. Sharp goes one mip level further, as NVIDIA's DLSS guide suggests, and can shimmer on fine patterns. Not used at DLAA, or in games that set their own (Unreal Engine games, and games whose own upscaler DLSS replaces)."
+msgstr "DLSS ölçek yükseltirken dokuları keskinleştirir; böylece çıkış boyutundaki ayrıntılarını korurlar. Otomatik, çıkış boyutuna eşler. Keskin, NVIDIA'nın DLSS kılavuzunun önerdiği gibi bir mip seviyesi daha ileri gider ve ince desenlerde titreşime yol açabilir. DLAA'da ve kendi değerini ayarlayan oyunlarda (Unreal Engine oyunları ve DLSS'in oyunun kendi ölçek yükselticisinin yerini aldığı oyunlar) kullanılmaz."
+
+msgid "Runs DLSS on the frame the game finished: DLAA at the game's own size, or upscaling when a DirectX 11 game is set to a lower resolution than its window. It needs the game's depth and proven motion vectors; in a game that draws none, it runs on the camera's motion worked out from the picture, and things that move on their own may smear. Turn the game's own anti-aliasing off for the sharpest picture."
+msgstr "DLSS'i oyunun tamamladığı karede çalıştırır: oyunun kendi çözünürlüğünde DLAA veya bir DirectX 11 oyunu penceresinden daha düşük bir çözünürlüğe ayarlandığında ölçek yükseltme. Oyunun derinlik verisini ve kanıtlanmış hareket vektörlerini gerektirir; hiç çizmeyen bir oyunda görüntüden çıkarılan kamera hareketiyle çalışır ve kendi kendine hareket eden şeyler bulanıklaşabilir. En net görüntü için oyunun kendi kenar yumuşatmasını kapatın."
+
+msgid "Sub-pixel jitter"
+msgstr "Alt piksel titreşimi"
+
+msgid "Moves the game's view by a fraction of a pixel each frame while DLSS runs, so DLSS can resolve fine detail. Turn it off if the picture shakes."
+msgstr "DLSS çalışırken oyunun görüşünü her karede pikselin küçük bir kesri kadar kaydırır; böylece DLSS ince ayrıntıları çözebilir. Görüntü titriyorsa kapatın."
+
+msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
+msgstr "DirectX 12: oyunun DLSS ölçek yükseltmeye başlamadan önce hazırladığı dokular, oyun onları yeniden hazırlayana kadar (örneğin bir kayıt yüklendikten sonra) kendi mip sapmasını korur."
+
+msgid "DLSS and DLAA need sl.dlss.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder as well. Add them and restart the game."
+msgstr "DLSS ve DLAA için RTXMFG-Streamline klasöründe sl.dlss.dll ve nvngx_dlss.dll dosyaları da gerekir. Bunları ekleyin ve oyunu yeniden başlatın."
+
+msgid "NVIDIA's driver is downloading the files DLSS needs. Restart the game in a minute or two."
+msgstr "NVIDIA sürücüsü DLSS'in ihtiyaç duyduğu dosyaları indiriyor. Bir iki dakika sonra oyunu yeniden başlatın."
+
+msgid "NVIDIA's driver downloaded the files DLSS needs. Restart the game to use them."
+msgstr "NVIDIA sürücüsü DLSS'in ihtiyaç duyduğu dosyaları indirdi. Bunları kullanmak için oyunu yeniden başlatın."
+
+msgid "DLSS uses files that NVIDIA's driver downloads, and this PC could not get them. Update the NVIDIA driver, check the internet connection, then restart the game."
+msgstr "DLSS, NVIDIA sürücüsünün indirdiği dosyaları kullanır ve bu bilgisayar bunları alamadı. NVIDIA sürücüsünü güncelleyin, internet bağlantısını kontrol edin, ardından oyunu yeniden başlatın."
+
+msgid "works with DLSS Frame Generation only"
+msgstr "yalnızca DLSS Frame Generation ile çalışır"
+
+msgid "on the camera's motion"
+msgstr "kamera hareketiyle"
+
+msgid "Upscaling"
+msgstr "Ölçek yükseltme"
+
+msgid "Waiting for the game's depth"
+msgstr "Oyunun derinlik verisi bekleniyor"
+
+msgid "Waiting for proven motion vectors"
+msgstr "Kanıtlanmış hareket vektörleri bekleniyor"
+
+msgid "Fixed"
+msgstr "Sabit"
+
+msgid "the game's samplers could not be reached"
+msgstr "oyunun örnekleyicilerine ulaşılamadı"
+
+msgid "Set by the game"
+msgstr "Oyun tarafından ayarlanır"
+
+msgid "only while DLSS upscales"
+msgstr "yalnızca DLSS ölçek yükseltirken"
+
+msgid "the game draws frames ahead"
+msgstr "oyun kareleri önceden çiziyor"
+
+msgid "Engine"
+msgstr "Motor"
+
+msgid "tested with scene feed"
+msgstr "sahne beslemesiyle test edildi"
+
+msgid "new to scene feed: please send your log"
+msgstr "sahne beslemesi için yeni: lütfen log dosyanızı gönderin"
+
+msgid "DirectX 11 on DirectX 12"
+msgstr "DirectX 12 üzerinde DirectX 11"
+
+msgid "DirectX 11 game on a DirectX 12 presentation chain"
+msgstr "DirectX 12 sunum zincirinde DirectX 11 oyunu"
+
+msgid "Waiting for a frame generator"
+msgstr "Kare oluşturucu bekleniyor"
+
+msgid "Feeding DLSS Frame Generation"
+msgstr "DLSS Frame Generation besleniyor"
+
+msgid "Feeding XeMFG"
+msgstr "XeMFG besleniyor"
+
+msgid "Depth"
+msgstr "Derinlik"
+
+msgid "Found"
+msgstr "Bulundu"
+
+msgid "reversed"
+msgstr "ters"
+
+msgid "Not found"
+msgstr "Bulunamadı"
+
+msgid "generation runs on the picture alone"
+msgstr "oluşturma yalnızca görüntüyle çalışıyor"
+
+msgid "Motion vectors"
+msgstr "Hareket vektörleri"
+
+msgid "generation runs without scene motion"
+msgstr "oluşturma, sahne hareketi olmadan çalışıyor"
+
+msgid "camera motion only"
+msgstr "yalnızca kamera hareketi"
+
+msgid "Proven"
+msgstr "Kanıtlandı"
+
+msgid "Rejected"
+msgstr "Reddedildi"
+
+msgid "frame pairs compared: %u"
+msgstr "karşılaştırılan kare çifti: %u"
+
+msgid "Learning"
+msgstr "Öğreniliyor"
+
+msgid "From the picture"
+msgstr "Görüntüden"
+
+msgid "Zero vectors"
+msgstr "Sıfır vektörler"
+
+msgid "%s, DLSS in its place"
+msgstr "%s, yerine DLSS"
+
+msgid "The game's own"
+msgstr "Oyunun kendi girdileri"
+
+msgid "Game frame generation"
+msgstr "Oyunun kare oluşturması"
+
+msgid "DLSS Frame Generation in its place"
+msgstr "Yerine DLSS Frame Generation"
+
+msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
+msgstr "NVIDIA sürücüsü DLSS Frame Generation'ın ihtiyaç duyduğu dosyaları indiriyor. Bir iki dakika sonra oyunu yeniden başlatın."
+
+msgid "NVIDIA's driver downloaded the files DLSS Frame Generation needs. Restart the game to use them."
+msgstr "NVIDIA sürücüsü DLSS Frame Generation'ın ihtiyaç duyduğu dosyaları indirdi. Bunları kullanmak için oyunu yeniden başlatın."
+
+msgid "DLSS Frame Generation uses files that NVIDIA's driver downloads, and this PC does not have them yet. Play any game with DLSS Frame Generation once, then restart this game."
+msgstr "DLSS Frame Generation, NVIDIA sürücüsünün indirdiği dosyaları kullanır ve bu bilgisayarda bunlar henüz yok. DLSS Frame Generation destekli herhangi bir oyunu bir kez oynayın, ardından bu oyunu yeniden başlatın."
+
+msgid "The RTXMFG-Streamline folder that comes with MFG Unlocker is missing. Put it back beside MFG Unlocker and restart the game."
+msgstr "MFG Unlocker ile gelen RTXMFG-Streamline klasörü eksik. Klasörü MFG Unlocker'ın yanına geri koyun ve oyunu yeniden başlatın."
+
+msgid "Or turn on XeMFG standalone."
+msgstr "Ya da Bağımsız XeMFG'yi açın."
+
+msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game. Or turn on XeMFG standalone."
+msgstr "Sahne beslemesi için bir kare oluşturucu gerekir. DLSS Frame Generation için Streamline dosyalarını MFG Unlocker'ın yanındaki bir RTXMFG-Streamline klasörüne koyun ve oyunu yeniden başlatın. Ya da Bağımsız XeMFG'yi açın."
+
+msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game."
+msgstr "Sahne beslemesi için bir kare oluşturucu gerekir. DLSS Frame Generation için Streamline dosyalarını MFG Unlocker'ın yanındaki bir RTXMFG-Streamline klasörüne koyun ve oyunu yeniden başlatın."
+
+msgid "Save report to the log"
+msgstr "Raporu log dosyasına kaydet"
+
+msgid "Saved. Attach the RTXMFG log to your report."
+msgstr "Kaydedildi. RTXMFG log dosyasını raporunuza ekleyin."
+
+msgid "Vector check"
+msgstr "Vektör denetimi"
+
+msgid "All four"
+msgstr "Dördü birden"
+
+msgid "Layer view"
+msgstr "Katman görünümü"
+
+msgid "Draws what frame generation is given over the game: the scene's depth, its motion vectors, or a check of the vectors against how the picture moved. Use it to find why generated frames smear, ghost or tear, and include a screenshot of it in a report. Turn it off to play."
+msgstr "Kare oluşturmaya verilenleri oyunun üzerine çizer: sahnenin derinliği, hareket vektörleri ya da vektörlerin görüntünün nasıl hareket ettiğiyle karşılaştırılması. Oluşturulan karelerin neden bulaştığını, hayalet bıraktığını veya yırtıldığını bulmak için kullanın ve bir rapora ekran görüntüsünü ekleyin. Oynamak için kapatın."
+
+msgid "Opacity"
+msgstr "Opaklık"
+
+msgid "The layer view cannot be drawn here: %s"
+msgstr "Katman görünümü burada çizilemiyor: %s"
+
+msgid "Red is near, then yellow, green and blue, violet is far away. Black is the sky or nothing drawn. Grey stripes: no depth was found."
+msgstr "Kırmızı yakın, ardından sarı, yeşil ve mavi; mor uzak. Siyah gökyüzü ya da hiçbir şey çizilmemiş alan. Gri çizgiler: derinlik bulunamadı."
+
+msgid "The colour is the way things move (red right, cyan left, yellow-green up, violet down) and its brightness how fast; black is still. Each needle runs from where a point is now (the dot) back to where it was a frame before."
+msgstr "Renk, nesnelerin hareket yönünü (kırmızı sağa, camgöbeği sola, sarı-yeşil yukarı, mor aşağı), parlaklık ise hızını gösterir; siyah duruyor demektir. Her iğne, bir noktanın şimdiki yerinden (nokta) bir kare önceki yerine uzanır."
+
+msgid "Green: the motion vectors explain how the picture moved. Red: the picture moved differently from the vectors. Grey: nothing changed. The game's interface shows red where the scene moves under it."
+msgstr "Yeşil: hareket vektörleri görüntünün nasıl hareket ettiğini açıklıyor. Kırmızı: görüntü vektörlerden farklı hareket etti. Gri: hiçbir şey değişmedi. Oyunun arayüzü, altında sahnenin hareket ettiği yerlerde kırmızı görünür."
+
+msgid "Top left the picture, top right the depth, bottom left the motion vectors, bottom right the vector check."
+msgstr "Sol üstte görüntü, sağ üstte derinlik, sol altta hareket vektörleri, sağ altta vektör denetimi."
+
+msgid "XeMFG generates the view with the rest of the frame, so it moves between real frames."
+msgstr "XeMFG görünümü karenin geri kalanıyla birlikte oluşturur, bu yüzden gerçek kareler arasında hareket eder."
+
+msgid "Upscaler"
+msgstr "Ölçekleyici"
+
+msgid "Runs OptiScaler's upscaler (FSR or XeSS) on the frame the game finished, at the quality picked below. It needs the game's depth and motion vectors; in a game that draws none, it runs on the camera's motion worked out from the picture. Turn the game's own anti-aliasing off for the sharpest picture."
+msgstr "OptiScaler’ın ölçekleyicisini (FSR veya XeSS) oyunun tamamladığı karede, aşağıda seçilen kalitede çalıştırır. Oyunun derinlik verisini ve hareket vektörlerini gerektirir; hiç çizmeyen bir oyunda görüntüden çıkarılan kamera hareketiyle çalışır. En net görüntü için oyunun kendi kenar yumuşatmasını kapatın."
+
+msgid "Upscaling quality"
+msgstr "Ölçek yükseltme kalitesi"
+
+msgid "Auto follows OptiScaler's ratio. Fixed modes request a render size. Some games keep it after exit. Pick DLAA to restore native size."
+msgstr "Otomatik mod, OptiScaler oranını kullanır. Sabit modlar bir işleme çözünürlüğü ister. Bazı oyunlar çıkıştan sonra bu ayarı korur. Doğal çözünürlüğe dönmek için DLAA’yı seçin."
+
+msgid "Upscaling only (restart required)"
+msgstr "Yalnızca ölçek yükseltme (yeniden başlatma gerekir)"
+
+msgid "For games without upscaling inputs. Set FG Input and FG Output to None, then restart. Choose the upscaler in OptiScaler."
+msgstr "Ölçek yükseltme girdisi olmayan oyunlar için. FG Input ve FG Output ayarlarını None yapın, ardından yeniden başlatın. Ölçekleyiciyi OptiScaler'da seçin."
+
+msgid "Restart the game to apply this change."
+msgstr "Bu değişikliği uygulamak için oyunu yeniden başlatın."
+
+msgid "The selected Plugin FG input takes priority."
+msgstr "Seçili Plugin FG girdisi önceliklidir."
+
+msgid "The selection could not be applied or saved."
+msgstr "Seçim uygulanamadı veya kaydedilemedi."
+
+msgid "Select Plugin (MFGUnlocker) for frame generation or enable Upscaling only and restart."
+msgstr "Kare oluşturma için Plugin (MFGUnlocker) seçin ya da Yalnızca ölçek yükseltme seçeneğini açıp yeniden başlatın."
+
+msgid "For upscaling without frame generation, enable Upscaling only and restart."
+msgstr "Kare oluşturma olmadan ölçek yükseltmek için Yalnızca ölçek yükseltme seçeneğini açıp yeniden başlatın."
+
+msgid "Set FG Input and FG Output to None in OptiScaler, then restart the game."
+msgstr "OptiScaler'da FG Input ve FG Output ayarlarını None yapın, ardından oyunu yeniden başlatın."
+
+msgid "OptiScaler's NGX input is unavailable or already in use."
+msgstr "OptiScaler'ın NGX girdisi kullanılamıyor veya zaten kullanımda."
+
+msgid "Upscaling only is enabled. Waiting for a supported game swap chain."
+msgstr "Yalnızca ölçek yükseltme açık. Desteklenen bir oyun swap chain'i bekleniyor."
+
+msgid "Feeding OptiScaler's frame generation"
+msgstr "OptiScaler'ın kare oluşturması besleniyor"
+
+msgid "Using OptiScaler's NGX input. Select the upscaler in the Upscaling tab."
+msgstr "OptiScaler'ın NGX girdisi kullanılıyor. Ölçekleyiciyi Upscaling sekmesinden seçin."
+
+msgid "OptiScaler's FG output is none: frames are presented without frame generation."
+msgstr "OptiScaler'ın FG çıkışı yok: kareler kare oluşturma olmadan sunuluyor."
+
+msgid "This game has its own upscaler inputs. For its frame generation, set FG Input in OptiScaler to the game's own (such as DLSSG via Streamline or XeFG). Plugin is for games without them."
+msgstr "Bu oyunun kendi ölçekleyici girişleri var. Oyunun kare oluşturması için OptiScaler’da FG Input’u oyunun kendi girişine ayarlayın (ör. DLSSG via Streamline veya XeFG). Plugin, bu girişleri olmayan oyunlar içindir."
+
+msgid "the game's own upscaler runs through OptiScaler"
+msgstr "oyunun kendi ölçekleyicisi OptiScaler üzerinden çalışıyor"
+
+msgid "Native size"
+msgstr "Doğal çözünürlük"
+
+msgid "The window's size is presented; DLSS upscales the game's smaller frame to it."
+msgstr "Pencerenin boyutu sunuluyor; DLSS oyunun daha küçük karesini bu boyuta ölçekliyor."
+
+msgid "Field of view"
+msgstr "Görüş alanı"
+
+msgid "This OptiScaler build lacks this control. Use the OptiScaler.dll from the MFG Unlocker download."
+msgstr "Bu OptiScaler sürümünde bu ayar yok. MFG Unlocker indirmesindeki OptiScaler.dll dosyasını kullanın."
+
+msgid "Auto runs at native size here: OptiScaler's ratio is 1.0. Pick a quality to upscale."
+msgstr "Otomatik mod burada doğal çözünürlükte çalışıyor: OptiScaler oranı 1,0. Ölçek yükseltmek için bir kalite seçin."
+
+msgid "Frame generation"
+msgstr "Kare oluşturma"
+
+msgid "DLSS Super Resolution"
+msgstr "DLSS Super Resolution"
+
+msgid "Game and GPU"
+msgstr "Oyun ve GPU"
+
 msgid "MFG Unlocker multi-frame port"
 msgstr "MFG Unlocker çoklu kare portu"
 
 msgid "Intel 2x model"
 msgstr "Intel 2x modeli"
-
-msgid "Frame generation"
-msgstr "Kare oluşturma"
 
 msgid "XeSS frame generation support is unavailable in this build."
 msgstr "Bu sürümde XeSS kare oluşturma desteği kullanılamıyor."
@@ -1517,6 +1923,9 @@ msgstr "DLSS çoklu kare oluşturma için bir NVIDIA RTX GPU gerekir."
 msgid "DLSS multi-frame generation is unavailable on this GPU."
 msgstr "DLSS çoklu kare oluşturma bu GPU'da kullanılamıyor."
 
+msgid "DLSS Ray Reconstruction"
+msgstr "DLSS Ray Reconstruction"
+
 msgid "Latency and display"
 msgstr "Gecikme ve ekran"
 
@@ -1529,20 +1938,14 @@ msgstr "Kapalı seçildiğinde oyunun kareleri V-Sync olmadan gönderilir."
 msgid "The V-Sync setting could not be saved."
 msgstr "V-Sync ayarı kaydedilemedi."
 
-msgid "DLSS Ray Reconstruction"
-msgstr "DLSS Ray Reconstruction"
+msgid "Frame rate and latency"
+msgstr "Kare hızı ve gecikme"
 
-msgid "DLSS Super Resolution"
-msgstr "DLSS Super Resolution"
+msgid "XeFG"
+msgstr "XeFG"
 
 msgid "%u generated frames capacity"
 msgstr "kapasite: %u oluşturulan kare"
-
-msgid "Applied"
-msgstr "Uygulanan"
-
-msgid "Not verified"
-msgstr "Doğrulanmadı"
 
 msgid "Model"
 msgstr "Model"
@@ -1568,8 +1971,8 @@ msgstr "XeSS tanılaması"
 msgid "DLSS presets"
 msgstr "DLSS preset'leri"
 
-msgid "Frame generation is set in OptiScaler's menu. This menu offers the DLSS presets and DLSS 5."
-msgstr "Kare oluşturma OptiScaler menüsünden ayarlanır. Bu menü DLSS preset'lerini ve DLSS 5'i sunar."
+msgid "Frame generation is set in OptiScaler's menu."
+msgstr "Kare oluşturma OptiScaler menüsünden ayarlanır."
 
 msgid "DLSS 5"
 msgstr "DLSS 5"
@@ -1579,9 +1982,6 @@ msgstr "Karakter maskesi"
 
 msgid "Present does not run from OptiScaler's menu. Choose Auto, Before upscaling or After upscaling."
 msgstr "Sunum OptiScaler menüsünden çalışmaz. Otomatik, Ölçeklemeden önce veya Ölçeklemeden sonra seçeneklerinden birini seçin."
-
-msgid "XeFG"
-msgstr "XeFG"
 
 msgid "CUDA port"
 msgstr "CUDA portu"
@@ -1594,9 +1994,6 @@ msgstr "XMX portu"
 
 msgid "on the shader cores"
 msgstr "shader çekirdeklerinde"
-
-msgid "No generated frames"
-msgstr "Üretilen kare yok"
 
 msgid "the provider is failing; see the RTXMFG log"
 msgstr "sağlayıcı başarısız oluyor; RTXMFG günlüğüne bakın"
@@ -1764,8 +2161,23 @@ msgstr ""
 "\"Oyuna göre\" modu oyunun kendi kare oluşturma ayarını kullanır.\n"
 "\"Dinamik\" modu kare oluşturmayı bir hedef kare hızına göre ayarlar; kesin bir FPS sınırı koymaz."
 
+msgid "The most frames Dynamic may generate, like the NVIDIA app's Dynamic MFG limit on RTX 50. Changes apply at once."
+msgstr "Dinamik'in üretebileceği en fazla kare sayısı; RTX 50'de NVIDIA App'in Dynamic MFG sınırı gibi. Değişiklikler hemen uygulanır."
+
+msgid "DLSS-G did not load its plug-in during device setup. Frame generation is off for this session."
+msgstr "Aygıt kurulurken DLSS-G eklentisi yüklenmedi. Kare oluşturma bu oturumda kapalı."
+
+msgid "DLSS-G buffer capacity could not be verified. Frame generation is off for this session."
+msgstr "DLSS-G arabellek kapasitesi doğrulanamadı. Kare oluşturma bu oturumda kapalı."
+
+msgid "No DLSS-G provider was ready at startup. Frame generation is off for this session."
+msgstr "Başlangıçta hiçbir DLSS-G sağlayıcısı hazır değildi. Kare oluşturma bu oturumda kapalı."
+
 msgid "DLSS frame generation could not start on this GPU, so it stays off for this session. Restart the game to try again."
 msgstr "DLSS kare oluşturma bu GPU'da başlatılamadı, bu yüzden bu oturum boyunca kapalı kalacak. Yeniden denemek için oyunu yeniden başlatın."
+
+msgid "The active DLSS-G provider lacks verified multi-frame support. Frame generation is limited to 2x."
+msgstr "Etkin DLSS-G sağlayıcısının çoklu kare desteği doğrulanmadı. Kare oluşturma 2x ile sınırlı."
 
 msgid "Frame generation stays under the game's control. This wrapper has no verified MFG override support."
 msgstr "Kare oluşturma oyunun kontrolünde kalır. Bu wrapper'ın doğrulanmış MFG override desteği yok."
@@ -1791,11 +2203,20 @@ msgstr "Dinamik seçimi kaydedildi; runtime desteği bekleniyor."
 msgid "Saved MFG request: %dx (unavailable in this session)"
 msgstr "Kayıtlı MFG isteği: %dx (bu oturumda kullanılamıyor)"
 
+msgid "The new Dynamic limit could not be applied while the game runs. Restart the game to apply it; until then Dynamic stays up to %ux."
+msgstr "Yeni Dinamik sınırı oyun çalışırken uygulanamadı. Uygulamak için oyunu yeniden başlatın; o zamana kadar Dinamik en fazla %ux olarak kalır."
+
 msgid "Request accepted, but the configuration was not saved."
 msgstr "İstek kabul edildi, ancak yapılandırma kaydedilmedi."
 
-msgid "The selection could not be applied or saved."
-msgstr "Seçim uygulanamadı veya kaydedilemedi."
+msgid "%.1f real, %.1f DLSS"
+msgstr "%.1f gerçek, %.1f DLSS"
+
+msgid "%.1f real, DLSS unavailable"
+msgstr "%.1f gerçek, DLSS kullanılamıyor"
+
+msgid "DLSS FG off"
+msgstr "DLSS FG kapalı"
 
 msgid "game intent: unknown"
 msgstr "oyunun isteği: bilinmiyor"
@@ -1811,6 +2232,9 @@ msgstr "FG durumu"
 
 msgid "Requested"
 msgstr "İstenen"
+
+msgid "up to %ux"
+msgstr "en fazla %ux"
 
 msgid "NVIDIA list unavailable"
 msgstr "NVIDIA listesi kullanılamıyor"
@@ -1858,15 +2282,6 @@ msgstr "uygulanan: ekran yenileme hızı"
 msgid "applied: %.2f FPS"
 msgstr "uygulanan: %.2f FPS"
 
-msgid "%.1f real, %.1f DLSS"
-msgstr "%.1f gerçek, %.1f DLSS"
-
-msgid "%.1f real, DLSS unavailable"
-msgstr "%.1f gerçek, DLSS kullanılamıyor"
-
-msgid "DLSS FG off"
-msgstr "DLSS FG kapalı"
-
 msgid "Latency unavailable"
 msgstr "Gecikme kullanılamıyor"
 
@@ -1896,9 +2311,6 @@ msgstr "Gerçek %.0f | DLSS %.0f"
 
 msgid "Real %.0f | DLSS --"
 msgstr "Gerçek %.0f | DLSS --"
-
-msgid "Dynamic (unavailable)"
-msgstr "Dinamik (kullanılamıyor)"
 
 msgid "Dynamic (checking...)"
 msgstr "Dinamik (denetleniyor...)"

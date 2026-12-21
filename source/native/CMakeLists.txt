@@ -80,6 +80,7 @@ set(MFG_UNLOCK_CORE_SOURCES
     nvidia_mfg_policy.cpp
     temporal_interval_trace.cpp
     fault_capture.cpp
+    scene_feed/camera_only_motion.cpp
 )
 
 option(MFG_UNLOCK_BUILD_SINGLE_MODULE "Build integrated backend and ImGui UI" ON)
@@ -284,14 +285,24 @@ if(MFG_UNLOCK_BUILD_SINGLE_MODULE)
     set(MFG_SINGLE_CORE_SOURCES ${MFG_UNLOCK_CORE_SOURCES})
     add_library(MfgSingleObjects OBJECT ${MFG_SINGLE_CORE_SOURCES}
         single_module.cpp session_diagnostics.cpp single_overlay.cpp overlay_application_imports.cpp overlay_platform.cpp caller_scoped_import.cpp
-        overlay_dx12.cpp overlay_dx11.cpp overlay_dxgi_proxy.cpp overlay_back_buffers.cpp overlay_adapter_parent.cpp gpu_name_override.cpp overlay_vulkan.cpp overlay_install.cpp reshade_frontend.cpp
+        fromsoft_fps.cpp
+        overlay_dx12.cpp overlay_dx11.cpp overlay_dxgi_proxy.cpp scene_feed/census_d3d11.cpp scene_feed/census_d3d12.cpp
+        scene_feed/live.cpp scene_feed/live_d3d12.cpp scene_feed/live_d3d11.cpp scene_feed/live_compose.cpp scene_feed/live_bridge.cpp scene_feed/seat_dlssg.cpp scene_feed/live_opti.cpp
+        scene_feed/layer_view.cpp scene_feed/opti_ngx.cpp
+        scene_feed/unity_screen.cpp scene_feed/unreal_cvars.cpp scene_feed/fromsoft_screen.cpp scene_feed/ue3_screen.cpp scene_feed/discovery.cpp
+        game_inputs/game_inputs.cpp game_inputs/game_inputs_fg.cpp
+        overlay_back_buffers.cpp overlay_adapter_parent.cpp gpu_name_override.cpp overlay_vulkan.cpp overlay_install.cpp reshade_frontend.cpp
         localization.cpp
+        menu_input_gate.cpp
         witcher_dots/geometry.cpp witcher_dots/shader_ir.cpp witcher_dots/shader_cache.cpp
         witcher_dots/game_profile.cpp witcher_dots/game_discovery.cpp
         witcher_dots/gpu_runtime.cpp witcher_dots/witcher_dots.cpp
         rtx_hair/lss_ir.cpp rtx_hair/lss_dxil.cpp rtx_hair/dots_builder.cpp rtx_hair/instance_patch.cpp rtx_hair/universal_hair.cpp
         ${MFG_XESS_SOURCES} ${MFG_EMBEDDED_PAYLOAD_SOURCES}
         "${MFG_GENERATED}/proxy_generated/renamable_exports.asm")
+    include(scene_feed/shaders.cmake)
+    scenefeed_use_shaders(MfgSingleObjects)
+    include(scene_feed/unity/managed.cmake)
     target_compile_features(MfgSingleObjects PRIVATE cxx_std_20)
     target_compile_options(MfgSingleObjects PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
     target_compile_options(MfgSingleObjects PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:/Zi>)

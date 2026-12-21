@@ -68,6 +68,7 @@ enum class Failure : uint32_t
     eMidpointNotReady = 13,
     eWrapperChangedAfterCreate = 14,
     eAwaitingOptionsRequest = 15,
+    eCountGateUnavailable = 16,
 };
 
 struct Identity
@@ -252,6 +253,7 @@ struct Readiness
     bool adapterVerified = false;
     bool midpointReadyAtCreate = false;
     bool awaitingOptionsRequest = false;
+    bool countGateUnavailable = false;
 };
 
 constexpr Failure EvaluateReadiness(const Readiness& state) noexcept
@@ -279,7 +281,7 @@ constexpr Failure EvaluateReadiness(const Readiness& state) noexcept
     if (!state.adapterVerified)
         return Failure::eAdapterNotVerified;
     if (!state.midpointReadyAtCreate)
-        return Failure::eMidpointNotReady;
+        return state.countGateUnavailable ? Failure::eCountGateUnavailable : Failure::eMidpointNotReady;
     return Failure::eNone;
 }
 
@@ -301,6 +303,7 @@ constexpr const char* FailureName(Failure failure) noexcept
     case Failure::eProviderEvaluateNotCovered: return "provider Evaluate not covered";
     case Failure::eAdapterNotVerified: return "adapter not verified";
     case Failure::eMidpointNotReady: return "midpoint not ready at first Create";
+    case Failure::eCountGateUnavailable: return "active DLSS-G provider lacks verified MFG support (2x limit)";
     case Failure::eWrapperChangedAfterCreate: return "wrapper changed before release";
     case Failure::eAwaitingOptionsRequest: return "awaiting first game FG options request";
     default: return "unknown";

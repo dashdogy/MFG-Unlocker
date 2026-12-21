@@ -87,7 +87,7 @@ int wmain()
     DWORD ignored = 0;
     passed &= Check(GetFileVersionInfoSizeW(proxyPath.c_str(), &ignored) != 0, "static version import forwards to Windows");
 
-    const auto statusPath = proxyPath.parent_path() / L"RTXMFG-Universal.status.json";
+    const auto statusPath = proxyPath.parent_path() / L"MFG-Unlocker" / L"RTXMFG-Universal.status.json";
     const std::string key = "\"mainResolverDiscoveryInstalled\":";
     std::string statusText;
     for (int attempt = 0; attempt < 150 && statusText.find(key) == std::string::npos; ++attempt)

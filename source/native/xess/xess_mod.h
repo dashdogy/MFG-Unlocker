@@ -1,4 +1,5 @@
 #pragma once
+#include "host_activity.h"
 #include <Windows.h>
 #include <array>
 #include <cstdint>
@@ -11,7 +12,7 @@ struct ID3D12Device;
 namespace xess_mod
 {
 std::span<const unsigned char> TensorCoreFatbin();
-void InstallProviderTensorCores(HMODULE provider, ID3D12Device* device) noexcept;
+bool InstallProviderTensorCores(HMODULE provider, ID3D12Device* device) noexcept;
 struct Snapshot
 {
     bool importsInstalled = false;
@@ -41,7 +42,8 @@ struct Snapshot
     uint64_t resourceCalls = 0;
     uint64_t constantsCalls = 0;
     uint64_t lastStateTick = 0;
-    // Untracked XeSS-FG contexts: Intel GPUs, an unprofiled pair, or OptiScaler's own.
+    xess_host::Activity host{};
+    // Untracked XeSS-FG contexts on Intel GPUs or an unprofiled pair.
     // Kept so the menu can tell the game is using XeSS-FG even without MFG.
     bool nativeEnabled = false;
     uint64_t nativeActivityTick = 0;
@@ -94,6 +96,10 @@ struct HostCallScope
 // reason = the attach's refusal (a literal) when not.
 bool HostOutputAttached(const void* handle, const char** reason) noexcept;
 bool HostOwnedHandle(const void* handle, bool fg) noexcept;
+bool StandaloneHostCall() noexcept;
+xess_host::Ticket BeginHostObservation(const void* handle, xess_host::Operation op, uint32_t argument) noexcept;
+void FinishHostObservation(const void* handle, xess_host::Ticket call, uint32_t argument,
+    int32_t result, xess_host::Sample sample) noexcept;
 // RTXMFG's own Vulkan host (xess/vulkan/vk_host.cpp) loads libxess_fg/libxell itself and drives XeFG on the xvk
 // D3D12-on-Vulkan layer. Adopting its pair activates the SDK route on exactly those modules (no OptiScaler needed);
 // calls the host makes inside a VulkanHostCallScope then take the OptiScaler host path (port, unlock, pacing owner).
@@ -101,7 +107,9 @@ bool HostOwnedHandle(const void* handle, bool fg) noexcept;
 bool AdoptVulkanHostPair(HMODULE fg, HMODULE ll) noexcept;
 // vkprov.1: the XeMFG DLSS-G provider's device (an xvk recorded device). Applies the Vulkan host's frame-count unlock
 // and ported model to the active pair and returns its libxess_fg, or null with `reason`.
-HMODULE PrepareProvider(ID3D12Device* device, std::string& reason) noexcept;
+// Only the verified xvk recording path supplies a nonzero Intel PCI device ID.
+HMODULE PrepareProvider(ID3D12Device* device, HMODULE expectedFg, std::string& reason,
+    uint32_t recordedIntelDevice = 0) noexcept;
 // pluginprov.2: the network the route published on the pair the providers drive: "port" (our port of Intel's MFG
 // model), "2x" (XeFG's own 2x network) or "stock". For the providers' logs.
 const char* ProviderModelName() noexcept;

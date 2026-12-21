@@ -1,5 +1,6 @@
 #include "dlss5.h"
 #include "dlss5_auto.h"
+#include "dlss5_other_mod.h"
 #include "dlss5_settings.h"
 #include "frame_gen_target.h"
 #include "overlay_native.h"
@@ -1358,6 +1359,32 @@ void Slots(){
  BeforeRelease(kOptiScalerRoute,handle(20));CHECK(!Owns(kOptiScalerRoute,handle(20)));
  AfterRelease(kOptiScalerRoute,handle(20),NVSDK_NGX_Result_Success);CHECK(!Owns(kOptiScalerRoute,handle(20)));
 }
+// dlss5import.2: while another DLSS 5 mod runs DLSS 5, ours passes through as with Off (no Present stage, no HUD-less
+// block, a new revision), whether or not it is on; the status names the mod. A feature another caller created keeps it
+// so for the process. No device: the settings, the revision and the status only.
+void OtherMod(){
+ using namespace dlss5;
+ Settings present{};present.enabled=true;present.stage=static_cast<uint32_t>(Stage::ePresent);Configure(present);
+ uint64_t before=0,revision=0;
+ CHECK(shared::Wanted(before).enabled&&PresentStageSelected()&&Read().otherMod==0);
+ SetOtherMod(static_cast<uint32_t>(other_mod::Mod::eRenoDxDlss));
+ CHECK(!shared::Wanted(revision).enabled&&revision>before&&!PresentStageSelected()&&!BlockHudless());
+ Snapshot view=Read();
+ CHECK(view.state==State::eOtherMod&&view.otherMod==1&&view.requested.enabled&&view.gpuMs<0.0f&&view.budgetMs==0.0f);
+ // Ours off: Off, and still the mod.
+ Configure(Settings{});view=Read();CHECK(view.state==State::eOff&&view.otherMod==1);
+ // An unknown value is none; the mod's DLSS 5 turned off brings ours back.
+ Configure(present);SetOtherMod(99);
+ CHECK(Read().otherMod==0&&shared::Wanted(revision).enabled&&PresentStageSelected());
+ SetOtherMod(static_cast<uint32_t>(other_mod::Mod::eOptiScalerNr));CHECK(Read().otherMod==3&&!PresentStageSelected());
+ SetOtherMod(0);view=Read();CHECK(view.otherMod==0&&view.state!=State::eOtherMod&&PresentStageSelected());
+ const size_t logged=logs.size();SetOtherMod(0);CHECK(logs.size()==logged);
+ // NGX's feature created by another caller: passed through for the rest of the process, whatever the worker finds.
+ ForeignCreated();view=Read();
+ CHECK(view.otherMod==static_cast<uint32_t>(other_mod::Mod::eFeature)&&view.state==State::eOtherMod);
+ CHECK(!shared::Wanted(revision).enabled&&!PresentStageSelected());
+ SetOtherMod(0);CHECK(Read().otherMod==static_cast<uint32_t>(other_mod::Mod::eFeature)&&!shared::Wanted(revision).enabled);
+}
 int main(int argc,char**argv){
  dlss5::SetLogCallback(&Capture);
  Policies();const std::string mode=argc>1?argv[1]:"";
@@ -1371,6 +1398,7 @@ int main(int argc,char**argv){
  else if(mode=="hdr-bridge")HdrBridge();
  else if(mode=="d3d11-out-of-date")D3D11OutOfDate();
  else if(mode=="d3d11-stage")D3D11Stage();
+ else if(mode=="other-mod")OtherMod();
  else Runtime(mode);
  std::printf("DLSS5 checks=%u PASS\n",checks);
 }

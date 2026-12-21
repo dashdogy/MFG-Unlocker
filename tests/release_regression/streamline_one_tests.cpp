@@ -39,7 +39,7 @@ bool LogHas(const char* text) {
     std::error_code error;
     std::string wide;
     for (const char* at = text; *at; ++at) { wide.push_back(*at); wide.push_back('\0'); }
-    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::current_path(), error)) {
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::current_path() / L"MFG-Unlocker", error)) {
         const std::wstring name = entry.path().filename().wstring();
         if (name.rfind(L"RTXMFG-", 0) != 0 || entry.path().extension() != L".log") continue;
         // The candidate keeps the log open for writing: read it shared.
@@ -64,7 +64,7 @@ int wmain(int argc, wchar_t** argv) {
     // Wait for the candidate's hook on this executable's GetProcAddress, the route a game's lookups take.
     bool ready = false;
     for (unsigned i = 0; i < 200 && !ready; ++i) {
-        std::ifstream file("RTXMFG-Universal.status.json");
+        std::ifstream file("MFG-Unlocker\\RTXMFG-Universal.status.json");
         const std::string status{std::istreambuf_iterator<char>(file), {}};
         file.close();
         ready = status.find("\"mainResolverDiscoveryInstalled\":true") != std::string::npos

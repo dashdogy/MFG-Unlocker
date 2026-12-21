@@ -3,7 +3,10 @@
 #include "overlay_build.h"
 #include "overlay_slots.h"
 #include "overlay_platform.h"
+#include "optiscaler_host.h"
 #include "xess/xess_mod.h"
+#include "scene_feed/census_common.h"
+#include "scene_feed/live.h"
 #include <intrin.h>
 #include <array>
 #include <atomic>
@@ -41,7 +44,9 @@ template<size_t I> __declspec(noinline) FARPROC WINAPI Resolve(HMODULE module,LP
         // Arm the renderer and use the same verified graphics gateways as
         // the main executable for exports which it resolves dynamically.
         ArmModule(module);
-        if (GraphicsEntry(name) && GetProcAddress(module,name)==result)
+        const bool device11=(!strcmp(name,"D3D11CreateDevice")||!strcmp(name,"D3D11CreateDeviceAndSwapChain"))
+            && scene_feed::live::OptiUpscaleOnly();
+        if ((GraphicsEntry(name)||device11) && GetProcAddress(module,name)==result)
             result=single_overlay::ResolveProc(module,name,result);
     }
     SetLastError(error);
@@ -117,7 +122,11 @@ bool Inspect(HMODULE module,size_t index,slots::Batch& batch,bool& graphics) noe
     return slots::VisitImports(module,[&](const char* name,void** slot) {
         void* value=protected_pointer::ReadPointer(reinterpret_cast<uintptr_t>(slot));
         if (!strcmp(name,"D3D12CreateDevice") && SystemExport(value,L"d3d12.dll",name)) graphics=true;
-        if (GraphicsEntry(name)) {
+        // A renderer can import the combined D3D11 creation function instead
+        // of resolving it dynamically. Only the opted-in route needs it here.
+        const bool device11=(!strcmp(name,"D3D11CreateDevice")||!strcmp(name,"D3D11CreateDeviceAndSwapChain"))
+            && optiscaler_host::Detected() && scene_feed::live::Config().optiUpscaleOnly;
+        if (GraphicsEntry(name)||device11) {
             if (const auto replacement=GraphicsReplacement(name,value)) {
                 graphics=true;
                 return batch.Add(module,slot,value,reinterpret_cast<void*>(replacement));
@@ -174,12 +183,44 @@ bool Dependencies(HMODULE module,std::array<HMODULE,64>& queue,size_t& count,Mod
             const auto rva=imports[i].Name;
             if (!rva) return true;
             if (rva>=size || !memchr(base+rva,0,(std::min)(size_t(512),size-rva))) return false;
-            const auto child=GetModuleHandleA(reinterpret_cast<const char*>(base+rva));
+            const char* const name=reinterpret_cast<const char*>(base+rva);
+            auto child=GetModuleHandleA(name);
+            // An import named with a folder ("Core/Activation64.dll", EA's OOA wrapper) is found by its file name.
+            if (!child) {
+                const char* leaf=name;
+                for (const char* at=name;*at;++at) if (*at=='/'||*at=='\\') leaf=at+1;
+                if (leaf!=name && *leaf) child=GetModuleHandleA(leaf);
+            }
             if (!child) continue;
             if (!LocalApplicationDll(child,paths)) continue;
             bool seen=false;
             for(size_t j=0;j<count;++j) seen|=queue[j]==child;
             if (!seen && count<queue.size()) queue[count++]=child;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return false;
+}
+// Whether the main executable's import directory names a module whose file name is `leaf` (with or without a folder
+// in front, as EA's OOA wrapper writes "Core/Activation64.dll").
+bool ExecutableImports(const char* leaf) noexcept {
+    __try {
+        const auto* base=reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr));
+        if (!base) return false;
+        const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic!=IMAGE_DOS_SIGNATURE || dos->e_lfanew<=0 || dos->e_lfanew>0x100000) return false;
+        const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
+        if (nt->Signature!=IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+        const size_t size=nt->OptionalHeader.SizeOfImage;
+        const auto dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (!dir.VirtualAddress || dir.VirtualAddress>=size || dir.Size>size-dir.VirtualAddress) return false;
+        const auto* imports=reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base+dir.VirtualAddress);
+        for(size_t i=0;i<dir.Size/sizeof(*imports);++i) {
+            const auto rva=imports[i].Name;
+            if (!rva) return false;
+            if (rva>=size || !memchr(base+rva,0,(std::min)(size_t(512),size-rva))) return false;
+            const char* name=reinterpret_cast<const char*>(base+rva);
+            for (const char* at=name;*at;++at) if (*at=='/'||*at=='\\') name=at+1;
+            if (!_stricmp(name,leaf)) return true;
         }
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
     return false;
@@ -207,6 +248,19 @@ void ArmModule(HMODULE module) noexcept {
     slots::Batch batch;
     bool graphics=false;
     const bool inspected=SafeInspect(module,index,batch,graphics);
+    // SceneFeed: Unity's player imports no graphics entry and resolves d3d11 and dxgi with GetProcAddress, so its
+    // resolver is the only way to its swap chain: for the census, and for the live feed (V1.8), whose DirectX 12
+    // bridge takes the chain at creation. EA's OOA wrapper is the same case one step further: the executable's only
+    // import is its activation module (Core/Activation64.dll), which decrypts the game and resolves the game's own
+    // imports, d3d11 and dxgi among them, through its GetProcAddress (STAR WARS Jedi: Fallen Order, 24 Nov: nothing of
+    // the game's DirectX reached the menu or the feed). Only the activation module the executable imports qualifies.
+    // With the census and the live feed both off, these and every other module stay as they were.
+    if (!graphics) {
+        const wchar_t* const leaf=wcsrchr(paths->module,L'\\');
+        const bool unity=leaf&&!_wcsicmp(leaf+1,L"UnityPlayer.dll");
+        const bool activation=leaf&&!_wcsicmp(leaf+1,L"Activation64.dll")&&ExecutableImports("Activation64.dll");
+        graphics=(unity||activation)&&(scene_feed::census::Enabled()||scene_feed::live::Config().enabled);
+    }
     if (!graphics) return; // A generic plugin's resolver is not eligible.
     if (!inspected) { Log(L"inspection-rejected",paths->module,batch); return; }
     if (!batch.count) return;

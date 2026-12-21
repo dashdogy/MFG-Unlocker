@@ -11,7 +11,10 @@
 #include "caller_scoped_import.h"
 #include "optiscaler_host.h"
 #include "witcher_dots/witcher_dots.h"
+#include "witcher_dots/device_handoff.h"
 #include "rtx_hair/universal_hair.h"
+#include "scene_feed/census_d3d12.h"
+#include "scene_feed/live.h"
 #include <d3d12.h>
 #include <d3d11.h>
 #include <intrin.h>
@@ -54,31 +57,117 @@ void LogFirstGatewayCall(const char* api,FARPROC original,void* caller) noexcept
         api,ownerLeaf,callerLeaf,static_cast<unsigned long long>(callerRva));
     single_module::Log(line);
 }
+// noslfactory.2: what a scoped factory relay's foreign handler decided about a call passed on by a detour stacked on
+// the entry (the Steam overlay in Elden Ring), logged once per gateway and verdict; a call left native as not the
+// game's own up to six times, naming the module above the detour's frame (noslfactory.3).
+void LogStackedCall(const char* api,caller_scoped_import::Stacked verdict,HMODULE forwarder,void* caller,
+    void* above,std::atomic<unsigned>& logged,std::atomic<unsigned>& notApplication) noexcept {
+    if (verdict==caller_scoped_import::Stacked::eNotApplication) {
+        if (notApplication.fetch_add(1,std::memory_order_acq_rel)>=6) return;
+    } else {
+        const unsigned bit=1u<<static_cast<unsigned>(verdict);
+        if (logged.fetch_or(bit,std::memory_order_acq_rel)&bit) return;
+    }
+    std::unique_ptr<wchar_t[]> storage(new(std::nothrow) wchar_t[2*32768+640]);
+    if (!storage) return;
+    wchar_t* path=storage.get();
+    wchar_t* abovePath=path+32768;
+    wchar_t* line=abovePath+32768;
+    const DWORD count=forwarder?GetModuleFileNameW(forwarder,path,32768):0;
+    if (!count||count>=32768) wcscpy_s(path,32768,L"(unnamed)");
+    const wchar_t* leaf=wcsrchr(path,L'\\'); leaf=leaf?leaf+1:path;
+    const auto rva=forwarder?static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(caller)-reinterpret_cast<uintptr_t>(forwarder)):0ull;
+    // The frame above the detour's: which module made the call.
+    wchar_t from[600]{};
+    if (verdict==caller_scoped_import::Stacked::eNotApplication) {
+        HMODULE aboveModule=nullptr;
+        if (above && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                static_cast<LPCWSTR>(above),&aboveModule) && aboveModule) {
+            const DWORD n=GetModuleFileNameW(aboveModule,abovePath,32768);
+            if (!n||n>=32768) wcscpy_s(abovePath,32768,L"(unnamed)");
+            const wchar_t* aboveLeaf=wcsrchr(abovePath,L'\\'); aboveLeaf=aboveLeaf?aboveLeaf+1:abovePath;
+            swprintf_s(from,L" from %s+0x%llX",aboveLeaf,static_cast<unsigned long long>(
+                reinterpret_cast<uintptr_t>(above)-reinterpret_cast<uintptr_t>(aboveModule)));
+        } else if (above) {
+            swprintf_s(from,L" from %p (no module)",above);
+        } else {
+            wcscpy_s(from,L" (the stack past the detour was not read)");
+        }
+    }
+    const wchar_t* what=verdict==caller_scoped_import::Stacked::eApplication
+        ?L"the game's call through a detour stacked on this relay is taken"
+        :verdict==caller_scoped_import::Stacked::eShapeUnknown
+        ?L"left native: the stacked detour has no unwind data"
+        :verdict==caller_scoped_import::Stacked::eNotApplication
+        ?L"left native: a stacked detour's call, not the game's own"
+        :L"left native: an ordinary foreign caller (no detour of it on the entry)";
+    swprintf_s(line,640,L"MFG_PROXY_UI factory relay api=%hs forwarder=%s+0x%llX: %s%s",api,leaf,rva,what,from);
+    single_module::Log(line);
+}
 template<class Tag,class Fn> struct Gateways {
     // Keep entry identity separate from a published trampoline. Repeated slInit
     // calls must reuse the same gateway after a scoped entry has been armed.
     inline static std::array<std::atomic<FARPROC>,16> originals{};
     inline static std::array<std::atomic<FARPROC>,16> trampolines{};
     inline static std::array<std::atomic<bool>,16> called{};
+    inline static std::array<std::atomic<unsigned>,16> stackedLogged{};
+    inline static std::array<std::atomic<unsigned>,16> notApplicationLogged{};
     template<size_t I> static FARPROC Original() noexcept {
         if (const auto trampoline=trampolines[I].load(std::memory_order_acquire)) return trampoline;
         return originals[I].load(std::memory_order_acquire);
     }
-    template<size_t I> static HRESULT WINAPI Factory(REFIID iid,void** output) {
+    template<size_t I> static HRESULT Call(REFIID iid,void** output,void* caller) {
         if (!called[I].exchange(true,std::memory_order_acq_rel))
-            LogFirstGatewayCall(Tag::name,originals[I].load(std::memory_order_acquire),_ReturnAddress());
+            LogFirstGatewayCall(Tag::name,originals[I].load(std::memory_order_acquire),caller);
         return proxy::FactoryCall(reinterpret_cast<proxy::FactoryFn>(Original<I>()),iid,output);
     }
-    template<size_t I> static HRESULT WINAPI Factory2(UINT flags,REFIID iid,void** output) {
+    template<size_t I> static HRESULT Call2(UINT flags,REFIID iid,void** output,void* caller) {
         if (!called[I].exchange(true,std::memory_order_acq_rel))
-            LogFirstGatewayCall(Tag::name,originals[I].load(std::memory_order_acquire),_ReturnAddress());
+            LogFirstGatewayCall(Tag::name,originals[I].load(std::memory_order_acquire),caller);
         return proxy::FactoryCall(reinterpret_cast<proxy::Factory2Fn>(Original<I>()),flags,iid,output);
+    }
+    template<size_t I> static HRESULT WINAPI Factory(REFIID iid,void** output) {
+        return Call<I>(iid,output,_ReturnAddress());
+    }
+    template<size_t I> static HRESULT WINAPI Factory2(UINT flags,REFIID iid,void** output) {
+        return Call2<I>(flags,iid,output,_ReturnAddress());
+    }
+    // noslfactory.2: a scoped relay's caller outside the executable. Only published with a trampoline (ForeignFor).
+    template<size_t I> static bool Forwarded(void* caller) noexcept {
+        HMODULE forwarder=nullptr;
+        void* above=nullptr;
+        const auto verdict=caller_scoped_import::StackedApplicationCall(
+            reinterpret_cast<void*>(originals[I].load(std::memory_order_acquire)),caller,forwarder,above);
+        LogStackedCall(Tag::name,verdict,forwarder,caller,above,stackedLogged[I],notApplicationLogged[I]);
+        return verdict==caller_scoped_import::Stacked::eApplication;
+    }
+    template<size_t I> static HRESULT WINAPI Foreign(REFIID iid,void** output) {
+        void* const caller=_ReturnAddress();
+        if (Forwarded<I>(caller)) return Call<I>(iid,output,caller);
+        return reinterpret_cast<proxy::FactoryFn>(trampolines[I].load(std::memory_order_acquire))(iid,output);
+    }
+    template<size_t I> static HRESULT WINAPI Foreign2(UINT flags,REFIID iid,void** output) {
+        void* const caller=_ReturnAddress();
+        if (Forwarded<I>(caller)) return Call2<I>(flags,iid,output,caller);
+        return reinterpret_cast<proxy::Factory2Fn>(trampolines[I].load(std::memory_order_acquire))(flags,iid,output);
     }
     template<size_t... I> static auto Entries(std::index_sequence<I...>) {
         if constexpr (std::is_same_v<Fn,proxy::Factory2Fn>) return std::array<FARPROC,sizeof...(I)>{reinterpret_cast<FARPROC>(&Factory2<I>)...};
         else return std::array<FARPROC,sizeof...(I)>{reinterpret_cast<FARPROC>(&Factory<I>)...};
     }
+    template<size_t... I> static auto ForeignEntries(std::index_sequence<I...>) {
+        if constexpr (std::is_same_v<Fn,proxy::Factory2Fn>) return std::array<void*,sizeof...(I)>{reinterpret_cast<void*>(&Foreign2<I>)...};
+        else return std::array<void*,sizeof...(I)>{reinterpret_cast<void*>(&Foreign<I>)...};
+    }
     inline static const auto entries=Entries(std::make_index_sequence<16>{});
+    inline static const auto foreignEntries=ForeignEntries(std::make_index_sequence<16>{});
+    // The foreign handler of the gateway bound to `target`, once its trampoline is published; null otherwise.
+    static void* ForeignFor(void* target) noexcept {
+        for (size_t i=0;i<originals.size();++i)
+            if (originals[i].load(std::memory_order_acquire)==reinterpret_cast<FARPROC>(target))
+                return trampolines[i].load(std::memory_order_acquire)?foreignEntries[i]:nullptr;
+        return nullptr;
+    }
     static bool PublishOriginal(void* target,void* trampoline) noexcept {
         if (!target||!trampoline) return false;
         for (size_t i=0;i<originals.size();++i) if (originals[i].load(std::memory_order_acquire)==reinterpret_cast<FARPROC>(target)) {
@@ -113,12 +202,18 @@ struct DeviceGateways {
             graphics_api::Note(graphics_api::kD3D12); // dx11menu.1: bookkeeping only
             witcher_dots::ObserveDevice(static_cast<IUnknown*>(*output),_ReturnAddress());
             rtx_hair::universal::ObserveDevice(static_cast<IUnknown*>(*output)); // rtxhair.1 (hairauto.1: on unless turned off)
+            scene_feed::census12::OnDevice(static_cast<IUnknown*>(*output)); // SceneFeed Step 0: off unless asked for
+            scene_feed::live::OnDeviceD3D12(static_cast<IUnknown*>(*output)); // V1.8: the live feed (scene_feed/live.h)
         }
         SetLastError(error);
         return result;
     }
     template<size_t... I> static auto Entries(std::index_sequence<I...>) {
         return std::array<DeviceFn,sizeof...(I)>{&Create<I>...};
+    }
+    static bool Owns(void* value) noexcept {
+        static const auto entries=Entries(std::make_index_sequence<8>{});
+        return std::find(entries.begin(),entries.end(),reinterpret_cast<DeviceFn>(value))!=entries.end();
     }
     static FARPROC Bind(FARPROC entry) noexcept {
         static const auto entries=Entries(std::make_index_sequence<8>{});
@@ -190,8 +285,8 @@ LinkedApis ScanLinkedApis(HMODULE image) noexcept {
     }
     return linked;
 }
-bool D3D11MenuWanted() noexcept {
-    return single_module::OverlayAllowed()&&!optiscaler_host::Detected();
+bool D3D11ProxyWanted() noexcept {
+    return optiscaler_host::Detected()?scene_feed::live::OptiUpscaleOnly():single_module::OverlayAllowed();
 }
 struct D3D11Gateways {
     inline static std::array<std::atomic<PFN_D3D11_CREATE_DEVICE>,8> devices{};
@@ -204,7 +299,7 @@ struct D3D11Gateways {
         const DWORD error=GetLastError();
         if(SUCCEEDED(result)&&device&&*device) {
             graphics_api::Note(graphics_api::kD3D11);
-            if(D3D11MenuWanted())adapter_parent::ObserveD3D11(*device);
+            if(D3D11ProxyWanted())adapter_parent::ObserveD3D11(*device);
         }
         SetLastError(error);
         return result;
@@ -213,7 +308,7 @@ struct D3D11Gateways {
         HMODULE software,UINT flags,const D3D_FEATURE_LEVEL* levels,UINT count,UINT sdk,const DXGI_SWAP_CHAIN_DESC* desc,
         IDXGISwapChain** chain,ID3D11Device** device,D3D_FEATURE_LEVEL* level,ID3D11DeviceContext** context) {
         const auto original=chains[I].load(std::memory_order_acquire);
-        if(!D3D11MenuWanted())return original(adapter,type,software,flags,levels,count,sdk,desc,chain,device,level,context);
+        if(!D3D11ProxyWanted())return original(adapter,type,software,flags,levels,count,sdk,desc,chain,device,level,context);
         const auto result=proxy::D3D11ChainCall(original,_ReturnAddress(),adapter,type,software,flags,levels,count,sdk,
             desc,chain,device,level,context);
         const DWORD error=GetLastError();
@@ -250,6 +345,13 @@ bool PublishFactoryOriginal(const char* name,void* target,void* trampoline) noex
     if (!strcmp(name,"CreateDXGIFactory1")) return Gateways<Factory1,proxy::FactoryFn>::PublishOriginal(target,trampoline);
     if (!strcmp(name,"CreateDXGIFactory2")) return Gateways<Factory2,proxy::Factory2Fn>::PublishOriginal(target,trampoline);
     return false;
+}
+// noslfactory.2: the foreign handler for a scoped factory relay on `target` (null for anything else).
+void* FactoryForeign(const char* name,void* target) noexcept {
+    if (!strcmp(name,"CreateDXGIFactory")) return Gateways<Factory0,proxy::FactoryFn>::ForeignFor(target);
+    if (!strcmp(name,"CreateDXGIFactory1")) return Gateways<Factory1,proxy::FactoryFn>::ForeignFor(target);
+    if (!strcmp(name,"CreateDXGIFactory2")) return Gateways<Factory2,proxy::Factory2Fn>::ForeignFor(target);
+    return nullptr;
 }
 bool Eligible(HMODULE module,FARPROC original) noexcept {
     // Factory resolution may be called from small-stack engine workers too.
@@ -347,9 +449,12 @@ FARPROC ResolveProc(HMODULE module,LPCSTR name,FARPROC original) noexcept {
         if (!Eligible(module,original)||GetProcAddress(module,name)!=original) return original;
         return DeviceGateways::Bind(original);
     }
-    // OptiScaler mode: the device gateway above (Witcher DOTS) stays; factory,
-    // Vulkan and input routes exist only for RTXMFG's menu.
-    if (!single_module::OverlayAllowed()) {
+    // A plugin-only UI still needs the game's factory for standalone SR.
+    // Before OptiPluginInit only bind existing imports. Recheck at actual use.
+    const bool factory=!strcmp(name,"CreateDXGIFactory")||!strcmp(name,"CreateDXGIFactory1")||!strcmp(name,"CreateDXGIFactory2");
+    const bool sr=(factory||D3D11DeviceName(name)) && optiscaler_host::Detected()
+        && (native::InsideLoader() ? scene_feed::live::Config().optiUpscaleOnly : scene_feed::live::OptiUpscaleOnly());
+    if (!single_module::OverlayAllowed()&&!sr) {
 #if MFG_UNLOCK_OVERLAY_MENU_DRAW
         // vkprov.2: except the Vulkan instance and device lifecycle the XeMFG DLSS-G provider records into, while it
         // is installed (checked there); RTXMFG's menu stays off.
@@ -357,16 +462,21 @@ FARPROC ResolveProc(HMODULE module,LPCSTR name,FARPROC original) noexcept {
 #endif
         return original;
     }
-    if (!strcmp(name,"CreateDXGIFactory")||!strcmp(name,"CreateDXGIFactory1")||!strcmp(name,"CreateDXGIFactory2")) {
-        if (!Eligible(module,original)) return original;
+    if (factory) {
+        if (sr&&optiscaler_host::IsHostModule(module)) {
+            HMODULE pinned=nullptr;
+            if (GetProcAddress(module,name)!=original||!slots::ImageEntry(module,reinterpret_cast<void*>(original))
+                ||!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    reinterpret_cast<LPCWSTR>(original),&pinned)||pinned!=module) return original;
+        } else if (!Eligible(module,original)) return original;
         if (!strcmp(name,"CreateDXGIFactory")) return Gateways<Factory0,proxy::FactoryFn>::Bind(original);
         if (!strcmp(name,"CreateDXGIFactory1")) return Gateways<Factory1,proxy::FactoryFn>::Bind(original);
         return Gateways<Factory2,proxy::Factory2Fn>::Bind(original);
     }
-    // dx11menu.1: none beside OptiScaler, whose own swap chain wrappers serve a DirectX 11 game, and none in a D3D12
-    // or Vulkan application (graphics_api), which keeps its D3D11 entries untouched.
+    // D3D12 and Vulkan applications keep their D3D11 entries untouched.
+    // Beside OptiScaler only standalone upscaling needs the D3D11 gateway.
     if (D3D11DeviceName(name)) {
-        if (optiscaler_host::Detected()||!graphics_api::D3D11Application()||!EligibleD3D11(module,name,original))
+        if ((optiscaler_host::Detected()&&!sr)||!graphics_api::D3D11Application()||!EligibleD3D11(module,name,original))
             return original;
         return D3D11Gateways::Bind(name,original);
     }
@@ -395,15 +505,102 @@ bool WrapUpgradedInterface(void** output) noexcept {
     return proxy::WrapUpgraded(output);
 #endif
 }
-void ArmFactoryGateway() noexcept {
-    static std::atomic_flag publishing=ATOMIC_FLAG_INIT;
-    if(publishing.test_and_set(std::memory_order_acquire))return;
-    struct ReleasePublication {std::atomic_flag& value;~ReleasePublication(){value.clear(std::memory_order_release);}} release{publishing};
+namespace {
+// noslfactory.1 (Elden Ring). Under the loader lock the factory imports in non-image slots wait for the public-entry
+// relays, which need MinHook outside the loader (eldenring.exe and MSFS 2024 keep their imports four bytes off an
+// eight-byte boundary). slInit was their only later boundary, and a game without Streamline never calls it: no
+// factory proxy, no menu and no SceneFeed seat. Now the first boundary outside the loader takes them, the
+// executable's own GetProcAddress call or the patch worker's start. A game whose own Streamline is loaded or sits
+// beside the executable keeps slInit, as before.
+enum class Deferred : unsigned { eNone, ePending, eRunning, eDone };
+std::atomic<Deferred> gDeferred{Deferred::eNone};
+// noslfactory.3: set when the retry armed them (no Streamline), read by DeferredFactoryRouteArmed.
+std::atomic<bool> gDeferredArmed{false};
+// One publication at a time. Outside the loader a second caller waits for it, so slInit's caller and the
+// executable's resolver call return with every factory route armed. Under the loader it returns at once, as before,
+// and so does a nested call on the publishing thread.
+SRWLOCK gPublicationLock=SRWLOCK_INIT;
+std::atomic<DWORD> gPublisher{0};
+struct Publication {
+    bool entered=false;
+    Publication() noexcept {
+        const DWORD self=GetCurrentThreadId();
+        if (gPublisher.load(std::memory_order_acquire)==self) return;
+        if (native::InsideLoader()) { if (!TryAcquireSRWLockExclusive(&gPublicationLock)) return; }
+        else AcquireSRWLockExclusive(&gPublicationLock);
+        gPublisher.store(self,std::memory_order_release);
+        entered=true;
+    }
+    ~Publication() {
+        if (!entered) return;
+        gPublisher.store(0,std::memory_order_release);
+        ReleaseSRWLockExclusive(&gPublicationLock);
+    }
+    Publication(const Publication&)=delete;
+    Publication& operator=(const Publication&)=delete;
+};
+// The game's own Streamline: loaded, or sl.interposer.dll beside the executable (MSFS 2024 keeps it there and loads
+// it itself). Unknown counts as present, which keeps the existing boundary.
+bool GameStreamlinePresent() noexcept {
+    if (GetModuleHandleW(L"sl.interposer.dll")) return true;
+    std::unique_ptr<wchar_t[]> path(new(std::nothrow) wchar_t[32768]);
+    if (!path) return true;
+    const DWORD count=GetModuleFileNameW(nullptr,path.get(),32768);
+    if (!count||count>=32768) return true;
+    wchar_t* slash=wcsrchr(path.get(),L'\\');
+    if (!slash||wcscpy_s(slash+1,32768-static_cast<size_t>(slash+1-path.get()),L"sl.interposer.dll")) return true;
+    return GetFileAttributesW(path.get())!=INVALID_FILE_ATTRIBUTES;
+}
+namespace handoff = witcher_dots::handoff;
+handoff::Once gWitcherHandoff;
+
+// CWSO and other early ASIs can already own the import. Observe it only:
+// the loader's symbol describes the original API, not the current target.
+handoff::Sample WitcherDeviceImport(HMODULE game) noexcept {
+    using handoff::Route;
+    handoff::Sample sample{};
+    const bool scanned=slots::VisitImports<true>(game,[&](const char* library,const char* name,void** slot) {
+        if (strcmp(name,"D3D12CreateDevice")) return true;
+        if (sample.route!=Route::Missing) { sample={Route::Ambiguous}; return true; }
+        sample.route=Route::Invalid;
+        if (_stricmp(library,"d3d12.dll")||!slots::ImageSlot(game,slot)) return true;
+        void* target=protected_pointer::ReadPointer(reinterpret_cast<uintptr_t>(slot));
+        HMODULE owner=nullptr;
+        if (!target||!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(target),&owner)||!slots::ImageEntry(owner,target)) return true;
+        sample.slot=reinterpret_cast<uintptr_t>(slot);
+        sample.target=reinterpret_cast<uintptr_t>(target);
+        sample.owner=reinterpret_cast<uintptr_t>(owner);
+        if (DeviceGateways::Owns(target)) sample.route=Route::Gateway;
+        else if (owner!=game&&owner!=single_module::Self()) sample.route=Route::Foreign;
+        return true;
+    });
+    return scanned?sample:handoff::Sample{Route::Invalid};
+}
+void CheckWitcherImport(const void* caller) noexcept {
+    if (!single_module::OwnsBackend()||native::InsideLoader()||!witcher_dots::GameProcess()) return;
+    HMODULE game=GetModuleHandleW(nullptr);
+    if (!slots::ImageEntry(game,const_cast<void*>(caller))) return;
+    const auto sample=WitcherDeviceImport(game);
+    if (!gWitcherHandoff.Arm(sample)) return;
+    wchar_t path[512]{},line[768]{};
+    const auto size=sample.owner?GetModuleFileNameW(reinterpret_cast<HMODULE>(sample.owner),path,_countof(path)):0;
+    const auto leaf=wcsrchr(path,L'\\');
+    swprintf_s(line,L"RTX_HAIR Witcher device import owner=%s gateway=%u reason=%s slDeviceFallback=%u",
+        size&&size<_countof(path)?(leaf?leaf+1:path):L"unknown",
+        unsigned(sample.route==handoff::Route::Gateway),handoff::Reason(sample.route),unsigned(sample.Candidate()));
+    single_module::Log(line);
+}
+void PublishFactoryGateway() noexcept {
     HMODULE executable=GetModuleHandleW(nullptr);
     slots::Batch batch;
     const bool loaderCallout=native::InsideLoader();
     const bool dotsDevice=witcher_dots::GameProcess();
     size_t deferred=0;
+    // noslfactory.2: the factory imports in this batch, for their relays' foreign handlers once published.
+    struct ScopedFactory { const char* name=nullptr; void* expected=nullptr; void* replacement=nullptr; };
+    std::array<ScopedFactory,8> factories{};
+    size_t factoryCount=0;
     // dx11menu.1: an executable linking D3D12 or Vulkan creation and no D3D11 creation gets no DirectX 11 menu.
     {
         const LinkedApis apis=ScanLinkedApis(executable);
@@ -429,7 +626,8 @@ void ArmFactoryGateway() noexcept {
         const bool factory=strcmp(name,"D3D12CreateDevice") && !D3D11DeviceName(name)
             && !(name[0]=='v' && name[1]=='k');
         // DllMain retains only aligned data publication. Public-entry fallback
-        // is retried synchronously at slInit, before application graphics calls.
+        // is retried synchronously at slInit, before application graphics calls,
+        // or in a game without Streamline at ArmDeferredFactoryImports' boundary.
         if (!slots::ImageSlot(executable,slot) && (loaderCallout || !factory)) {
             if (factory) ++deferred;
             return true;
@@ -442,26 +640,95 @@ void ArmFactoryGateway() noexcept {
                 swprintf_s(line,L"MFG_PROXY_UI graphics import refused symbol=%hs; other imports retained",name);
                 single_module::Log(line);
             }
+        } else if (factory && factoryCount<factories.size()) {
+            factories[factoryCount++]={name,value,reinterpret_cast<void*>(replacement)};
         }
         return true;
     });
-    if (!inspected||!batch.Publish()) single_module::Log(L"MFG_PROXY_UI application graphics import publication unavailable; dynamic gateways remain available");
+    const bool published=inspected&&batch.Publish();
+    if (!published) single_module::Log(L"MFG_PROXY_UI application graphics import publication unavailable; dynamic gateways remain available");
+    // noslfactory.2: a public-entry factory relay also takes the game's calls that reach it through a detour stacked
+    // on it later (when the game starts Steam, the Steam overlay follows dxgi's factory entries into these relays and
+    // detours them). Aligned slots publish no trampoline and get no handler.
+    size_t foreign=0;
+    if (published)
+        for (size_t i=0;i<factoryCount;++i)
+            if (void* handler=FactoryForeign(factories[i].name,factories[i].expected))
+                foreign+=caller_scoped_import::SetForeign(factories[i].expected,factories[i].replacement,handler)?1:0;
+    static std::atomic<bool> foreignLogged{false};
+    if (foreign && !foreignLogged.exchange(true,std::memory_order_acq_rel)) {
+        wchar_t line[200]{};
+        swprintf_s(line,L"MFG_PROXY_UI factory relays=%zu also take the game's calls passed on by a detour stacked on"
+            L" them later",foreign);
+        single_module::Log(line);
+    }
     wchar_t line[160]{};
     swprintf_s(line,L"MFG_PROXY_UI armed mainGraphicsImports=%zu graphicsProbes=0 nativeTableWrites=0",batch.published);
     single_module::Log(line);
-    if (deferred) single_module::Log(L"MFG_PROXY_UI unaligned graphics imports deferred to the pre-slInit boundary");
+    if (deferred) {
+        single_module::Log(L"MFG_PROXY_UI unaligned graphics imports deferred to the first boundary outside the loader"
+            L" (the executable's GetProcAddress, the worker's start, or slInit when the game has Streamline)");
+        Deferred none=Deferred::eNone;
+        gDeferred.compare_exchange_strong(none,Deferred::ePending,std::memory_order_acq_rel);
+    }
     // Entry relays need MinHook; never from a loader callout (DllMain).
     if (!loaderCallout) ArmInterposerFactories();
     application_imports::ArmStartupDependencies();
 }
+}
+void ArmFactoryGateway() noexcept {
+    Publication publication;
+    if (!publication.entered) return;
+    PublishFactoryGateway();
+}
+void ArmDeferredFactoryImports(const wchar_t* boundary) noexcept {
+    const Deferred state=gDeferred.load(std::memory_order_acquire);
+    if ((state!=Deferred::ePending&&state!=Deferred::eRunning)||native::InsideLoader()) return;
+    // Waits while another boundary publishes, so this caller too returns with the routes armed.
+    Publication publication;
+    if (!publication.entered) return;
+    Deferred pending=Deferred::ePending;
+    if (!gDeferred.compare_exchange_strong(pending,Deferred::eRunning,std::memory_order_acq_rel)) return;
+    struct Done {~Done(){gDeferred.store(Deferred::eDone,std::memory_order_release);}} done;
+    wchar_t line[256]{};
+    if (GameStreamlinePresent()) {
+        swprintf_s(line,L"MFG_PROXY_UI deferred factory imports stay with slInit: the game's Streamline is loaded or"
+            L" beside the executable (boundary=%s)",boundary?boundary:L"unknown");
+        single_module::Log(line);
+        return;
+    }
+    swprintf_s(line,L"MFG_PROXY_UI deferred factory imports armed outside the loader: no Streamline (boundary=%s)",
+        boundary?boundary:L"unknown");
+    single_module::Log(line);
+    gDeferredArmed.store(true,std::memory_order_release);
+    PublishFactoryGateway();
+}
+bool DeferredFactoryRouteArmed() noexcept {
+    return gDeferredArmed.load(std::memory_order_acquire);
+}
 void InstallKnownModules() noexcept {
     if (single_module::OwnsBackend()) install::RequestInstall();
+}
+void AfterStreamlineDevice(const void* caller,void* device,bool accepted,bool verified) noexcept {
+    if (!gWitcherHandoff.Ready()||!device||!single_module::OwnsBackend()||native::InsideLoader()) return;
+    const HMODULE game=GetModuleHandleW(nullptr);
+    const bool renderer=slots::ImageEntry(game,const_cast<void*>(caller));
+    const auto result=gWitcherHandoff.Take(WitcherDeviceImport(game),renderer,accepted,verified);
+    if (result==handoff::Once::Result::Changed)
+        single_module::Log(L"RTX_HAIR Witcher slSetD3DDevice skipped: device import changed");
+    if (result!=handoff::Once::Result::Observe||!rtx_hair::universal::Requested()) return;
+    // This is the renderer's accepted D3D12 device before the first LSS
+    // query in #247. The normal native-device, adapter and DXR checks apply.
+    // Never synthesize a CreateDevice caller for profiled DOTS or late DRED.
+    single_module::Log(L"RTX_HAIR Witcher slSetD3DDevice handoff to universal hair");
+    rtx_hair::universal::ObserveDevice(static_cast<IUnknown*>(device));
 }
 void BeforeStreamlineInit(const void* caller) noexcept {
     // Existing early boundary: aligned application imports or caller-scoped
     // public DXGI entries. No graphics creation or native COM table mutation.
     ArmFactoryGateway();
 #if !MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
+    CheckWitcherImport(caller);
     // Dying Light 2 / The Beast: the renderer DLL (rd3d12_x64_rwdi.dll) imports
     // slInit and resolves the interposer's factory exports itself, before this
     // boundary, so no import or resolver gateway sees them. Scope the relays to

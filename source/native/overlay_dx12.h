@@ -11,8 +11,10 @@ struct Session;
 // above keeps DLSS 5 and the counters.
 Session* CreateSession(IDXGISwapChain*, IUnknown*, HMODULE provider = nullptr, bool output = false,
     bool streamlineBase = false) noexcept;
-// The chain beneath this one (Streamline's base) is our proxy of a streamlineBase session.
-bool AboveStreamlineBase(IUnknown* chain) noexcept;
+// An application Present above Streamline can contain a whole batch, even if
+// we could not attach to its native output. The menu can fall back to the game.
+enum class StreamlineLayer { None, Application, AboveOurBase };
+StreamlineLayer StreamlineLayerOf(IUnknown* chain) noexcept;
 // nvpresent.1: NVIDIA's driver present layer (Smooth Motion) under the chain; the DirectX 11 session accepts it too.
 bool NvPresentChain(IDXGISwapChain3*) noexcept;
 bool RetireSession(Session*) noexcept;
@@ -34,7 +36,7 @@ const char* AttachOutputSwapchain(IDXGISwapChain1** chain, IUnknown* queue, HWND
     IDXGISwapChain** keep) noexcept;
 bool RetireOutputSwapchain(IDXGISwapChain*, uint64_t generation) noexcept;
 void DestroySession(Session*) noexcept;
-bool BeginPresent(Session*, UINT flags, bool partial) noexcept;
+bool BeginPresent(Session*, UINT flags, bool partial, uint64_t& presentationOwner) noexcept;
 // The session presents the game's main output (largest area, foreground first).
 bool IsPrincipal(Session*) noexcept;
 // dx11menu.1: a D3D12 menu session is live (read only; the DirectX 11 menu yields to it).

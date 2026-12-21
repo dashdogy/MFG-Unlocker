@@ -42,6 +42,10 @@ MARKER_INPUT = (6, 13)  # legacy input sample, controller input sample
 MARKER_NAMES = {0: "simulation_start", 1: "simulation_end", 2: "render_submit_start", 3: "render_submit_end",
                 4: "present_start", 5: "present_end", 6: "input_sample", 7: "trigger_flash", 8: "pc_latency_ping",
                 13: "controller_input_sample", 22: "num_presents_in_batch"}
+# A marker's b column (latency_probe_ring.h Source). seatlatency.1: "seat" is SceneFeed's DLSS-G seat, which sets the
+# markers itself in a game with no Reflex of its own.
+SOURCE_PCL, SOURCE_REFLEX_LEGACY, SOURCE_SEAT = 1, 2, 3
+SOURCE_NAMES = {SOURCE_PCL: "pcl", SOURCE_REFLEX_LEGACY: "reflex_legacy", SOURCE_SEAT: "seat"}
 
 
 @dataclass
@@ -244,6 +248,68 @@ def take_mark(marks: deque[list], event: Event) -> int | None:
     return pick[2]
 
 
+class InputStarts:
+    """seatlatency.2: latency_monitor.h InputStart. The game window's pump each hand-over's frame took its input in,
+    from the pumps before it in the file (the probe writes a pump when it happens, a hand-over when its Present
+    returns): one per hand-over over the last 32 (32 +- 4); on the presenting thread the first after the previous
+    hand-over returned; on another (a game thread a frame ahead) the one before the newest before the Present began,
+    moved to the next pump when no newer than the previous frame's; never over a quarter second before."""
+    COUNTS, PUMPS = 32, 64
+
+    def __init__(self, frequency: int) -> None:
+        self.frequency = frequency
+        self.pumps: deque[tuple[int, int]] = deque(maxlen=self.PUMPS)
+        self.counts: deque[int] = deque(maxlen=self.COUNTS)
+        self.seen = 0
+        self.thread = 0
+        self.last_entry = self.last_return = self.last_pick = 0
+        self.rules = Counter()
+
+    def pump(self, event: Event) -> None:
+        self.pumps.append((event.qpc, event.thread))
+        self.thread = event.thread
+
+    def hand_over(self, event: Event) -> int | None:
+        entry, thread = event.qpc, self.thread
+        mine = [qpc for qpc, owner in self.pumps if owner == thread and qpc <= entry]
+        since = sum(1 for qpc in mine if qpc > self.last_entry)
+        ordered = sorted(mine)
+        newest = ordered[-1] if ordered else 0
+        second = ordered[-2] if len(ordered) > 1 else 0
+        counted, previous_return = self.last_entry != 0, self.last_return
+        self.last_entry, self.last_return = entry, event.a
+        if not counted or not thread:
+            return None
+        self.counts.append(min(since, 255))
+        self.seen += 1
+        if self.seen < self.COUNTS:
+            return None
+        total = sum(self.counts)
+        if total + self.COUNTS // 8 < self.COUNTS or total > self.COUNTS + self.COUNTS // 8:
+            self.rules["uneven"] += 1
+            return None
+
+        def first_after(after: int) -> int:
+            later = [qpc for qpc in mine if qpc > after]
+            return min(later) if later else 0
+        if thread == event.thread:
+            pick = first_after(previous_return) if previous_return else 0
+            if pick:
+                self.rules["same_thread"] += 1
+        else:
+            pick = second
+            if pick and pick <= self.last_pick:
+                pick = first_after(self.last_pick)
+                if pick:
+                    self.rules["bumped"] += 1
+            if pick:
+                self.rules["ahead"] += 1
+        if not pick or entry - pick > self.frequency // 4:
+            return None
+        self.last_pick = pick
+        return pick
+
+
 def analyze(probe: Probe, dlssg_lag: int = 0, allow_inferred: bool = False) -> tuple[dict, list[dict]]:
     frequency = probe.frequency
 
@@ -254,7 +320,9 @@ def analyze(probe: Probe, dlssg_lag: int = 0, allow_inferred: bool = False) -> t
     dropped = sum(e.a for e in probe.events if e.kind == "dropped")
     markers = [e for e in probe.events if e.kind == "marker"]
     marker_counts = Counter(MARKER_NAMES.get(e.sub, str(e.sub)) for e in markers)
+    marker_sources = Counter(SOURCE_NAMES.get(e.b, str(e.b)) for e in markers)
     sim_starts: dict[int, list[int]] = defaultdict(list)
+    sim_source: dict[int, int] = {}
     input_sample: dict[int, int] = {}
     for marker in markers:
         if marker.sub == MARKER_SIM_START:
@@ -262,6 +330,7 @@ def analyze(probe: Probe, dlssg_lag: int = 0, allow_inferred: bool = False) -> t
             starts = sim_starts[marker.a]
             if not starts or marker.qpc - starts[-1] > frequency:
                 starts.append(marker.qpc)
+                sim_source[marker.a] = marker.b
         elif marker.sub in MARKER_INPUT:
             input_sample.setdefault(marker.a, marker.qpc)
 
@@ -276,6 +345,8 @@ def analyze(probe: Probe, dlssg_lag: int = 0, allow_inferred: bool = False) -> t
     # game may already have set for later frames on another thread.
     marks: deque[list] = deque(maxlen=32)  # [qpc, thread, frame, taken]
     hand_overs: list[tuple[Event, int | None]] = []
+    inputs = InputStarts(frequency)
+    input_start: dict[int, int] = {}  # hand-over row index -> its frame's input pump (seatlatency.2)
     outputs: list[Output] = []
     stats_by_output: dict[int, Event] = {}
     pending_output: dict[int, Output] = {}
@@ -286,6 +357,11 @@ def analyze(probe: Probe, dlssg_lag: int = 0, allow_inferred: bool = False) -> t
             marks.append([event.qpc, event.thread, event.a, False])
         elif event.kind == "game_present" and not event.sub & ROLE_NESTED:
             hand_overs.append((event, take_mark(marks, event)))
+            pump = inputs.hand_over(event)
+            if pump is not None:
+                input_start[event.index] = pump
+        elif event.kind == "input_pump":
+            inputs.pump(event)
         elif event.kind == "xefg_output":
             xefg_label[event.thread] = event
         elif event.kind == "output_present":
@@ -333,6 +409,7 @@ def analyze(probe: Probe, dlssg_lag: int = 0, allow_inferred: bool = False) -> t
     frames: list[dict] = []
     latency_first, latency_real, game_part, fg_part, display_part, input_first = [], [], [], [], [], []
     missing = Counter()
+    start_sources = Counter()
     for position, (hand_over, frame) in enumerate(hand_overs):
         group = sorted(batches.get(position, []), key=lambda o: o.event.qpc)
         if not group:
@@ -342,6 +419,10 @@ def analyze(probe: Probe, dlssg_lag: int = 0, allow_inferred: bool = False) -> t
         if start is None:
             missing["no_simulation_start"] += 1
             continue
+        # seatlatency.2: the seat's marker gives way to the game's input pump for this frame.
+        started_at_input = hand_over.index in input_start and sim_source.get(frame) == SOURCE_SEAT
+        if started_at_input:
+            start = input_start[hand_over.index]
         first, last = group[0], group[-1]
         usable = (lambda o: o.flip is not None and (o.flip_exact or allow_inferred))
         if not usable(first):
@@ -357,7 +438,9 @@ def analyze(probe: Probe, dlssg_lag: int = 0, allow_inferred: bool = False) -> t
         if first.flip - start > frequency:
             missing["implausible_too_long"] += 1
             continue
+        start_sources["input_pump" if started_at_input else "marker"] += 1
         record = {"frame": frame, "outputs": len(group), "simulation_start_qpc": start,
+                  "start": "input_pump" if started_at_input else "marker",
                   "hand_over_qpc": hand_over.qpc, "first_output_qpc": first.event.qpc,
                   "first_flip_qpc": first.flip, "first_flip_exact": first.flip_exact,
                   "latency_first_ms": round(ms(first.flip - start), 4),
@@ -383,6 +466,9 @@ def analyze(probe: Probe, dlssg_lag: int = 0, allow_inferred: bool = False) -> t
     result = {
         "qpc_frequency": frequency, "pid": probe.pid, "events": dict(sorted(kinds.items())),
         "dropped_events": dropped, "markers": dict(sorted(marker_counts.items())),
+        "marker_sources": dict(sorted(marker_sources.items())),
+        "input_pumps": kinds.get("input_pump", 0), "input_rules": dict(sorted(inputs.rules.items())),
+        "frame_starts": dict(sorted(start_sources.items())),
         "hand_overs": len(hand_overs), "hand_overs_with_frame": sum(1 for _, f in hand_overs if f is not None),
         "outputs": dict(sorted(output_roles.items())),
         "flip_statistics": coverage,
@@ -474,7 +560,12 @@ def synthetic(route: str) -> str:
     """A deterministic probe file: 60 fps base, 4 outputs per batch, 240 Hz; output k's Present 4 ms after the
     hand-over plus k vblanks, its flip at the next vblank. route "dlssg": DLSS-G's presenter thread beneath Streamline;
     "xefg": XeFG's generated outputs on its presenter thread, the real one inside the game's Present; "cross" (latmon.4):
-    as dlssg, with the game's Present on a render thread, its row written after the next frame's markers."""
+    as dlssg, with the game's Present on a render thread, its row written after the next frame's markers; "seat"
+    (seatlatency.1): as dlssg, with SceneFeed's DLSS-G seat setting the markers inside the game's Present: present start
+    after the call began, then (after the Reflex sleep) the next frame's simulation start, so the call returns after
+    the next frame started; "seat_same" / "seat_ahead" (seatlatency.2): as seat, with the game window's message pumps,
+    200 ticks after each Present returned on the presenting thread, or on a game thread a frame ahead (frame N's pump
+    300 ticks after Present N-2 returned)."""
     vblank = SYNTHETIC_VBLANK
     lines = ["# latmon.1 latency probe (synthetic)",
              f"# qpc_frequency={SYNTHETIC_FREQUENCY} pid=4242 open_qpc=0 open_filetime=0", "kind,qpc,thread,sub,a,b,c,d"]
@@ -482,10 +573,22 @@ def synthetic(route: str) -> str:
     count, refresh0 = 0, 1000
     flips: list[tuple[int, int]] = []  # (present count, flip qpc)
     deferred: list[str] = []
+    seat = route.startswith("seat")
+    period = 4 * vblank
+    pumps: list[tuple[int, int]] = []  # (qpc, thread), written when the probe would have: before later rows
+    if route == "seat_same":
+        pumps = [(frame * period + 210, game_thread) for frame in range(1, SYNTHETIC_FRAMES + 2)]
+    elif route == "seat_ahead":
+        pumps = [((frame - 1) * period + 310, 40) for frame in range(1, SYNTHETIC_FRAMES + 2)]
     for frame in range(1, SYNTHETIC_FRAMES + 1):
         start, hand_over, outputs = synthetic_model(frame)
-        lines.append(f"marker,{start},{game_thread},0,{frame},1,0,0")
-        lines.append(f"marker,{hand_over - 10},{game_thread},4,{frame},1,0,0")
+        if seat:
+            if frame == 1:   # the first frame starts at its first submit; later ones inside the previous Present
+                lines.append(f"marker,{start},{game_thread},0,{frame},{SOURCE_SEAT},0,0")
+            lines.append(f"marker,{hand_over + 100},{game_thread},4,{frame},{SOURCE_SEAT},0,0")
+        else:
+            lines.append(f"marker,{start},{game_thread},0,{frame},{SOURCE_PCL},0,0")
+            lines.append(f"marker,{hand_over - 10},{game_thread},4,{frame},{SOURCE_PCL},0,0")
         lines.extend(deferred)
         deferred = []
         returned = hand_over + 2_000
@@ -518,6 +621,13 @@ def synthetic(route: str) -> str:
             deferred = [f"game_present,{hand_over},{render_thread},{role_game},{late},0,77,0",
                         f"dlssg_state,{hand_over + 3_000},{render_thread},0,4,0,0,0"]
             continue
+        if seat:
+            next_start = start + 4 * vblank
+            lines.append(f"marker,{next_start},{game_thread},0,{frame + 1},{SOURCE_SEAT},0,0")
+            returned = next_start + 10
+        while pumps and pumps[0][0] <= returned:
+            qpc, thread = pumps.pop(0)
+            lines.append(f"input_pump,{qpc},{thread},0,0,0,0,0")
         lines.append(f"game_present,{hand_over},{game_thread},{role_game},{returned},0,77,0")
         lines.append(f"dlssg_state,{hand_over + 3_000},{game_thread},0,4,0,0,0")
     lines.extend(deferred)
@@ -536,7 +646,7 @@ def self_test() -> int:
     vblank_ms = 1000.0 / 240
     # Simulation start -> the first output's flip: 9 ms to its Present, then the next vblank (start is on a vblank).
     expected_first = (90_000 // SYNTHETIC_VBLANK + 1) * SYNTHETIC_VBLANK * 1000.0 / SYNTHETIC_FREQUENCY
-    for route in ("dlssg", "xefg", "cross"):
+    for route in ("dlssg", "xefg", "cross", "seat"):
         probe = read_probe(synthetic(route))
         result, frames = analyze(probe)
         first = result["latency_first"]
@@ -552,6 +662,9 @@ def self_test() -> int:
         check(all(math.isfinite(v) for f in frames for k, v in f.items() if k.endswith("_ms")), f"{route}: finite")
         again = analyze(read_probe(synthetic(route)))[0]
         check(json.dumps(result, sort_keys=True) == json.dumps(again, sort_keys=True), f"{route}: deterministic")
+        check(result["hand_overs_with_frame"] == SYNTHETIC_FRAMES, f"{route}: hand-overs with a frame")
+        check(set(result["marker_sources"]) == ({"seat"} if route == "seat" else {"pcl"}),
+              f"{route}: marker sources {result['marker_sources']}")
         if route == "dlssg":
             check(result["dlssg_outputs_per_hand_over"].get("4", 0) >= SYNTHETIC_FRAMES - 1,
                   f"dlssg windows {result['dlssg_outputs_per_hand_over']}")
@@ -573,6 +686,19 @@ def self_test() -> int:
                   f"presentmon difference {compare['flip_minus_presentmon']}")
             missing = presentmon_compare(probe, "Application,TimeInSeconds\n", None, None, 0.5)
             check("error" in missing, "presentmon without QPC columns is refused")
+    # seatlatency.2: the seat's frames start at the game window's pump once 32 hand-overs show one pump each: on the
+    # presenting thread 210 ticks after the seat's marker, on a game thread a frame ahead a frame minus 310 before it.
+    check(analyze(read_probe(synthetic("seat")))[0]["frame_starts"].get("input_pump", 0) == 0, "seat: no pumps")
+    for route, shift, rule in (("seat_same", -210, "same_thread"), ("seat_ahead", 4 * SYNTHETIC_VBLANK - 310, "ahead")):
+        result, frames = analyze(read_probe(synthetic(route)))
+        want = expected_first + shift * 1000.0 / SYNTHETIC_FREQUENCY
+        first = result["latency_first"]
+        check(abs(first.get("median_ms", 0) - want) < 0.01, f"{route}: latency_first {first} vs {want}")
+        check(result["frame_starts"].get("input_pump", 0) >= SYNTHETIC_FRAMES - 40, f"{route}: {result['frame_starts']}")
+        check(result["input_rules"].get(rule, 0) >= SYNTHETIC_FRAMES - 40, f"{route}: rules {result['input_rules']}")
+        check(result["input_rules"].get("uneven", 0) == 0, f"{route}: uneven {result['input_rules']}")
+        check(result["input_pumps"] >= SYNTHETIC_FRAMES, f"{route}: pumps {result['input_pumps']}")
+        check(all(f["start"] == "input_pump" for f in frames[-20:]), f"{route}: last frames start at the pump")
     # A header without the clock is refused.
     try:
         read_probe("kind,qpc,thread,sub,a,b,c,d\n")

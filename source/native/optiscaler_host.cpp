@@ -482,6 +482,23 @@ std::wstring ReadFrameGenSetting(const wchar_t* key) noexcept
     }
 }
 
+bool PluginFgInputSelected(const wchar_t* name) noexcept
+{
+    try
+    {
+        const std::wstring input = ReadFrameGenSetting(L"FGInput");
+        if (_wcsicmp(input.c_str(), L"Plugin") != 0) return false;
+        // Empty or auto: OptiScaler takes the first one registered, which is ours unless another plugin came first.
+        const std::wstring custom = ReadFrameGenSetting(L"CustomFGInput");
+        return custom.empty() || _wcsicmp(custom.c_str(), L"auto") == 0
+            || (name && _wcsicmp(custom.c_str(), name) == 0);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 namespace
 {
 // [XeFG] `key` of the OptiScaler.ini beside the identified module (ReadXefgModel
@@ -556,10 +573,12 @@ bool ReadXefgSceneChangeThreshold(float& threshold, std::wstring& setting) noexc
     return true;
 }
 
-bool ReadXefgTensorCores(std::wstring& setting) noexcept
+bool ReadXefgTensorCores(std::wstring& setting, bool* forcedOn) noexcept
 {
     wchar_t value[32]{};
-    return ReadXefgIni(L"XeFGTensorCores", value, setting) != XefgIniRead::eRead || !SwitchWord(value, false);
+    const bool read = ReadXefgIni(L"XeFGTensorCores", value, setting) == XefgIniRead::eRead;
+    if (forcedOn) *forcedOn = read && SwitchWord(value, true);
+    return !read || !SwitchWord(value, false);
 }
 
 bool ReadXefgTensorCoresVulkanBarriers(std::wstring& setting) noexcept

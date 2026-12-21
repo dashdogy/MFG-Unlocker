@@ -2,6 +2,8 @@
 // No inputs: setting parser, one-time configuration, SetFlipConfig params reads,
 // metered/unmetered classification and the Active() state.
 #include "ampere_flip_metering.h"
+#include "ampere_policy.h"
+#include "ampere_presentation.h"
 #include <Windows.h>
 #include <cstdio>
 #include <iostream>
@@ -22,8 +24,175 @@ Setting WithValue(const std::wstring& ini, const wchar_t* value)
 struct Params { uint32_t version, framesPerBatch, feedback, presented; float time; uint32_t minControl; };
 static_assert(sizeof(Params) == kParamsBytes);
 
+void PresentationCases()
+{
+    Presentation flow;
+    const Feature original{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110};
+    const Presenter chain{1, 60, 200, 201, 10};
+    const auto meter = [&](uintptr_t queue = 200, uintptr_t wrapper = 20, bool accepted = true) {
+        const auto call = flow.BeginConfig(queue, wrapper);
+        flow.EndConfig(call, accepted);
+    };
+    const auto first = [&]() {
+        const auto step = flow.BeginEvaluation(original, 101, 2, 1, false);
+        flow.Submitted(step, 101, 2, 1);
+    };
+    const auto flip = [&](Outcome result = Outcome::Success) {
+        const auto ticket = flow.Forward(1);
+        flow.Returned(ticket, result, result == Outcome::Success ? 0 : -1);
+        return ticket;
+    };
+    const auto repeat = [&]() { return flow.BeginEvaluation(original, 101, 2, 2, true); };
+    flow.Bind(original);
+    meter();
+    Check(!flow.Read().generation && !repeat().reuse, "no presenter, no reuse");
+    flow.Register({2, 61, 200, 201, 10});
+    flow.Register({3, 60, 200, 201, 11});
+    Check(!flow.Read().generation, "wrong LUID or wrong queue device");
+    flow.Register(chain);
+    const auto generation = flow.Read().generation;
+    Check(generation && !flow.Forward(0).generation && !flow.Forward(2).generation,
+        "only a real Present on this chain enters the counters");
+    first(); meter(); flip();
+    const auto next = repeat();
+    Check(next.reuse && flow.StillCurrent(next), "metered queue returned success after the first submission");
+    flow.Submitted(next, 101, 2, 2);
+    const auto before = flow.Query();
+    const auto real = flip();
+    flow.Statistics(real, true, false, 88);
+    flow.State(before, 0, true, 1);
+    Check(!flow.Read().stateMatched && flow.Read().unmatched == 1, "query across presentation is unpaired");
+    flow.State(flow.Query(), 0, true, 3);
+    const auto stable = flow.Read();
+    Check(stable.completed == 1 && stable.succeeded == 2 && stable.stateFrame == 101 &&
+        stable.stateFrames == 3 && stable.stateMatched && stable.statsValid && stable.statsPresentCount == 88,
+        "stable query, batch, successful returns and display statistics stay separate");
+    flow.State(flow.Query(), -1, false, 3);
+    Check(!flow.Read().stateMatched && !flow.Read().stateFrames, "failed query clears the sample");
+    flow.Statistics(flip(), false, true, 99);
+    flow.Statistics(real, true, false, 88);
+    Check(!flow.Read().statsValid && !flow.Read().statsPresentCount && flow.Read().disjoint == 1,
+        "disjoint or stale statistics do not carry forward");
+    first(); flip();
+    Check(!repeat().reuse, "prior batch metering has expired");
+    first(); meter();
+    Check(!repeat().reuse, "SetFlipConfig alone is insufficient");
+    first(); meter(999); flip();
+    Check(!repeat().reuse, "another queue cannot grant a repeat");
+    first(); meter(200, 999); flip();
+    Check(!repeat().reuse, "another wrapper cannot grant a repeat");
+    first(); meter(200, 20, false); flip();
+    Check(!repeat().reuse, "refused or unknown config");
+    for (auto result : {Outcome::Occluded, Outcome::Failure, Outcome::Other})
+    {
+        first(); meter(); flip(result);
+        Check(!repeat().reuse, "only S_OK counts as a successful ordered return");
+    }
+    const auto outcomes = flow.Read();
+    Check(outcomes.occluded == 1 && outcomes.failed == 1 && outcomes.other == 1 &&
+        outcomes.forwarded == outcomes.succeeded + 3, "separate return classes");
+    first(); meter(); flip();
+    Check(!flow.BeginEvaluation(original, 102, 2, 2, true).reuse, "cannot cross frames");
+    first(); meter(201); flip();
+    const auto once = repeat();
+    Check(once.reuse && !repeat().reuse && !flow.StillCurrent(once), "one use only, verified queue alias");
+    first();
+    auto overlapping = flow.BeginConfig(200, 20);
+    meter();
+    flow.EndConfig(overlapping, true);
+    flip();
+    Check(!repeat().reuse, "overlapping SetFlipConfig calls cancel both observations");
+    first(); meter();
+    auto delayed = flow.Forward(1);
+    flip();
+    flow.Returned(delayed, Outcome::Success, 0);
+    Check(!repeat().reuse, "overlapping Presents cannot order a repeat");
+    first(); meter(); flip();
+    auto stale = repeat();
+    flow.Retire(1); flow.Register(chain);
+    Check(stale.reuse && !flow.StillCurrent(stale) && flow.Read().generation != generation,
+        "resize invalidates outstanding permission, even with the same addresses");
+    first(); meter(); flip();
+    flow.Register({4, 60, 300, 301, 10});
+    Check(!repeat().reuse && !flow.Read().generation, "ambiguous live presenters");
+    flow.Retire(4);
+    first(); meter(); flip();
+    flow.Enable(false); flow.Enable(true);
+    Check(!repeat().reuse && !flow.Read().succeeded, "Off and On invalidate the old presentation");
+    first(); meter(); flip();
+    auto changed = original;
+    ++changed.lifetime;
+    Check(!flow.BeginEvaluation(changed, 101, 2, 2, true).reuse, "reused handle is a new lifetime");
+    auto late = flow.BeginConfig(200, 20);
+    auto oldQuery = flow.Query();
+    flow.Bind({}); flow.Bind(changed);
+    flow.EndConfig(late, true);
+    flow.State(oldQuery, 0, true, 3);
+    Check(flow.Read().stateCalls == 0 && !flow.BeginEvaluation(changed, 101, 2, 2, true).reuse,
+        "late driver result and query discarded after release and recreation");
+    changed.publication = 0;
+    flow.Bind(changed);
+    Check(!flow.Read().generation, "missing publication proof");
+}
+
+// The First Descendant: the game's Present spans a batch. Only the base chain
+// returns between generated indices, including when both layers use one device.
+void ManualStreamlineBatch()
+{
+    constexpr uint64_t game = 1, output = 2, frame = 486;
+    constexpr uintptr_t gameQueue = 200, nativeQueue = 300, texture = 0xB00;
+    const Feature key{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110};
+    const Presenter base{output, key.luid, nativeQueue, 301, key.device};
+    for (int count : {2, 5})
+    {
+        Presentation flow;
+        flow.Register(base);
+        flow.Bind(key);
+        const auto outer = flow.Forward(game);
+        Check(!outer.generation, "the containing application Present does not enter the base accounting");
+        ampere_policy::Batch batch;
+        for (int i = 1; i <= count; ++i)
+        {
+            const auto step = flow.BeginEvaluation(key, frame, count, i, batch.RepeatsOutput(texture));
+            const bool ordered = step.reuse && flow.StillCurrent(step);
+            Check(ordered == (i > 1) && batch.Accepts(frame, count, i, texture, ordered),
+                "shared output admitted only after the preceding native return in the same batch");
+            batch.Complete(frame, count, i, texture, true, ordered);
+            flow.Submitted(step, frame, count, i);
+            if (i == 1) flow.EndConfig(flow.BeginConfig(nativeQueue, key.wrapper), true);
+            flow.Returned(flow.Forward(output), Outcome::Success, 0);
+        }
+        flow.Returned(flow.Forward(output), Outcome::Success, 0); // real frame
+        flow.Returned(outer, Outcome::Success, 0);
+        const auto d = flow.Read();
+        Check(!batch.failed && d.submitted == uint64_t(count) && d.completed == 1 && d.succeeded == uint64_t(count + 1)
+            && !d.refusedRepeats && !d.mismatches, "3x/6x accounting includes each native return exactly once");
+    }
+
+    Presentation flow;
+    flow.Register(base);
+    flow.Bind(key);
+    ampere_policy::Feature feature{};
+    for (int n = 0; n < 5; ++n)
+    {
+        const auto first = flow.BeginEvaluation(key, frame + n, 5, 1, false);
+        flow.Submitted(first, frame + n, 5, 1);
+        flow.EndConfig(flow.BeginConfig(n == 0 ? gameQueue : nativeQueue, key.wrapper), true);
+        // A foreign queue paired with a native return, then four outer-only
+        // returns. Neither combination may authorize writing the shared texture.
+        flow.Returned(flow.Forward(n == 0 ? output : game), Outcome::Success, 0);
+        const auto step = flow.BeginEvaluation(key, frame + n, 5, 2, true);
+        Check(!step.reuse && feature.LatchRepeatedOutput() == (n == 4),
+            "five missing proofs retain the existing per-feature 2x fallback");
+    }
+    Check(flow.Read().refusedRepeats == 5 && flow.Read().completed == 0,
+        "no false completion from successful game-level Presents");
+}
+
 int main()
 {
+    PresentationCases();
+    ManualStreamlineBatch();
     // The ini goes beside this executable, not in %TEMP%: an executable under a
     // folder with a Low mandatory label runs at Low integrity and cannot create
     // files in the user's %TEMP%, but can in its own build folder.

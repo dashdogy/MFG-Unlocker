@@ -5,7 +5,7 @@
 #include <iterator>
 
 // Opt-in GPU name override: the menu's "Game FG option" toggle on RTX 30, saved as
-// [Compatibility] GpuNameOverride=1 in RTX40MFG-UI.ini beside the game
+// [Compatibility] GpuNameOverride=1 in RTX40MFG-UI.ini in MFG-Unlocker beside the game
 // executable. Some games decide by adapter name whether to offer
 // DLSS Frame Generation; Wuthering Waves removes the option on RTX 30 even though
 // Streamline reports DLSS-G as supported there. When enabled, DXGI adapter
@@ -53,7 +53,7 @@ State Read() noexcept;
 // on, installs the adapter method detours before the game reads its GPU name.
 void ArmFromSettings() noexcept;
 
-// Menu: the saved setting beside the game executable, and saving a change. A
+// Menu: the saved setting in MFG-Unlocker beside the game executable, and saving a change. A
 // change applies at the next game start; Read().enabled is this session's value.
 bool SavedOn() noexcept;
 bool Save(bool on) noexcept;

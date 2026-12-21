@@ -77,6 +77,7 @@ struct PlatformState
     bool WantsFrame() const noexcept;
     bool NewFrame(uint32_t outputWidth, uint32_t outputHeight);
     void Draw();
+    void DrawMenuCursor();
     ImFont* CatalogFont(size_t index);
     void PrepareLanguage();
 };

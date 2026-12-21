@@ -12,8 +12,9 @@ namespace latency_probe
 {
 enum class Kind : uint8_t
 {
-    // The game's latency marker, stamped before the call is forwarded. sub: the marker (sl::PCLMarker: 0 simulation
-    // start, 4 present start, 13 controller input sample, ...); a: the frame token; b: Source.
+    // The game's latency marker, stamped before the call is forwarded (or SceneFeed's seat's own, for a game that sends
+    // none). sub: the marker (sl::PCLMarker: 0 simulation start, 4 present start, 13 controller input sample, ...);
+    // a: the frame token; b: Source.
     eMarker = 1,
     // The game's Present on its own swap chain: frame generation's hand-over of a real frame. qpc: entry; a: return;
     // b: the HRESULT; c: the chain (our proxy's address); d: sync interval << 32 | flags; sub: Role bits.
@@ -30,12 +31,19 @@ enum class Kind : uint8_t
     eDlssgState = 6,
     // Written by the drain: a: the events a full queue refused since the previous one.
     eDropped = 7,
+    // seatlatency.2: the game window's thread emptied its message queue (PeekMessage over every message with PM_REMOVE
+    // found none), the first time after a millisecond without: the input the game reads this frame is in. qpc: then.
+    // Only while SceneFeed's seat sets the markers (latency_probe::WatchInput).
+    eInputPump = 8,
 };
 
 enum Source : uint32_t
 {
     kSourcePcl = 1,           // slPCLSetMarker
     kSourceReflexLegacy = 2,  // slReflexSetMarker (Streamline 2.0-2.4)
+    // seatlatency.1: SceneFeed's DLSS-G seat (scene_feed/seat_dlssg.cpp), the markers it sets on the game's presenting
+    // thread for a game with no Reflex of its own. It calls its private Streamline directly, past the marker wrap.
+    kSourceSeat = 3,
 };
 
 enum Role : uint16_t
@@ -148,6 +156,7 @@ inline const char* KindName(Kind kind) noexcept
     case Kind::eXefgOutput: return "xefg_output";
     case Kind::eDlssgState: return "dlssg_state";
     case Kind::eDropped: return "dropped";
+    case Kind::eInputPump: return "input_pump";
     }
     return "unknown";
 }

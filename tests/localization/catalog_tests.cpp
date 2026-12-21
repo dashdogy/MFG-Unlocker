@@ -1,5 +1,5 @@
 // The shipped catalogs (source/native/locale/*.po as compiled into MFGUnlocker.dll):
-// table layout, every translation usable at runtime, Auto rules for Chinese, and
+// table layout, every translation usable at runtime, Auto language rules, and
 // that the Windows fonts each catalog lists draw every glyph it uses, loaded the
 // way PlatformState::CatalogFont does (Segoe UI + the first installed listed face
 // merged, pinned ImGui font loader).
@@ -113,8 +113,8 @@ int main()
         if (!fonts.empty()) CheckFonts(catalog, fonts);
     }
 
-    // Auto picks each catalog for its own Windows languages only (also as a later preference). Only
-    // Simplified Chinese lists a font (Microsoft YaHei UI first); Segoe UI draws the others.
+    // Auto picks each catalog for its own Windows languages only (also as a later preference).
+    // Chinese and Korean require an additional font alongside Segoe UI.
     struct Expected
     {
         const char* code;
@@ -133,7 +133,7 @@ int main()
         // GitHub issue 187: Russian. Ukrainian and Russian each keep their own catalog.
         {"ru-RU", {L"ru-RU", L"ru-BY", L"ru-KZ", L"ru"}, {L"be-BY", L"kk-KZ", L"bg-BG"}, {L"be-BY", L"ru-RU"}, "Русский",
             nullptr, 0, "Диагностика", true},
-        {"it-IT", {L"it-IT", L"it-CH", L"it"}, {L"es-ES", L"ca-ES", L"pt-BR", L"ro-RO"}, {}, "Italiano", nullptr, 0,
+        {"it-IT", {L"it-IT", L"it-CH", L"it"}, {L"gl-ES", L"ca-ES", L"pt-BR", L"ro-RO"}, {}, "Italiano", nullptr, 0,
             "Diagnostica", true},
         {"sv-SE", {L"sv-SE", L"sv-FI", L"sv"}, {L"nb-NO", L"nn-NO", L"da-DK", L"fi-FI"}, {L"fi-FI", L"sv-FI"}, "Svenska",
             nullptr, 0, "Diagnostik", false},
@@ -141,8 +141,12 @@ int main()
             nullptr, 0, "Tanılama", true},
         {"vi-VN", {L"vi-VN", L"vi"}, {L"th-TH", L"km-KH", L"lo-LA", L"id-ID"}, {L"th-TH", L"vi-VN"}, "Tiếng Việt",
             nullptr, 0, "Chẩn đoán", true},
-        {"fr-FR", {L"fr-FR", L"fr-CA", L"fr-BE", L"fr-CH", L"fr"}, {L"es-ES", L"ca-ES", L"pt-BR", L"br-FR"},
-            {L"es-ES", L"fr-CA"}, "Français", nullptr, 0, "Diagnostic", true},
+        {"fr-FR", {L"fr-FR", L"fr-CA", L"fr-BE", L"fr-CH", L"fr"}, {L"gl-ES", L"ca-ES", L"pt-BR", L"br-FR"},
+            {L"ca-ES", L"fr-CA"}, "Français", nullptr, 0, "Diagnostic", true},
+        {"es-ES", {L"es-ES", L"es-MX", L"es-AR", L"es-419", L"es"}, {L"ca-ES", L"pt-BR", L"gl-ES", L"est"},
+            {L"pt-BR", L"es-MX"}, "Español", nullptr, 0, "Diagnóstico", true},
+        {"ko-KR", {L"ko-KR", L"ko", L"ko-KP"}, {L"ja-JP", L"zh-TW", L"kok-IN"}, {L"ja-JP", L"ko-KR"},
+            "한국어", L"malgun.ttf", 0, "진단", true},
     };
     for (const auto& row : expected)
     {

@@ -7,7 +7,7 @@
 //             since the chain's creation (oldruntime.1), so the file left behind carries the takeover attempt.
 //   off       switch off: native chain; switched on afterwards, the status asks for a restart. xemfglive.3: the test
 //             window never answers the nudge, so the game is remembered: the status says resize_ignored_remembered
-//             and [XeMFG] ProxyBackBuffers=1 is written to RTX40MFG-UI.ini beside the harness.
+//             and [XeMFG] ProxyBackBuffers=1 is written to RTX40MFG-UI.ini in MFG-Unlocker beside the harness.
 //   limit     hardware with the menu's FPS limit at 60: XeLL holds XeFG's presented frames to it (the
 //             game's at ~15 at 4x; the status's frame rates and xemfgFpsLimited).
 //   dynamic   hardware with Dynamic MFG up to 6X and a 120 FPS target: the test scene runs far above it at
@@ -29,6 +29,7 @@
 // Every mode sets the key first (absent: the default, no proxy back buffers for a game not known to need them).
 #include "common.h"
 #include <chrono>
+#include <initializer_list>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -46,6 +47,19 @@ std::filesystem::path Here()
     return std::filesystem::path(path).parent_path();
 }
 
+// V1.8: the candidate keeps its settings, control and status files in MFG-Unlocker beside the executable. A control
+// from before V1.8 (the run script sets MFG_HARNESS_LEGACY_FOLDER=1 from its FileVersion) keeps them beside it.
+std::filesystem::path ModFolder()
+{
+    wchar_t legacy[4]{};
+    if (GetEnvironmentVariableW(L"MFG_HARNESS_LEGACY_FOLDER", legacy, DWORD(std::size(legacy))) == 1 && legacy[0] == L'1')
+        return Here();
+    const auto folder = Here() / L"MFG-Unlocker";
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    return folder;
+}
+
 std::string ReadText(const std::filesystem::path& path)
 {
     std::ifstream file(path, std::ios::binary);
@@ -56,7 +70,7 @@ std::string ReadText(const std::filesystem::path& path)
 
 bool WaitForStatus(const char* needle, unsigned milliseconds)
 {
-    const auto status = Here() / L"RTXMFG-Universal.status.json";
+    const auto status = ModFolder() / L"RTXMFG-Universal.status.json";
     for (unsigned waited = 0; waited <= milliseconds; waited += 50) {
         if (ReadText(status).find(needle) != std::string::npos) return true;
         Sleep(50);
@@ -65,12 +79,26 @@ bool WaitForStatus(const char* needle, unsigned milliseconds)
     return false;
 }
 
+// Either of `needles` in the status within `milliseconds`: the one found, or null.
+const char* WaitForStatusAny(std::initializer_list<const char*> needles, unsigned milliseconds)
+{
+    const auto status = ModFolder() / L"RTXMFG-Universal.status.json";
+    for (unsigned waited = 0; waited <= milliseconds; waited += 50) {
+        const std::string text = ReadText(status);
+        for (const char* needle : needles)
+            if (text.find(needle) != std::string::npos) return needle;
+        Sleep(50);
+    }
+    std::printf("NOTE status: %s\n", ReadText(status).substr(0, 4000).c_str());
+    return nullptr;
+}
+
 // oldruntime.1: wait for a status file written after `since`. The worker rewrites the status about once a second, so a
 // short WARP run could end before any write that followed its takeover attempt. The file is replaced whole
 // (status_transport), so its last write time is that status's.
 bool WaitForStatusAfter(std::filesystem::file_time_type since, unsigned milliseconds)
 {
-    const auto status = Here() / L"RTXMFG-Universal.status.json";
+    const auto status = ModFolder() / L"RTXMFG-Universal.status.json";
     for (unsigned waited = 0; waited <= milliseconds; waited += 50) {
         std::error_code error;
         const auto written = std::filesystem::last_write_time(status, error);
@@ -80,12 +108,12 @@ bool WaitForStatusAfter(std::filesystem::file_time_type since, unsigned millisec
     return false;
 }
 
-std::string StatusText() { return ReadText(Here() / L"RTXMFG-Universal.status.json"); }
+std::string StatusText() { return ReadText(ModFolder() / L"RTXMFG-Universal.status.json"); }
 
 // The status's integer field `key` (0 when absent).
 uint64_t StatusNumber(const char* key)
 {
-    const std::string text = ReadText(Here() / L"RTXMFG-Universal.status.json");
+    const std::string text = ReadText(ModFolder() / L"RTXMFG-Universal.status.json");
     const std::string needle = std::string("\"") + key + "\":";
     const size_t at = text.find(needle);
     return at == std::string::npos ? 0 : std::strtoull(text.c_str() + at + needle.size(), nullptr, 10);
@@ -94,8 +122,8 @@ uint64_t StatusNumber(const char* key)
 bool WriteControl(bool standalone, uint32_t frames, uint32_t limitFps = 0, bool dynamic = false, uint32_t targetFps = 0,
     uint32_t flipQueue = 0)
 {
-    const auto path = Here() / L"RTXMFG-Universal.json";
-    const auto temporary = Here() / L"RTXMFG-Universal.json.tmp";
+    const auto path = ModFolder() / L"RTXMFG-Universal.json";
+    const auto temporary = ModFolder() / L"RTXMFG-Universal.json.tmp";
     {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         file << "{\"followGame\":true,\"mode\":\"follow\",\"multiplier\":2,\"dynamicTargetFrameRate\":0,\"dlssgPreset\":0,"
@@ -108,8 +136,9 @@ bool WriteControl(bool standalone, uint32_t frames, uint32_t limitFps = 0, bool 
     return MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 }
 
-// xemfglive.3: [XeMFG] ProxyBackBuffers in RTX40MFG-UI.ini beside the harness (null removes the key); its value.
-std::filesystem::path UiSettings() { return Here() / L"RTX40MFG-UI.ini"; }
+// xemfglive.3: [XeMFG] ProxyBackBuffers in RTX40MFG-UI.ini in MFG-Unlocker beside the harness (null removes the key);
+// its value.
+std::filesystem::path UiSettings() { return ModFolder() / L"RTX40MFG-UI.ini"; }
 void SetBackBufferSetting(const wchar_t* value)
 {
     WritePrivateProfileStringW(L"XeMFG", L"ProxyBackBuffers", value, UiSettings().c_str());
@@ -495,7 +524,12 @@ int Run(const std::wstring& mode, const wchar_t* dll)
             Check(shown >= 1 && shown < 6, "the count stepped down from 6X");
         } else if (hardware) {
             Check(WaitForStatus("\"xemfgFrames\":4", 5000), "the chain is XeFG's at 4x");
-            Check(WaitForStatus("\"xemfgSource\":\"xess\"", 5000), "inputs from the stand-in XeSS upscaler");
+            // V1.8: the stand-in's XeSS calls reach XeMFG through the scene feed's game inputs (on by default), which
+            // XeMFG reports as "scene"; with the feed off they come straight from the upscaler ("xess"). The run script
+            // checks the log for the game-inputs hook on the stand-in (V1.8 beta.1 takeover: the source was "scene").
+            const char* source = WaitForStatusAny({"\"xemfgSource\":\"xess\"", "\"xemfgSource\":\"scene\""}, 5000);
+            if (source) std::printf("NOTE input source: %s\n", source);
+            Check(source != nullptr, "inputs from the stand-in XeSS upscaler, directly or through the scene feed");
             Check(WaitForStatus("\"xemfgGenerating\":true", 5000), "XeFG generates");
             // The frame rates for the menu's FPS row (XeFG's presents per game frame = 4).
             Check(WaitForStatus("\"xemfgBaseFpsMilli\":", 3000), "frame rates published");

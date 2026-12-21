@@ -4,9 +4,19 @@
 namespace single_overlay
 {
 void ArmFactoryGateway() noexcept;
+// noslfactory.1: the factory imports ArmFactoryGateway left under the loader lock (non-image slots), armed once at
+// the first boundary outside it that comes before slInit: the executable's GetProcAddress or the worker's start.
+// Nothing when nothing was deferred, under the loader, or when the game's own Streamline keeps slInit as the boundary.
+void ArmDeferredFactoryImports(const wchar_t* boundary) noexcept;
+// noslfactory.3: whether that retry armed them (a game without Streamline whose factory imports are not in image
+// slots: Elden Ring). Such a game's D3D12CreateDevice is typically an ordinal import that no device gateway sees, so
+// the menu factory's adapters arm the adapter-parent route instead (adapter_parent::ObserveEnumerated).
+bool DeferredFactoryRouteArmed() noexcept;
 // The existing backend boundary rechecks application imports, and scopes the
 // interposer factory relays to a verified renderer DLL that called slInit.
 void BeforeStreamlineInit(const void* caller) noexcept;
+// Public game-facing slSetD3DDevice only. No callback into another mod.
+void AfterStreamlineDevice(const void* caller, void* device, bool accepted, bool verified) noexcept;
 void InstallKnownModules() noexcept;
 FARPROC ResolveProc(HMODULE module, LPCSTR name, FARPROC original) noexcept;
 // Streamline manual hooking (slUpgradeInterface). OwnsInterface: the object

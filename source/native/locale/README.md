@@ -8,7 +8,8 @@ Weblate or any text editor can open it. Every catalog is compiled into
 Shipped: `zh-CN.po` (Simplified Chinese, Microsoft YaHei UI), `uk-UA.po`
 (Ukrainian, Segoe UI), `ru-RU.po` (Russian, Segoe UI), `it-IT.po` (Italian, Segoe UI), `sv-SE.po` (Swedish,
 Segoe UI), `tr-TR.po` (Turkish, Segoe UI), `vi-VN.po` (Vietnamese, Segoe UI),
-`fr-FR.po` (French, Segoe UI) and `es-ES.po` (Spanish, Segoe UI).
+`fr-FR.po` (French, Segoe UI), `es-ES.po` (Spanish, Segoe UI) and
+`ko-KR.po` (Korean, Malgun Gothic or Gulim).
 
 English is the source text, not a catalog. Anything left untranslated in a
 catalog shows in English. Diagnostics, logs, status files and ini keys stay in
@@ -18,14 +19,14 @@ English, so bug reports remain readable.
 
 The language list sits in the menu footer, next to the menu key. **Auto**
 follows the Windows display language. The choice is saved in
-`RTX40MFG-UI.ini` (`[Overlay] Language = auto | en | <code>`) next to the game.
+`MFG-Unlocker\RTX40MFG-UI.ini` (`[Overlay] Language = auto | en | <code>`) next to the game.
 
 ## Adding a language
 
 1. Run `python generate_locale.py update --locale locale --source .` (see below)
    to write `messages.pot`, the template (it is not tracked). Copy it to
    `<code>.po`, where `<code>` is a BCP 47 tag such as
-   `ja-JP`, `ko-KR`, `de-DE` or `zh-TW`.
+   `ja-JP`, `de-DE` or `zh-TW`.
 2. Fill in the header:
 
    | Header | Meaning |

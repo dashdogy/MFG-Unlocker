@@ -9,6 +9,7 @@ namespace vsync_control
 namespace
 {
 std::atomic<uint32_t> gMode{static_cast<uint32_t>(Mode::eGame)};
+std::atomic<bool> gChosen{false};
 std::atomic<uint64_t> gGeneration{0};
 std::atomic<bool> gVulkanHook{false};
 std::mutex gMutex;
@@ -80,13 +81,15 @@ void RefreshVulkanLocked() noexcept
 }
 }
 
-void Configure(uint32_t mode) noexcept
+void Configure(uint32_t mode, bool chosen) noexcept
 {
     mode = mode <= static_cast<uint32_t>(Mode::eOn) ? mode : 0;
     if (gMode.load(std::memory_order_acquire) == mode
+        && gChosen.load(std::memory_order_acquire) == chosen
         && gGeneration.load(std::memory_order_acquire) != 0)
         return;
     std::lock_guard lock(gMutex);
+    gChosen.store(chosen, std::memory_order_release);
     gMode.store(mode, std::memory_order_release);
     const uint64_t generation = gGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     gSnapshot = {};
@@ -104,14 +107,18 @@ Snapshot ReadSnapshot() noexcept
 }
 
 Submission BeforeApplicationPresent(uint32_t interval, uint32_t flags,
-    bool principal) noexcept
+    bool principal, bool frameGenerationAdded) noexcept
 {
     Submission submission{};
     submission.interval = submission.originalInterval = interval;
     submission.configurationGeneration = gGeneration.load(std::memory_order_acquire);
     if (flags & DXGI_PRESENT_TEST)
         return submission;
-    if (IsOff(gMode.load(std::memory_order_acquire)))
+    const uint32_t mode = gMode.load(std::memory_order_acquire);
+    const uint32_t applied = AppliedMode(mode, gChosen.load(std::memory_order_acquire), frameGenerationAdded);
+    submission.off = IsOff(applied);
+    submission.defaulted = submission.off && !IsOff(mode);
+    if (submission.off)
         submission.interval = 0;
     submission.changed = submission.interval != interval;
     submission.report = principal;
@@ -126,7 +133,8 @@ void AfterApplicationPresent(const Submission& submission, HRESULT result) noexc
     // A newer request replaced the one this Present carried.
     if (submission.configurationGeneration != gSnapshot.configurationGeneration)
         return;
-    const bool off = IsOff(gSnapshot.requestedMode);
+    const bool off = submission.off;
+    gSnapshot.defaultOff = submission.defaulted;
     gSnapshot.vulkanSwapchain = false;
     gSnapshot.presentResult = result;
     gSnapshot.originalInterval = submission.originalInterval;

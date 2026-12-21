@@ -6,6 +6,7 @@
 #include "rtx_hair/vk_hair_status.h"
 
 #include "overlay_hook.h"
+#include "mod_folder.h"
 #include "single_module.h"
 
 #include <algorithm>
@@ -67,37 +68,34 @@ bool Writable(const void* p, size_t bytes)
     return static_cast<const uint8_t*>(p) + bytes <= static_cast<const uint8_t*>(m.BaseAddress) + m.RegionSize;
 }
 
-std::filesystem::path GameFolder()
+// MFG-Unlocker\ beside the game (mod_folder.h).
+std::filesystem::path ModFolder()
 {
-    std::wstring path(32768, L'\0');
-    const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!n || n >= path.size()) return {};
-    path.resize(n);
-    return std::filesystem::path(path).parent_path();
+    return std::filesystem::path(mod_folder::Directory());
 }
 
-// vkhair.4: [RtxHair] DumpSpirv=1 in RTXMFG.RtxHair.ini beside the game, or RTXMFG_RTX_HAIR_DUMP=1, writes each LSS
-// module before and after the rewrite to RTXMFG-hair-spirv\ beside the game (at most 256). Off by default.
+// vkhair.4: [RtxHair] DumpSpirv=1 in RTXMFG.RtxHair.ini in MFG-Unlocker\, or RTXMFG_RTX_HAIR_DUMP=1, writes each LSS
+// module before and after the rewrite to MFG-Unlocker\RTXMFG-hair-spirv\ (at most 256). Off by default.
 bool DumpRequested()
 {
     static const bool requested = [] {
         wchar_t value[8]{};
         const DWORD length = GetEnvironmentVariableW(L"RTXMFG_RTX_HAIR_DUMP", value, static_cast<DWORD>(std::size(value)));
         if (length == 1 && (value[0] == L'0' || value[0] == L'1')) return value[0] == L'1';
-        const auto folder = GameFolder();
+        const auto folder = ModFolder();
         if (folder.empty()) return false;
         return GetPrivateProfileIntW(L"RtxHair", L"DumpSpirv", 0, (folder / L"RTXMFG.RtxHair.ini").c_str()) != 0;
     }();
     return requested;
 }
 
-// hairmem.1: [RtxHair] Ribbons and FastBuild in RTXMFG.RtxHair.ini beside the game (vk_dots_builder.h DotsOptions),
+// hairmem.1: [RtxHair] Ribbons and FastBuild in RTXMFG.RtxHair.ini in MFG-Unlocker (vk_dots_builder.h DotsOptions),
 // read once. Ribbons=2 costs a third less hair memory and build work; a strand's apparent width varies more.
 const DotsOptions& HairOptions()
 {
     static const DotsOptions options = [] {
         DotsOptions o;
-        const auto folder = GameFolder();
+        const auto folder = ModFolder();
         if (folder.empty()) return o;
         const auto ini = (folder / L"RTXMFG.RtxHair.ini").wstring();
         o.ribbons = GetPrivateProfileIntW(L"RtxHair", L"Ribbons", 3, ini.c_str()) == 2 ? 2 : 3;
@@ -296,7 +294,7 @@ void Dump(std::span<const uint32_t> original, const std::vector<uint32_t>& rewri
     if (!DumpRequested() || !Below(gDumps, kDumpLimit)) return;
     try
     {
-        const auto folder = GameFolder() / L"RTXMFG-hair-spirv";
+        const auto folder = ModFolder() / L"RTXMFG-hair-spirv";
         std::filesystem::create_directories(folder);
         char name[32];
         std::snprintf(name, sizeof(name), "%016llx", static_cast<unsigned long long>(Fnv(original)));

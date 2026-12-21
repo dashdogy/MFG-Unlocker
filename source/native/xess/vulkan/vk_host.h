@@ -56,6 +56,8 @@ struct ProviderDevice
     PFN_vkGetInstanceProcAddr gipa = nullptr;
     uint32_t family = 0;
     bool tensorExtensions = false; uint32_t binaryImportSpec = 0, imageViewHandleSpec = 0;
+    uint32_t intelDevice = 0;
+    uint64_t intelLuid = 0;
 };
 void InstallConfiguredTensorCores(ID3D12Device*) noexcept;
 bool FindProviderDevice(VkDevice device, ProviderDevice& out) noexcept;
@@ -156,6 +158,7 @@ struct Snapshot
     bool enabled = false;
     bool deviceReady = false;
     bool active = false;          // a taken-over swap chain presents through XeFG
+    bool generating = false;      // the last presented frame had accepted controls, including Dynamic's 1X
     bool vulkanGame = false;      // the game created a Vulkan window surface
     bool restartNeeded = false;   // enabled, but the game's device was created while the host was off
     bool gameFrameGeneration = false;

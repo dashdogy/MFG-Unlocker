@@ -47,8 +47,8 @@ def runtime_log(executable):
         identity = ((identity ^ int.from_bytes(raw[i:i+2], 'little')) * 1099511628211) & 0xffffffffffffffff
     stem = executable.stem[:40].lower()
     stem = ''.join(c if c.isascii() and (c.isalnum() or c in '-_') else '_' for c in stem)
-    # Beside the executable (each case runs from its own writable folder).
-    return Path(executable).parent/f'RTXMFG-{stem}-{identity:016X}.log'
+    # In MFG-Unlocker beside the executable (each case runs from its own writable folder).
+    return Path(executable).parent/'MFG-Unlocker'/f'RTXMFG-{stem}-{identity:016X}.log'
 
 
 def main():
@@ -107,6 +107,12 @@ def main():
               ('unaligned-graphics-menu', 'WarpPresentHarness', 'unaligned-graphics-menu', 'winmm.dll'),
               ('rwx-unaligned-graphics-menu', 'WarpPresentHarness', 'rwx-unaligned-graphics-menu', 'winmm.dll'),
               ('unaligned-graphics-coexist-menu', 'WarpPresentHarness', 'unaligned-graphics-coexist-menu', 'winmm.dll'),
+              # noslfactory.1: Elden Ring's shape, unaligned factory imports and no Streamline anywhere near the game.
+              ('unaligned-graphics-nosl-menu', 'WarpPresentHarness', 'unaligned-graphics-nosl-menu', 'winmm.dll'),
+              # noslfactory.2: the same with an overlay hooking the factory entries afterwards (Steam at SteamAPI_Init):
+              # on the entry, and in Steam's own shape, which detours the candidate's relay past the entry's jumps.
+              ('unaligned-graphics-late-overlay-menu', 'WarpPresentHarness', 'unaligned-graphics-late-overlay-menu', 'winmm.dll'),
+              ('unaligned-graphics-steam-overlay-menu', 'WarpPresentHarness', 'unaligned-graphics-steam-overlay-menu', 'winmm.dll'),
               ('policy', 'NvidiaPolicyTests', '', 'winmm.dll'),
               ('dynamic-availability', 'DynamicAvailabilityTests', '', 'winmm.dll'),
               ('vulkan-menu-status', 'VulkanMenuStatusTests', '', 'winmm.dll'),
@@ -166,10 +172,14 @@ def main():
     # keybinds.1: the Keybinds tab's saved form and mode selection, and its keys with the menu closed.
     cases += [('keybinds-policy', 'KeybindsPolicyTests', '', 'winmm.dll'),
               ('keybinds-menu', 'WarpPresentHarness', 'keybinds-menu', 'winmm.dll')]
+    # menuinput.1: what the game reads through DirectInput and raw input while the menu holds input.
+    cases += [('menu-input-gate', 'MenuInputGateTests', '', 'winmm.dll')]
     cases += [('small-stack-resolver', 'SmallStackResolverTests', 'small-stack', 'winmm.dll')]
     cases += [('log-retention', 'LogRetentionTests', 'retention', 'winmm.dll')]
     cases += [('interval-retention', 'LogRetentionTests', 'interval-retention', 'winmm.dll')]
     cases += [('log-location', 'LogRetentionTests', 'log-location', 'winmm.dll')]
+    # V1.8: an earlier version's files beside the executable are taken into MFG-Unlocker at the first launch.
+    cases += [('earlier-layout', 'LogRetentionTests', 'earlier-layout', 'winmm.dll')]
     cases += [(name, executable, 'vulkan', 'winmm.dll') for name, executable in (
         ('vulkan-direct', 'VulkanMenuTests'), ('vulkan-dynamic', 'VulkanDynamicMenuTests'),
         ('vulkan-streamline', 'VulkanStreamlineMenuTests'), ('vulkan-mixed', 'VulkanMixedMenuTests'))]
@@ -218,6 +228,19 @@ def main():
     # and, in a D3D12 application, what must never appear: a DirectX 11 renderer or arming from its D3D11 device.
     d3d11_absent = {name: ('renderer registered api=d3d11', 'armed from application D3D11 device adapter')
                     for name in ('d3d11-after-d3d12', 'd3d12-with-d3d11-menu')}
+    # noslfactory.1: which boundary armed the factory imports DllMain deferred. With sl.interposer.dll beside the
+    # executable (MSFS 2024's layout) they stay with slInit; with no Streamline (Elden Ring) the first boundary outside
+    # the loader arms them. These cases are staged without the interposer fixture.
+    late_overlay = {'unaligned-graphics-late-overlay-menu', 'unaligned-graphics-steam-overlay-menu'}
+    no_interposer = {'unaligned-graphics-nosl-menu'} | late_overlay
+    deferred_boundary = {'unaligned-graphics-menu': 'stay with slInit', 'rwx-unaligned-graphics-menu': 'stay with slInit',
+                         'unaligned-graphics-coexist-menu': 'stay with slInit',
+                         'unaligned-graphics-nosl-menu': 'armed outside the loader: no Streamline'}
+    deferred_boundary.update({name: 'armed outside the loader: no Streamline' for name in late_overlay})
+    # noslfactory.2: with an overlay stacked on the relays, the executable's factory calls through it are taken and the
+    # overlay's own (the fixture's ForeignFactory) stay native, each logged by name.
+    stacked_verdicts = ("the game's call through a detour stacked on this relay is taken",
+                        "left native: a stacked detour's call, not the game's own")
     def focus_of(name):
         if args.focus == 'real':
             return None
@@ -236,6 +259,8 @@ def main():
                          'ControlWrapperFixture.dll', 'ExistingOverlayFixture.dll', 'ScopedCallerFixture.dll', 'EngineFactoryFixture.dll',
                          'OptiScalerHostFixture.dll', 'OptiScalerMenuTabFixture.dll', 'FakeNvapiFixture.dll', 'MaximumClampFixture.dll',
                          'RendererHostFixture.dll', 'RendererDynamicFixture.dll'):
+            if filename == 'sl.interposer.dll' and name in no_interposer:
+                continue
             shutil.copy2(harness/filename, destination/filename)
         for filename in ('LateEngineFixture.dll', 'sl.enginefixture.dll'):
             shutil.copy2(harness/'EngineFactoryFixture.dll', destination/filename)
@@ -252,20 +277,25 @@ def main():
             (destination/'OptiScaler').mkdir()
             for filename in XESS_PAIR:
                 shutil.copy2(args.xess_pair/filename, destination/'OptiScaler'/filename)
+        # V1.8: the menu's settings are in MFG-Unlocker beside the executable. first-launch writes none, so the
+        # candidate makes the folder itself.
+        settings = destination/'MFG-Unlocker'/'RTX40MFG-UI.ini'
+        if name != 'first-launch':
+            settings.parent.mkdir(exist_ok=True)
         if name in languages:
-            (destination/'RTX40MFG-UI.ini').write_text(f'[Overlay]\nLanguage={languages[name]}\n', encoding='utf-8')
+            settings.write_text(f'[Overlay]\nLanguage={languages[name]}\n', encoding='utf-8')
         elif name in ('pinned-fps-menu', 'd3d11-menu'):
             # d3d11-menu: the saved readout must not appear in a DirectX 11 game (no frame generation rates).
-            (destination/'RTX40MFG-UI.ini').write_text(
+            settings.write_text(
                 '[Overlay]\nFirstLaunchMenuShown=1\nPinnedFps=1\n', encoding='utf-8')
         elif name == 'keybinds-menu':
             # keybinds.1: Ctrl+Page Up raises and F9 toggles the FPS readout; 6x is bound to Backspace, the menu key,
             # which stays the menu's. keybinds.3: F7 is the next DLSS preset (no DLSS runs here, so it writes nothing).
-            (destination/'RTX40MFG-UI.ini').write_text(
+            settings.write_text(
                 '[Overlay]\nFirstLaunchMenuShown=1\n[Keybinds]\nRaiseMultiplier=Ctrl+0x21\nFpsReadout=0x78\n'
                 'Mode6x=0x08\nDlssPresetNext=0x76\n', encoding='utf-8')
         elif name != 'first-launch':
-            (destination/'RTX40MFG-UI.ini').write_text(
+            settings.write_text(
                 '[Overlay]\nFirstLaunchMenuShown=1\n', encoding='utf-8')
         provider_hash = sha(args.provider) if mode == 'provider' else None
         probe_hash = sha(args.probe_wrapper) if mode == 'probe' else None
@@ -339,6 +369,21 @@ def main():
             if label in d3d11_absent:
                 row['d3d11Absent'] = not any(text in log for text in d3d11_absent[label])
                 row['passed'] &= row['d3d11Absent']
+            if label in deferred_boundary:
+                # Exactly one decision, the expected one.
+                decisions = log.count('MFG_PROXY_UI deferred factory imports ')
+                row['deferredBoundary'] = decisions == 1 and f'MFG_PROXY_UI deferred factory imports {deferred_boundary[label]}' in log
+                row['passed'] &= row['deferredBoundary']
+            if label in no_interposer:
+                # noslfactory.3: the menu factory's adapter armed the adapter-parent route (no device gateway).
+                row['adapterParentFromMenuFactory'] = ('MFG_PROXY_UI adapter-parent entry armed from an adapter the menu'
+                                                       ' factory gave the executable') in log
+                row['passed'] &= row['adapterParentFromMenuFactory']
+            if label in late_overlay:
+                relay_lines = [line for line in log.splitlines() if 'MFG_PROXY_UI factory relay api=' in line]
+                row['stackedVerdicts'] = all(any('forwarder=ScopedCallerFixture.dll' in line and verdict in line
+                                                 for line in relay_lines) for verdict in stacked_verdicts)
+                row['passed'] &= row['stackedVerdicts']
             if provider_hash:
                 row['providerSHA256'] = provider_hash
                 row['providerUnchanged'] = sha(args.provider) == provider_hash

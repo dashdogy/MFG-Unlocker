@@ -34,7 +34,7 @@ namespace optiscaler_host
 {
 enum class UiMode : uint32_t
 {
-    Shared = 0,  // RTXMFG's menu: DLSS presets and DLSS 5; frame generation is OptiScaler's.
+    Shared = 0,  // Scene feed, DLSS presets and DLSS 5. OptiScaler controls frame generation.
     Full = 1,    // "rtxmfg": RTXMFG's own UI and controls.
     Hidden = 2,  // "optiscaler": no RTXMFG menu; OptiScaler's menu owns everything.
     Default = 3  // "optiScalerUi" absent: DefaultUiMode().
@@ -109,6 +109,9 @@ const char* RouteName(Route route) noexcept;
 uint32_t ReadXefgModel(std::wstring& setting, std::wstring& path, std::wstring& key) noexcept;
 // pluginprov.1: [FrameGen] `key` of the same OptiScaler.ini; empty when absent. File I/O: not under the loader lock.
 std::wstring ReadFrameGenSetting(const wchar_t* key) noexcept;
+// optiinput.1: the same ini selects the plugin FG input `name` registered (FGInput=Plugin, and CustomFGInput empty, auto
+// or `name`). File I/O: not under the loader lock.
+bool PluginFgInputSelected(const wchar_t* name) noexcept;
 // OptiScaler.ini [XeFG] XeFGSceneChangeThreshold beside the identified module. Returns true with a
 // value in [0, 1] when one is set; absent, empty or auto return false with an empty setting, anything else returns
 // false with the rejected text in setting.
@@ -121,7 +124,8 @@ bool XefgSceneDetectorOff(std::wstring& setting) noexcept;
 // OptiScaler.ini [XeFG] XeFGTensorCores beside the identified module. False only for
 // off (also 0, false, no, disabled); absent, empty, auto, on and anything else return true (the default:
 // the ported model's int8 layers run on tensor cores where the GPU supports it). setting receives the raw value.
-bool ReadXefgTensorCores(std::wstring& setting) noexcept;
+// forcedOn distinguishes an explicit on/1/true/yes/enabled from the automatic choice.
+bool ReadXefgTensorCores(std::wstring& setting, bool* forcedOn = nullptr) noexcept;
 bool ReadXefgTensorCoresVulkanBarriers(std::wstring& setting) noexcept;
 uint32_t ReadXefgTensorCoresMask(std::wstring& setting) noexcept;
 // OptiScaler.ini [XeFG] XeFGFlipMetering beside the identified module. False only for off (also 0, false, no,

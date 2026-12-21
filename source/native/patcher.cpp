@@ -1,5 +1,8 @@
 #include "single_module.h"
+#include "dlssg_reporting.h"
 #include "single_overlay.h"
+#include "rtx_hair/universal_hair.h"
+#include "fromsoft_fps.h"
 #include "overlay_install.h"
 #include "overlay_application_imports.h"
 #include "overlay_slots.h"
@@ -7,6 +10,7 @@
 #include "shared.h"
 #include "build_variant.h"
 #include "unified_control_paths.h"
+#include "mod_folder.h"
 #include "status_transport.h"
 #include "ui_status_json.h"
 #include "ui_input_coherence.h"
@@ -15,6 +19,7 @@
 #include "xess/vulkan/vk_host.h"
 #include "xess/vulkan/vk_provider.h"
 #include "xess/d3d12_host.h"
+#include "xess/standalone_policy.h"
 #include "xess/streamline_provider.h"
 #include "xess/streamline_provider_policy.h"
 #include "xess/sdk_pacing.h"
@@ -48,6 +53,7 @@ inline bool LivePresetGpu() noexcept { return NativeDlssgPresetGpu() || UseAmper
 #include "dlssg_provider_selection.h"
 #include "ampere_status_fields.h"
 #include "ampere_flip_metering.h"
+#include "ampere_presentation.h"
 #include "ngx_mfg_gate.h"
 #include "ada_gate_hold.h"
 #include "reflex_control.h"
@@ -60,9 +66,13 @@ inline bool LivePresetGpu() noexcept { return NativeDlssgPresetGpu() || UseAmper
 #include "ngx_runtime_policy.h"
 #include "dlssg_preset.h"
 #include "dlss_sr.h"
+#include "dynamic_max_policy.h"
+#include "ngx_capability_policy.h"
+#include "dynamic_max_live.h"
 #include "dlss5.h"
 #include "dlss5_vulkan.h"
 #include "dlss5_settings.h"
+#include "dlss5_other_mod.h"
 #include "frame_gen_target.h"
 #include "dlssg_preset_policy.h"
 #include "dlssg_preset_switch_policy.h"
@@ -88,6 +98,9 @@ inline bool LivePresetGpu() noexcept { return NativeDlssgPresetGpu() || UseAmper
 #include <sl_pcl.h>
 #include <sl_reflex.h>
 #include <nvsdk_ngx.h>
+
+#include "scene_feed/camera_only_motion.h"
+#include "scene_feed/discovery.h"
 
 #include <algorithm>
 #include <array>
@@ -140,6 +153,8 @@ std::atomic<uint32_t> gDesiredMultiplier{2u};
 std::atomic<uint32_t> gDesiredXemfgFrames{0};
 std::atomic<bool> gDesiredDynamicMode{false};
 std::atomic<uint32_t> gDynamicTargetFrameRate{0};
+// dmfgmax.1: NVIDIA Dynamic MFG's upper limit (dynamic_max_policy.h), 0 or 2..6.
+std::atomic<uint32_t> gDynamicMaxMultiplier{0};
 std::atomic<uint32_t> gDlssgPresetRequested{2};
 std::atomic<uint32_t> gVsyncMode{0};
 std::atomic<uint32_t> gReflexFrameLimitFps{0};
@@ -338,6 +353,8 @@ OutputPullMaskInitEvidence gOutputPullMaskVulkanInit;
 thread_local entry_detour::Snapshot gAmpereNativeInitBoundary{};
 thread_local uint64_t gAmpereNativeInitTicket = 0;
 std::atomic<bool> gModuleInventoryDirty{true};
+// dlss5import.2: a module was loaded or unloaded since the worker last looked for another DLSS 5 mod.
+std::atomic<bool> gDlss5ModulesDirty{true};
 // A host can shut Streamline down and initialize it again before it has a
 // device (Cyberpunk 2077 calls slInit twice at startup). A plug-in we retain
 // across that slShutdown is never unloaded, so the next slInit reuses its
@@ -434,6 +451,10 @@ struct ControlConfig
     uint32_t multiplier = 2u;
     bool dynamic = false;
     uint32_t dynamicTargetFrameRate = 0;
+    // dmfgmax.1: the most frames NVIDIA's Dynamic MFG may use, as the NVIDIA app's RTX 50 driver setting
+    // (dynamic_max_policy.h): 0 leaves the driver's value, 2..6 a multiplier. Streamline reads it when its DLSS-G
+    // plug-in starts, so a change applies at the next game start.
+    uint32_t dynamicMaxMultiplier = 0;
     // latency.1: the game / driver preset by default (was B, whose forced UI recomposition costs about 1.5 ms of GPU
     // time per 4x batch). A saved B without "dlssgDefaults" (written before latency.1, mostly the old default) reads as
     // game / driver; the menu writes the marker with any preset it saves.
@@ -444,6 +465,9 @@ struct ControlConfig
     uint32_t dlssRrPreset = 0;
     dlss5::Settings dlss5{};
     uint32_t vsyncMode = 0;
+    // vsyncdefault.1: the player chose vsyncMode in the menu ("vsyncChosen"); unchosen, Game is Off on a chain
+    // whose frame generation the mod adds (vsync_control.h).
+    bool vsyncChosen = false;
     uint32_t reflexFrameLimitFps = 0;
     // XeSS MFG runs under OptiScaler only; its menu owns the frame count. The model
     // XeFG's extra frames use: 0 our port of Intel's MFG model, 1 XeFG's own 2x model, read at
@@ -456,9 +480,10 @@ struct ControlConfig
     bool xessVulkan = false;
     uint32_t xessVulkanFrames = 0;
     // XeMFG standalone, RTXMFG as the XeFG host without OptiScaler (xess/d3d12_host.h, and the
-    // Vulkan host above as the product's), off by default; xemfgFrames is its frame count (2-6, 0 = the fixed
+    // Vulkan host above as the product's), off by default; xemfgFrames is its frame count (2-6, 1 = Off, 0 = the fixed
     // multiplier, Follow = 2X). Takeover happens at a swap chain's creation: switching on applies after a restart.
     bool xemfgStandalone = false;
+    bool xemfgBlockHudless = false;
     uint32_t xemfgFrames = 0;
     // XeMFG standalone's Dynamic MFG (xess/xemfg_dynamic.h), up to xemfgFrames: its target (0 = the FPS
     // limit, else just under the refresh rate), rounding (0 at most, 1 nearest, 2 at least), 1X allowed, "Use target as
@@ -627,6 +652,19 @@ struct ControlRouteRecord
 using UiInputSnapshot = ui_input_coherence::Snapshot;
 
 LastGameOptions gLastGameOptions;
+dlssg_reporting::History gDlssgHistory;
+using DlssgChoice = dlssg_reporting::Choice;
+DlssgChoice SubmittedChoice(const sl::DLSSGOptions& options) noexcept
+{
+    switch (options.mode)
+    {
+    case sl::DLSSGMode::eOff: return DlssgChoice::Off;
+    case sl::DLSSGMode::eAuto: return DlssgChoice::Auto;
+    case sl::DLSSGMode::eDynamic: return DlssgChoice::Dynamic;
+    case sl::DLSSGMode::eOn: return dlssg_reporting::Generated(options.numFramesToGenerate);
+    default: return DlssgChoice::Unknown;
+    }
+}
 RetainedFeatureIdentity gRetainedFrameGenerationFeature;
 RetainedFeatureIdentity gFreshRecreatedFrameGenerationFeature;
 AcceptedOffEvidence gAcceptedOffEvidence;
@@ -650,13 +688,21 @@ frame_telemetry::PresentCounter gFpsPresentCounter;
 // the window copy is gFpsTelemetryMutex's.
 std::mutex gDlssgPresentedMutex;
 frame_telemetry::DlssgPresentedCounter gDlssgPresented;
+// frame_telemetry::PreferDlssgPresented: SceneFeed's DLSS-G seat is running.
+std::atomic<bool> gPreferDlssgPresented{false};
 frame_telemetry::DlssgPresentedTotals gFpsWindowDlssgPresented;
+// frame_telemetry::SeatDlssgPresented (alpha.26): the seat's own samples, and the window's copy (gFpsTelemetryMutex's).
+std::mutex gSeatPresentedMutex;
+frame_telemetry::SeatPresentedTotals gSeatPresented;
+frame_telemetry::SeatPresentedTotals gFpsWindowSeatPresented;
 std::array<uint64_t, temporal_interval_trace::kFirstSampleHandleCapacity>
     gFpsWindowFirstSamples{};
 bool gFpsTelemetryActive = false;
 LARGE_INTEGER gIntervalFpsWindowStart{};
 std::array<uint64_t, temporal_interval_trace::kFirstSampleHandleCapacity>
     gIntervalFpsWindowFirstSamples{};
+// The seat's samples at the interval window's start (alpha.27; UpdateFpsTelemetryWithoutPresentCallback).
+frame_telemetry::SeatPresentedTotals gIntervalFpsWindowSeatPresented;
 std::mutex gFpsTelemetryMutex;
 
 HMODULE ModuleFromAddress(const void* address);
@@ -811,16 +857,37 @@ void WriteLogLine(const wchar_t* message, bool stamped)
     }
 }
 
-// 4096: the startup banner's base= list passes 2048 characters, and a shorter buffer would truncate its
-// session-diagnostics label and output fields.
+// A line fits 4096 characters on the stack. A longer one is formatted again on the heap at its full length: the
+// startup banner's base= list alone passes 5,000 characters, and V1.8 beta.1's first cut lost everything after
+// "+scenefeed.18+s" (the later labels, the session-diagnostics label and the output fields).
 void Log(const wchar_t* format, ...)
 {
     wchar_t message[4096]{};
     va_list args;
     va_start(args, format);
-    _vsnwprintf_s(message, _countof(message), _TRUNCATE, format, args);
+    va_list count, full;
+    va_copy(count, args);
+    va_copy(full, args);
+    const int written = _vsnwprintf_s(message, _countof(message), _TRUNCATE, format, args);
     va_end(args);
-    WriteLogLine(message, false);
+    std::wstring longer;
+    if (written < 0) {
+        const int length = _vscwprintf(format, count);
+        if (length >= int(_countof(message))) {
+            try {
+                longer.resize(size_t(length) + 1);
+                if (_vsnwprintf_s(longer.data(), longer.size(), _TRUNCATE, format, full) >= 0)
+                    longer.resize(size_t(length));
+                else
+                    longer.clear();
+            } catch (...) {
+                longer.clear();
+            }
+        }
+    }
+    va_end(count);
+    va_end(full);
+    WriteLogLine(longer.empty() ? message : longer.c_str(), false);
 }
 
 // Hook-state lines repeat on every module rescan; a beta writes each distinct line once.
@@ -1017,17 +1084,11 @@ uint32_t AmpereAdvertisedMaximum() noexcept
         ampere_backend::RingMaximumGeneratedFrames());
 }
 
+// 1 is the menu's Off on every GPU (fgoff.1; RTX 30/20 had it first): BuildAdjustedOptions sends DLSS-G Off, and DLSS
+// upscaling is left alone.
 uint32_t EffectiveMultiplier(const ControlConfig& control) noexcept
 {
-    if (UseAmpere())
-    {
-        return std::clamp(control.multiplier, 1u, SafeMaximumMultiplier());
-    }
-    else
-    {
-        return std::clamp(control.multiplier, kMinimumMultiplier,
-            SafeMaximumMultiplier());
-    }
+    return std::clamp(control.multiplier, 1u, SafeMaximumMultiplier());
 }
 
 ui_input_coherence::Generation CurrentUiInputGeneration() noexcept
@@ -1207,6 +1268,12 @@ frame_telemetry::DlssgPresentedTotals ReadDlssgPresented() noexcept
     return gDlssgPresented.Totals();
 }
 
+frame_telemetry::SeatPresentedTotals ReadSeatPresented() noexcept
+{
+    std::lock_guard lock(gSeatPresentedMutex);
+    return gSeatPresented;
+}
+
 // outputSource kFpsOutputDlssgPresented ignores outputFrames/outputAvailable:
 // the output is DLSS-G's own count of the window's real frames.
 void UpdateFpsTelemetryForOutputPresent(uint32_t outputFrames,
@@ -1233,6 +1300,7 @@ void UpdateFpsTelemetryForOutputPresent(uint32_t outputFrames,
                 intervalTrace.firstSampleCounters[index].samples;
         }
         gFpsWindowDlssgPresented = ReadDlssgPresented();
+        gFpsWindowSeatPresented = ReadSeatPresented();
         return;
     }
 
@@ -1266,15 +1334,28 @@ void UpdateFpsTelemetryForOutputPresent(uint32_t outputFrames,
     };
     uint32_t dlssMilli = gFpsWindowOutputAvailable ? rateMilli(gFpsWindowOutputFrames) : 0u;
     uint32_t source = gFpsWindowOutputAvailable ? outputSource : 0u;
+    uint32_t seatRealMilli = 0;
     if (outputSource == kFpsOutputDlssgPresented)
     {
         const auto presented = ReadDlssgPresented();
-        dlssMilli = frame_telemetry::DlssgPresentedRateMilli(gFpsWindowDlssgPresented,
-            presented, realFrames, frequency, elapsedTicks, now.QuadPart);
+        const auto seat = ReadSeatPresented();
+        // SceneFeed's seat counts its own real frames (alpha.26); otherwise the interval trace's real frames key it.
+        if (gPreferDlssgPresented.load(std::memory_order_acquire))
+        {
+            dlssMilli = frame_telemetry::SeatPresentedRateMilli(gFpsWindowSeatPresented, seat,
+                frequency, elapsedTicks, now.QuadPart);
+            // dmfgmax.3: and its real rate, which the trace's per-handle counts undercount there.
+            seatRealMilli = frame_telemetry::SeatRealRateMilli(gFpsWindowSeatPresented, seat,
+                frequency, elapsedTicks, now.QuadPart);
+        }
+        else
+            dlssMilli = frame_telemetry::DlssgPresentedRateMilli(gFpsWindowDlssgPresented,
+                presented, realFrames, frequency, elapsedTicks, now.QuadPart);
         source = dlssMilli ? outputSource : 0u;
         gFpsWindowDlssgPresented = presented;
+        gFpsWindowSeatPresented = seat;
     }
-    gRealFpsMilli.store(rateMilli(realFrames), std::memory_order_relaxed);
+    gRealFpsMilli.store(seatRealMilli ? seatRealMilli : rateMilli(realFrames), std::memory_order_relaxed);
     gDlssFpsMilli.store(dlssMilli, std::memory_order_relaxed);
     gFpsOutputSource.store(source, std::memory_order_relaxed);
     gFpsSampleWindowMs.store(static_cast<uint32_t>(
@@ -1299,6 +1380,7 @@ void ResetIntervalFpsWindow(
         gIntervalFpsWindowFirstSamples[index] =
             intervalTrace.firstSampleCounters[index].samples;
     }
+    gIntervalFpsWindowSeatPresented = ReadSeatPresented();
 }
 
 void UpdateFpsTelemetryWithoutPresentCallback()
@@ -1393,8 +1475,23 @@ void UpdateFpsTelemetryWithoutPresentCallback()
     gRealFpsMilli.store(rateMilli(realFrames), std::memory_order_relaxed);
     // The selected mode and the latest GetState result are not output counts
     // for this time window. Keep the real rate if DXGI telemetry is unavailable.
-    gDlssFpsMilli.store(0, std::memory_order_relaxed);
-    gFpsOutputSource.store(0, std::memory_order_relaxed);
+    // SceneFeed's DLSS-G seat counts DLSS-G's presented batches itself, one a
+    // real frame, so its rate stands here too (alpha.27): no present sampler
+    // runs in its games (Fallen Order on alpha.26: DLSS FPS still unavailable,
+    // this path writing 0 over it).
+    uint32_t dlssMilli = 0;
+    if (gPreferDlssgPresented.load(std::memory_order_acquire))
+    {
+        const auto seat = ReadSeatPresented();
+        dlssMilli = frame_telemetry::SeatPresentedRateMilli(gIntervalFpsWindowSeatPresented,
+            seat, frequency, elapsedTicks, now.QuadPart);
+        // dmfgmax.3: the seat's real rate over the trace's per-handle count (1.0 real at 118 DLSS in Fallen Order).
+        if (const uint32_t seatReal = frame_telemetry::SeatRealRateMilli(gIntervalFpsWindowSeatPresented,
+                seat, frequency, elapsedTicks, now.QuadPart))
+            gRealFpsMilli.store(seatReal, std::memory_order_relaxed);
+    }
+    gDlssFpsMilli.store(dlssMilli, std::memory_order_relaxed);
+    gFpsOutputSource.store(dlssMilli ? kFpsOutputDlssgPresented : 0u, std::memory_order_relaxed);
     gFpsSampleWindowMs.store(static_cast<uint32_t>(
         std::min<uint64_t>(UINT32_MAX,
             (elapsedTicks * 1000u + frequency / 2u) / frequency)),
@@ -1659,6 +1756,7 @@ bool BridgeReady()
                 gActiveNgxProviderBase.load(std::memory_order_acquire))))
             && gFirstCreateMidpointReady.load(std::memory_order_acquire),
         awaitingOptions,
+        AdaProviderWithoutGate(),
     };
     const UniversalRouteFailure failure =
         universal_route_policy::EvaluateReadiness(state);
@@ -1779,6 +1877,11 @@ bool TryParseControl(const char* data, size_t size, ControlConfig& control)
         && !TryParseUnsigned(content, "dynamicTargetFrameRate", 0, 1000,
             parsed.dynamicTargetFrameRate))
         return false;
+    // dmfgmax.1: a value this build does not offer is no limit, not a rejected file.
+    uint32_t dynamicMax = 0;
+    if (FindJsonValue(content, "dynamicMaxMultiplier", targetOffset)
+        && TryParseUnsigned(content, "dynamicMaxMultiplier", 0, 6, dynamicMax))
+        parsed.dynamicMaxMultiplier = dynamic_max_policy::Normalize(dynamicMax);
 
     size_t presetOffset = 0;
     if (FindJsonValue(content, "dlssgPreset", presetOffset)
@@ -1810,6 +1913,11 @@ bool TryParseControl(const char* data, size_t size, ControlConfig& control)
     if (FindJsonValue(content, "vsyncMode", pacingOffset)
         && !TryParseUnsigned(content, "vsyncMode", 0, 2, parsed.vsyncMode))
         return false;
+    uint32_t vsyncChosen = 0;
+    if (FindJsonValue(content, "vsyncChosen", pacingOffset)
+        && !TryParseUnsigned(content, "vsyncChosen", 0, 1, vsyncChosen))
+        return false;
+    parsed.vsyncChosen = vsyncChosen != 0;
     if (FindJsonValue(content, "reflexFrameLimitFps", pacingOffset)
         && !TryParseUnsigned(content, "reflexFrameLimitFps", 0, 1000,
             parsed.reflexFrameLimitFps))
@@ -1829,11 +1937,15 @@ bool TryParseControl(const char* data, size_t size, ControlConfig& control)
         && !TryParseUnsigned(content, "xemfgStandalone", 0, 1, xemfgStandalone))
         return false;
     parsed.xemfgStandalone = xemfgStandalone != 0;
+    if (FindJsonValue(content, "xemfgBlockHudless", xessOffset)
+        && (!TryParseBoolean(content, "xemfgBlockHudless", parsed.xemfgBlockHudless)
+            || !ui_status_json::ValueEnd(content, xessOffset + (parsed.xemfgBlockHudless ? 4 : 5))))
+        return false;
     if (FindJsonValue(content, "xemfgStreamline", xessOffset)
         && !TryParseUnsigned(content, "xemfgStreamline", 0, 2, parsed.xemfgStreamline))
         return false;
     if (FindJsonValue(content, "xemfgFrames", xessOffset)
-        && !TryParseUnsigned(content, "xemfgFrames", 2, 6, parsed.xemfgFrames))
+        && !TryParseUnsigned(content, "xemfgFrames", 1, 6, parsed.xemfgFrames))
         return false;
     // Dynamic MFG for XeMFG standalone.
     uint32_t xemfgDynamic = 0, xemfgAllow1x = 1, xemfgTargetAsCap = 0;
@@ -1944,7 +2056,7 @@ ControlConfig ReadInitialControl()
     wchar_t value[16]{};
     const DWORD length = GetEnvironmentVariableW(
         MFG_ENV_PREFIX_W L"ACTIVE_MULTIPLIER", value, _countof(value));
-    if (length == 1 && value[0] >= L'2' && value[0] <= L'6')
+    if (length == 1 && value[0] >= L'1' && value[0] <= L'6')   // 1: Off (fgoff.1)
     {
         control.multiplier = static_cast<uint32_t>(value[0] - L'0');
         control.followGame = false; // Preserve an explicit environment override.
@@ -1987,11 +2099,13 @@ ControlConfig EffectiveControl(const ControlConfig& saved) noexcept
     effective.followGame = true;
     effective.dynamic = false;
     effective.dynamicTargetFrameRate = 0;
+    effective.dynamicMaxMultiplier = dynamic_max_policy::kNoLimit;
     effective.dlssgPreset = dlssg_preset::kGameOrDriver;
     effective.dlssSrPreset = dlss_sr::kGameOrDriver;
     effective.dlssRrPreset = dlss_sr::kGameOrDriver;
     effective.dlss5.enabled = false;
     effective.vsyncMode = 0;
+    effective.vsyncChosen = true;   // OptiScaler owns presentation: the game's V-Sync, as before vsyncdefault.1
     effective.reflexFrameLimitFps = 0;
     effective.dynamicExperimental56 = false;
     effective.generatedOnlyDebug = false;
@@ -2043,6 +2157,166 @@ uint32_t ReadInitialDlssgPreset() noexcept
     catch (...) { return dlssg_preset::kGameOrDriver; }
 }
 
+// dmfgmax.1: Streamline's reads of the Dynamic MFG limit key (dynamic_max_policy.h), the last one kept. The
+// DLSS-G plug-in reads it once per start, so that read holds the limit until the game restarts.
+struct DynamicMaxReadState
+{
+    uint64_t reads = 0;
+    uint64_t overrides = 0;
+    int32_t lastResult = 0;
+    bool lastWritable = false;
+    bool driverValid = false;
+    uint32_t driverGenerated = 0;
+    // Generated frames the plug-ins hold (our startup answer, the driver's, or a live write; 0 none) and the choice
+    // that answered.
+    uint32_t receivedGenerated = 0;
+    uint32_t answeredChoice = 0;
+    // dmfgmax.2: every value a startup read was answered with (bit n: n generated frames), which a plug-in's copy
+    // may hold before our first live write to it.
+    uint32_t answeredMask = 0;
+};
+std::mutex gDynamicMaxReadMutex;
+DynamicMaxReadState gDynamicMaxRead;
+
+// dmfgmax.2: the last live pass (ApplyDynamicMaxLive), under gDynamicMaxReadMutex.
+struct DynamicMaxLiveSummary
+{
+    uint32_t target = 0;       // generated frames it aimed at
+    uint32_t applicable = 0;   // loaded plug-ins that carry the limit
+    uint32_t written = 0;      // of those, holding the target afterwards
+    uint32_t attempts = 0;     // failed passes at this target
+    uint64_t readsAtTarget = 0;
+    dynamic_max_live::Failure failure = dynamic_max_live::Failure::eNone;
+    bool ran = false;
+};
+DynamicMaxLiveSummary gDynamicMaxLive;
+
+DynamicMaxReadState ReadDynamicMaxState()
+{
+    std::lock_guard lock(gDynamicMaxReadMutex);
+    return gDynamicMaxRead;
+}
+
+uint32_t DynamicMaxChoiceForRead() noexcept
+{
+    // The plug-in can start before the worker published control (as ReadInitialDlssgPreset).
+    if (gControlReady.load(std::memory_order_acquire))
+        return gDynamicMaxMultiplier.load(std::memory_order_acquire);
+    try { return dynamic_max_policy::Normalize(EffectiveControl(ReadInitialControl()).dynamicMaxMultiplier); }
+    catch (...) { return dynamic_max_policy::kNoLimit; }
+}
+
+int32_t FilterDynamicMaxRead(uint32_t id, int32_t result, dlssg_preset::Setting* setting, bool writable,
+    HMODULE caller) noexcept
+{
+    const uint32_t choice = DynamicMaxChoiceForRead();
+    uint32_t driverGenerated = 0;
+    const bool owned = setting && writable;
+    const bool driverValid = owned && dynamic_max_policy::DriverValue(id, result, *setting, driverGenerated);
+    // dmfgmax.2: answered even without a limit of ours (the driver's value, else 5 = none), so the plug-in's copy is
+    // set and a later change can be written there live.
+    const uint32_t answer = dynamic_max_policy::Answer(choice, driverValid, driverGenerated);
+    const bool overridden = owned && dynamic_max_policy::OverrideRead(id, result, *setting, answer);
+    const uint32_t received = dynamic_max_policy::Received(overridden, answer, driverValid, driverGenerated);
+    uint64_t reads = 0;
+    {
+        std::lock_guard lock(gDynamicMaxReadMutex);
+        reads = ++gDynamicMaxRead.reads;
+        if (overridden)
+        {
+            ++gDynamicMaxRead.overrides;
+            gDynamicMaxRead.answeredMask |= 1u << answer;
+        }
+        gDynamicMaxRead.lastResult = result;
+        gDynamicMaxRead.lastWritable = owned;
+        gDynamicMaxRead.driverValid = driverValid;
+        gDynamicMaxRead.driverGenerated = driverGenerated;
+        gDynamicMaxRead.receivedGenerated = received;
+        gDynamicMaxRead.answeredChoice = choice;
+    }
+    if (reads <= 16)
+    {
+        try
+        {
+            const std::wstring path = caller ? LoadedModulePath(caller) : std::wstring();
+            Log(L"Dynamic MFG limit DRS read %llu: result=%d writable=%d driver=%ls%u choice=%ux answer=%ls "
+                L"received=%u generated caller=%ls",
+                static_cast<unsigned long long>(reads), result, owned, driverValid ? L"" : L"none/",
+                driverGenerated, choice, overridden ? L"ours" : L"driver's", received,
+                path.empty() ? L"unknown" : path.c_str());
+        }
+        catch (...) {}
+    }
+    return overridden ? dlssg_preset::kOk : result;
+}
+
+// One filter for every DRS key besides the DLSS-G preset: the Dynamic MFG limit here, the DLSS SR and RR
+// presets in dlss_sr.
+int32_t FilterDrsSetting(uint32_t id, int32_t result, dlssg_preset::Setting* setting, bool writable,
+    HMODULE caller) noexcept
+{
+    if (id == dynamic_max_policy::kSettingId)
+        return FilterDynamicMaxRead(id, result, setting, writable, caller);
+    return dlss_sr::FilterDrsRead(id, result, setting, writable, caller);
+}
+
+// The status fragment: the saved limit, what the plug-in's read received, the highest multiplier Dynamic can
+// present, and whether a saved change waits for a restart.
+uint32_t DynamicRunningMultiplier() noexcept;
+
+std::string DynamicMaxStatusJson(uint32_t desiredChoice, uint32_t numFramesToGenerateMax)
+{
+    const auto state = ReadDynamicMaxState();
+    DynamicMaxLiveSummary live{};
+    {
+        std::lock_guard lock(gDynamicMaxReadMutex);
+        live = gDynamicMaxLive;
+    }
+    const bool seen = state.reads != 0;
+    const uint32_t ceiling = seen ? dynamic_max_policy::Ceiling(numFramesToGenerateMax, state.receivedGenerated) : 0;
+    const bool restart = dynamic_max_policy::RestartRequired(seen, state.receivedGenerated, desiredChoice,
+        state.driverValid, state.driverGenerated, numFramesToGenerateMax);
+    return std::string(",\"dynamicMaxMultiplier\":") + std::to_string(dynamic_max_policy::Normalize(desiredChoice))
+        + ",\"dynamicMaxReads\":" + std::to_string(state.reads)
+        + ",\"dynamicMaxOverrides\":" + std::to_string(state.overrides)
+        + ",\"dynamicMaxLastResult\":" + std::to_string(state.lastResult)
+        + ",\"dynamicMaxDriverValid\":" + (state.driverValid ? "true" : "false")
+        + ",\"dynamicMaxDriverGenerated\":" + std::to_string(state.driverGenerated)
+        + ",\"dynamicMaxReceivedGenerated\":" + std::to_string(state.receivedGenerated)
+        + ",\"dynamicMaxCeiling\":" + std::to_string(ceiling)
+        + ",\"dynamicMaxRestartRequired\":" + (restart ? "true" : "false")
+        // dmfgmax.2: the last live change in the loaded plug-ins.
+        + ",\"dynamicMaxLiveRan\":" + (live.ran ? "true" : "false")
+        + ",\"dynamicMaxLiveTarget\":" + std::to_string(live.target)
+        + ",\"dynamicMaxLivePlugins\":" + std::to_string(live.applicable)
+        + ",\"dynamicMaxLiveWritten\":" + std::to_string(live.written)
+        + ",\"dynamicMaxLiveFailure\":\"" + dynamic_max_live::FailureName(live.failure) + "\""
+        + ",\"dynamicRunningMultiplier\":" + std::to_string(DynamicRunningMultiplier());
+}
+
+// dmfgmax.3: the multiplier Dynamic MFG presents now: DLSS-G's own count on its latest evaluation (count + 1) while
+// that is under 250 ms old. 0 otherwise: Streamline evaluates nothing at 1x, so the menu then reads the FPS ratio.
+uint32_t DynamicRunningMultiplier() noexcept
+{
+    if (!gAppliedFrameGenerationOn.load(std::memory_order_acquire)
+        || !gAppliedDynamicTargetValid.load(std::memory_order_acquire)) return 0;
+    const auto trace = temporal_interval_trace::ReadSnapshot();
+    LARGE_INTEGER now{}, frequency{};
+    if (!trace.lastValidQpc || !QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&frequency)
+        || now.QuadPart < trace.lastValidQpc || now.QuadPart - trace.lastValidQpc > frequency.QuadPart / 4) return 0;
+    return trace.lastCount >= 1 && trace.lastCount <= 5 ? static_cast<uint32_t>(trace.lastCount) + 1 : 0;
+}
+
+// The highest multiplier applied Dynamic options can present, for DLSS 5 Auto, the log and the menu: the
+// plug-in's maximum under the limit its read received (none while no read was seen), within the safe maximum.
+uint32_t AppliedDynamicCeiling(uint32_t safeMaximumMultiplier, uint32_t numFramesToGenerateMax)
+{
+    const auto state = ReadDynamicMaxState();
+    const uint32_t ceiling = dynamic_max_policy::Ceiling(numFramesToGenerateMax,
+        state.reads ? state.receivedGenerated : 0);
+    return ceiling ? std::min(ceiling, safeMaximumMultiplier) : safeMaximumMultiplier;
+}
+
 std::wstring ResolveConfigPath(HMODULE, const std::wstring& executableDirectory)
 {
     // The integrated UI owns this transport; an old CET script is not a
@@ -2056,14 +2330,19 @@ std::wstring ResolveStatusPath(const std::wstring& configPath,
     return unified_control_paths::Status(configPath, executableDirectory);
 }
 
-uint64_t StoreControl(const ControlConfig& control)
+void StoreControl(const ControlConfig& control, bool nativeChanged)
 {
     std::lock_guard controlLock(gControlSnapshotMutex);
+    // XeMFG can change on its own. Publish its count even when the native DLSS-G revision stays put,
+    // before ConfigureXemfg makes a newly enabled Streamline route visible to the game.
+    gDesiredXemfgFrames.store(control.xemfgFrames, std::memory_order_relaxed);
+    if (!nativeChanged) return;
     gDesiredFollowGame.store(control.followGame, std::memory_order_relaxed);
     gDesiredMultiplier.store(control.multiplier, std::memory_order_relaxed);
-    gDesiredXemfgFrames.store(control.xemfgFrames, std::memory_order_relaxed);
     gDesiredDynamicMode.store(control.dynamic, std::memory_order_relaxed);
     gDynamicTargetFrameRate.store(control.dynamicTargetFrameRate, std::memory_order_relaxed);
+    gDynamicMaxMultiplier.store(dynamic_max_policy::Normalize(control.dynamicMaxMultiplier),
+        std::memory_order_release);   // dmfgmax.2: the worker also publishes it without a revision (PublishDynamicMax)
     gDlssgPresetRequested.store(control.dlssgPreset, std::memory_order_relaxed);
     gVsyncMode.store(control.vsyncMode, std::memory_order_relaxed);
     gReflexFrameLimitFps.store(control.reflexFrameLimitFps, std::memory_order_relaxed);
@@ -2076,9 +2355,8 @@ uint64_t StoreControl(const ControlConfig& control)
         std::memory_order_relaxed);
     temporal_interval_trace::SetEnabled(gpu_dispatch::UsesNativeProgram() || UseAmpere()
         || control.intervalLogging);
-    const uint64_t revision = gDesiredRevision.fetch_add(1, std::memory_order_release) + 1;
+    gDesiredRevision.fetch_add(1, std::memory_order_release);
     gControlReady.store(true, std::memory_order_release);
-    return revision;
 }
 
 ControlSnapshot ReadControlSnapshot()
@@ -2127,7 +2405,7 @@ ControlSnapshot ReadControlSnapshot()
 void PublishLiveBridge(const ControlConfig& control)
 {
     wchar_t multiplier[2]{ static_cast<wchar_t>(L'0' + std::clamp(
-        control.multiplier, kMinimumMultiplier, kMaximumMultiplier)), L'\0' };
+        control.multiplier, 1u, kMaximumMultiplier)), L'\0' };
     wchar_t target[16]{};
     swprintf_s(target, L"%u", control.dynamicTargetFrameRate);
     SetEnvironmentVariableW(MFG_ENV_PREFIX_W L"ACTIVE_MULTIPLIER", multiplier);
@@ -2195,10 +2473,11 @@ uint32_t XessVulkanFrames(const ControlConfig& control) noexcept
     return control.xessVulkanFrames ? control.xessVulkanFrames : control.followGame ? 2u : control.multiplier;
 }
 
-// XeMFG standalone's frame count, the same fallback.
+// XeMFG standalone's frame count, the same fallback. 1 is the menu's XeMFG Off (fgoff.1), only when saved as XeMFG's
+// own count: the fallback never turns XeMFG off, so DLSS-G's Off does not carry over to a switch turned on later.
 uint32_t XemfgFrames(const ControlConfig& control) noexcept
 {
-    return std::clamp<uint32_t>(control.xemfgFrames ? control.xemfgFrames : control.followGame ? 2u : control.multiplier, 2, 6);
+    return xess_streamline_provider::RequestedFrames(control.xemfgFrames, control.followGame, control.multiplier);
 }
 
 // Both hosts take the switch; the Vulkan host also the harness builds' xessVulkan key.
@@ -2209,13 +2488,18 @@ void ConfigureXemfg(const ControlConfig& control) noexcept
     // latency.1: live, for every XeFG context sdk_pacing paces (OptiScaler's included).
     sdk_pacing::SetLatencyPacing(control.latencyPacing);
     // Under OptiScaler its XeFG outputs host XeMFG (a saved switch from a session without it stays inert).
+    // fgoff.1: both hosts read a count of 1 as the menu's XeMFG Off, so the harness key's fallback (DLSS-G's Off
+    // included) stays 2 or more.
     xess_vulkan::Configure(control.xessVulkan, control.xemfgStandalone && !optiscaler_host::Detected(),
-        control.xemfgFrames ? XemfgFrames(control) : XessVulkanFrames(control));
+        control.xemfgFrames ? XemfgFrames(control) : std::max(XessVulkanFrames(control), 2u));
     // genswap.1: the switch reaches the Streamline route first (under OptiScaler its own provider route hosts XeMFG);
     // the D3D12 host then asks it whether XeMFG runs as the game's DLSS-G feature or on a chain the host takes over
     // (xess_d3d12::BehindStreamline).
-    xess_streamline_provider::Configure(control.xemfgStandalone && !optiscaler_host::Detected(), control.xemfgStreamline);
-    xess_d3d12::Configure(control.xemfgStandalone, XemfgFrames(control));
+    // #229: the presentation owner is selected at startup, from ReadInitialControl.
+    // A change to this key cannot transfer an existing chain or change its capacity.
+    static const uint32_t startupRoute = control.xemfgStreamline;
+    xess_streamline_provider::Configure(control.xemfgStandalone && !optiscaler_host::Detected(), startupRoute);
+    xess_d3d12::Configure(control.xemfgStandalone, XemfgFrames(control), control.xemfgBlockHudless);
     // The menu's Reflex FPS limit. The game's frames sleep in XeLL while XeMFG generates, where the driver's
     // Reflex limit does not reach them; the hosts apply it to XeFG's presented frames as XeLL's interval.
     xess_d3d12::SetFpsLimit(control.reflexFrameLimitFps);
@@ -2252,10 +2536,9 @@ std::string LatencyPacingStatus(const ControlConfig& control)
 }
 
 // XeMFG standalone's status for the menu, from the host of the game's API.
-std::string XemfgStatus(const ControlConfig& control)
+std::string XemfgStatus(const ControlConfig& control, const xess_vulkan::Snapshot& vulkan)
 {
     const auto d3d12 = xess_d3d12::ReadSnapshot();
-    const auto vulkan = xess_vulkan::ReadSnapshot();
     const bool useVulkan = vulkan.vulkanGame && !d3d12.active;
     std::string state = useVulkan ? vulkan.state : d3d12.state;
     if (useVulkan && control.xemfgStandalone && vulkan.restartNeeded) state = "restart";
@@ -2263,16 +2546,23 @@ std::string XemfgStatus(const ControlConfig& control)
     // genswap.1: "dlssg" while XeMFG runs as the game's DLSS-G feature behind its Streamline.
     const char* source = useVulkan ? (vulkan.inputFrames ? "dlss" : "none")
         : d3d12.behindStreamline && d3d12.source == 1 ? "dlssg"
-        : d3d12.source == 1 ? "streamline" : d3d12.source == 2 ? "dlss" : d3d12.source == 3 ? "xess"
-        : d3d12.source == 4 ? "fsr" : "none";
+        : xemfg_standalone::SourceName(static_cast<xemfg_standalone::Source>(d3d12.source));
     return std::string(",\"xemfgStandalone\":") + (control.xemfgStandalone ? "true" : "false")
+        + ",\"xemfgBlockHudless\":" + (control.xemfgBlockHudless ? "true" : "false")
+        + ",\"xemfgStreamline\":" + std::to_string(control.xemfgStreamline)
+        + ",\"xemfgStreamlineAtStartup\":" + std::to_string(xess_streamline_provider::KeyValue())
         + ",\"xemfgSavedFrames\":" + std::to_string(XemfgFrames(control))
         + ",\"xemfgApi\":\"" + (useVulkan ? "vulkan" : "d3d12") + "\""
         + ",\"xemfgState\":\"" + JsonEscapeUtf8(state) + "\""
         + ",\"xemfgReason\":\"" + JsonEscapeUtf8(useVulkan ? vulkan.reason : d3d12.reason) + "\""
+        + ",\"xemfgD3D12Generation\":" + std::to_string(d3d12.presentGeneration)
+        + ",\"xemfgFirstFailedPresent\":" + std::to_string(d3d12.presentFailures.first)
+        + ",\"xemfgFirstFailedFrame\":" + std::to_string(d3d12.presentFailures.frame)
+        + ",\"xemfgFirstRemovalReason\":" + std::to_string(d3d12.presentFailures.firstRemovalReason)
+        + ",\"xemfgRemovedPresent\":" + std::to_string(d3d12.presentFailures.removed)
         + ",\"xemfgSource\":\"" + source + "\""
         + ",\"xemfgFrames\":" + std::to_string(useVulkan ? vulkan.frames : d3d12.frames)
-        + ",\"xemfgGenerating\":" + ((useVulkan ? vulkan.active : d3d12.generating) ? "true" : "false")
+        + ",\"xemfgGenerating\":" + ((useVulkan ? vulkan.generating : d3d12.generating) ? "true" : "false")
         + ",\"xemfgGameFg\":" + ((useVulkan ? vulkan.gameFrameGeneration : d3d12.gameFrameGeneration) ? "true" : "false")
         + ",\"xemfgFsrFg\":" + (d3d12.fsrFrameGeneration ? "true" : "false")
         + ",\"xemfgRuntime\":\"" + JsonEscapeUtf8(d3d12.runtime) + "\""
@@ -2309,7 +2599,7 @@ std::string XemfgStatus(const ControlConfig& control)
 std::string XessVulkanStatus(const ControlConfig& control)
 {
     const auto vulkan = xess_vulkan::ReadSnapshot();
-    return XemfgStatus(control) + ",\"xessVulkan\":" + (control.xessVulkan ? "true" : "false")
+    return XemfgStatus(control, vulkan) + ",\"xessVulkan\":" + (control.xessVulkan ? "true" : "false")
         + ",\"xessVulkanSavedFrames\":" + std::to_string(control.xessVulkanFrames)
         + ",\"xessVulkanState\":\"" + JsonEscapeUtf8(vulkan.state) + "\""
         + ",\"xessVulkanReason\":\"" + JsonEscapeUtf8(vulkan.reason) + "\""
@@ -2335,7 +2625,11 @@ std::string XessStatusFragment(const ControlConfig& control)
     const uint64_t nativeAge = snapshot->nativeActivityTick && now >= snapshot->nativeActivityTick
         ? now - snapshot->nativeActivityTick : UINT64_MAX;
     const bool nativeActive = snapshot->nativeEnabled && nativeAge <= 2000;
-    const bool xessActive = (snapshot->initialized && snapshot->enabled) || nativeActive;
+    const auto hostPhase = snapshot->host.At(now);
+    const bool trackedActive = snapshot->initialized && snapshot->enabled;
+    const bool xessActive = trackedActive || nativeActive || hostPhase == xess_host::Phase::eActive;
+    const auto& status = snapshot->status;
+    const bool hostStatus = !trackedActive && !nativeActive && hostPhase != xess_host::Phase::eUnknown;
     char numbers[768]{};
     sprintf_s(numbers, ",\"xessAvailable\":true,\"xessHooksActive\":%s,\"xessRuntimeSource\":%u,"
         "\"xessProviderLoaded\":%s,\"xessPortReady\":%s,\"xessInitialized\":%s,"
@@ -2356,6 +2650,7 @@ std::string XessStatusFragment(const ControlConfig& control)
     return numbers
         + std::string(",\"xessModel\":") + std::to_string(control.xessModel)
         + XessVulkanStatus(control)
+        + xess_host::StatusFields(snapshot->host, hostPhase)
         + ",\"xessModelActive\":" + std::to_string(snapshot->modelActive)
         + ",\"xessProviderFailing\":" + (snapshot->providerFailing ? "true" : "false")
         + ",\"xessTensorCores\":" + std::to_string(static_cast<uint32_t>(tensorCores.state))
@@ -2363,7 +2658,7 @@ std::string XessStatusFragment(const ControlConfig& control)
         + ",\"xessTensorCoreFallbacks\":" + std::to_string(std::min<uint64_t>(tensorCores.fallbacks, UINT32_MAX))
         + ",\"xessTensorCoreReason\":\"" + JsonEscapeUtf8(tensorCores.reason) + "\""
         + ",\"xessRuntimeFailure\":\"" + JsonEscapeUtf8(snapshot->runtimeFailure)
-        + "\",\"xessStatus\":\"" + JsonEscapeUtf8(snapshot->status)
+        + "\",\"xessStatus\":\"" + JsonEscapeUtf8(hostStatus ? xess_host::Description(hostPhase) : status)
         + "\",\"xessAdapter\":\"" + JsonEscapeUtf8(snapshot->adapter)
         + "\",\"activeFrameGeneration\":\"" + ActiveFrameGeneration(xessActive) + "\"";
 }
@@ -2552,7 +2847,7 @@ void UpdatePresentationPolicy(const ControlConfig& control)
         ++gPresentationRuntimeEpoch;
     }
     reflex_control::Configure(control.reflexFrameLimitFps, ReflexRuntimeCurrent());
-    vsync_control::Configure(control.vsyncMode);
+    vsync_control::Configure(control.vsyncMode, control.vsyncChosen);
 }
 
 // OptiScaler's model choice for its own XeFG: [XeFG] XeFGModel (or the earlier RtxmfgModel) in the
@@ -3122,7 +3417,11 @@ bool WriteBridgeStatus(const ControlConfig& control, DWORD pid, bool disk = true
         gameFrameGenerationOn ? "true" : "false",
         appliedFrameGenerationOn ? "true" : "false",
         gAppliedDynamicMode.load(std::memory_order_relaxed) ? "dynamic" : "fixed",
-        gAppliedMultiplier.load(std::memory_order_relaxed),
+        // dmfgmax.1: under applied Dynamic options the multiplier is Dynamic's ceiling (the menu's "up to"), not
+        // the fixed multiplier the options carry, which Streamline ignores in that mode.
+        gAppliedDynamicTargetValid.load(std::memory_order_acquire)
+            ? AppliedDynamicCeiling(safeMaximumMultiplier, gNumFramesToGenerateMax.load(std::memory_order_relaxed))
+            : gAppliedMultiplier.load(std::memory_order_relaxed),
         static_cast<double>(gAppliedDynamicTargetFrameRate.load(std::memory_order_relaxed)),
         gAppliedDynamicTargetValid.load(std::memory_order_relaxed) ? "true" : "false",
         gAppliedDynamicExperimental56.load(std::memory_order_relaxed) ? "true" : "false",
@@ -3262,6 +3561,10 @@ bool WriteBridgeStatus(const ControlConfig& control, DWORD pid, bool disk = true
             static_cast<double>(std::isfinite(nr.boostNetworkMs)?nr.boostNetworkMs:-1.0f),nr.scaleFloorHeld?"true":"false",
             nr.d3d11?"true":"false",nr.d3d11Refusal);
         serialized.insert(serialized.rfind('}'),dlss5::settings_json::StatusFields(nr.requested)+fragment);
+        // dlss5import.2: the DLSS 5 mod DLSS 5 passes through to (dlss5_other_mod.h Mod, 0 none).
+        char otherMod[48]{};
+        sprintf_s(otherMod,",\"dlss5OtherMod\":%u",nr.otherMod);
+        serialized.insert(serialized.rfind('}'),otherMod);
     }
     const auto vsync = vsync_control::ReadSnapshot();
     const auto reflex = reflex_control::ReadSnapshot();
@@ -3278,7 +3581,7 @@ bool WriteBridgeStatus(const ControlConfig& control, DWORD pid, bool disk = true
         "\"vsyncOverrideApplied\":%s,\"vsyncPresentationObserved\":%s,"
         "\"vsyncOriginalInterval\":%u,\"vsyncSubmittedInterval\":%u,\"vsyncFailure\":%u,"
         "\"vsyncVulkanSwapchain\":%s,\"vsyncVulkanHook\":%s,"
-        "\"vsyncOriginalPresentMode\":%u,\"vsyncSubmittedPresentMode\":%u,"
+        "\"vsyncOriginalPresentMode\":%u,\"vsyncSubmittedPresentMode\":%u,\"vsyncDefaultOff\":%s,"
         "\"reflexControlAvailable\":%s,\"reflexAppliedKnown\":%s,"
         "\"reflexAppliedFrameLimitUs\":%u,\"reflexLimitPending\":%s,"
         "\"reflexRestorePending\":%s,\"reflexStatus\":%u,\"reflexLastResult\":%u,"
@@ -3291,7 +3594,7 @@ bool WriteBridgeStatus(const ControlConfig& control, DWORD pid, bool disk = true
         vsync.matched ? "true" : "false", vsync.originalInterval, vsync.submittedInterval,
         static_cast<uint32_t>(vsync.failure),
         vsync.vulkanSwapchain ? "true" : "false", vsync.vulkanHook ? "true" : "false",
-        vsync.originalPresentMode, vsync.submittedPresentMode,
+        vsync.originalPresentMode, vsync.submittedPresentMode, vsync.defaultOff ? "true" : "false",
         reflex.eligible && reflex.cachedPointersCovered && reflex.availabilityKnown
             && reflex.lowLatencyAvailable ? "true" : "false",
         reflex.appliedKnown ? "true" : "false", reflex.appliedFrameLimitUs,
@@ -3322,7 +3625,7 @@ bool WriteBridgeStatus(const ControlConfig& control, DWORD pid, bool disk = true
         if (gFlipMeteringForwarded.load(std::memory_order_relaxed)
             && !flipMeteringForwardedReported.exchange(true, std::memory_order_acq_rel))
             Log(L"Ampere flip metering forwarded to the DLSS-G wrapper: dispatchers=%llu forwarded=%llu "
-                L"observing=%d; repeated outputs are admitted only while SetFlipConfig reports metering",
+                L"observing=%d; reuse requires the same metered queue and an ordered S_OK Present",
                 static_cast<unsigned long long>(gWrapperNvapiFilters.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gFlipMeteringForwarded.load(std::memory_order_relaxed)),
                 static_cast<int>(ampere_flip_metering::Observing()));
@@ -3389,10 +3692,19 @@ bool WriteBridgeStatus(const ControlConfig& control, DWORD pid, bool disk = true
             static_cast<uint32_t>(diagnostic.candidateVersion & 0xffffu),
             ampere_backend::LegacySinglePreset() ? "true" : "false");
         serialized.insert(closing, ampere);
+        serialized.insert(serialized.rfind('}'), ampere_status_fields::Startup(diagnostic));
+        serialized.insert(serialized.rfind('}'), ampere_status_fields::Delivery(ampere_flip_metering::gPresentation.Read()));
     }
     if (const auto selection = dlssg_provider_selection::Read(); selection.prepared)
         serialized.insert(serialized.rfind('}'),
             ampere_status_fields::ProviderSelection(selection, JsonEscapeWide(selection.selected.path)));
+    serialized.insert(serialized.rfind('}'), gDlssgHistory.Read().Json(control.multiplier));
+    // dmfgmax.1: NVIDIA Dynamic MFG's limit, as Streamline's plug-in read it.
+    serialized.insert(serialized.rfind('}'), DynamicMaxStatusJson(control.dynamicMaxMultiplier,
+        gNumFramesToGenerateMax.load(std::memory_order_relaxed)));
+    // discovery.1: the game card's engine, store and way in (scene_feed/discovery.h), once it is written.
+    if (const std::string discoveryJson = scene_feed::discovery::StatusJson(); !discoveryJson.empty())
+        serialized.insert(serialized.rfind('}'), discoveryJson);
     const auto publication=status_transport::Publish(gStatusPath,serialized,disk);
     static DWORD lastPrimaryError=ERROR_SUCCESS,lastFallbackError=ERROR_SUCCESS;
     static bool lastFallback=false;
@@ -3666,8 +3978,9 @@ uint32_t ControlRouteSlot(const ControlRouteRecord& route) noexcept
 }
 
 void RecordGameFrameGenerationIntent(const sl::ViewportHandle& viewport,
-    bool enabled) noexcept
+    bool enabled, const sl::DLSSGOptions& requested) noexcept
 {
+    gDlssgHistory.Request(SubmittedChoice(requested));
     gGameFrameGenerationViewport.store(
         static_cast<uint32_t>(viewport), std::memory_order_release);
     gGameFrameGenerationOn.store(enabled, std::memory_order_release);
@@ -3767,8 +4080,10 @@ bool RetainedFeatureStillExactForLiveOnLocked(ControlRouteRecord& route,
 }
 
 void RecordAcceptedSetOptionsLifecycleLocked(ControlRouteRecord& route,
-    const sl::ViewportHandle& viewport, bool enabled) noexcept
+    const sl::ViewportHandle& viewport, bool enabled, DlssgChoice sent) noexcept
 {
+    gDlssgHistory.Submit(enabled ? sent : DlssgChoice::Off, true);
+    ampere_flip_metering::gPresentation.Enable(enabled);
     route.lastAcceptedRevision.store(
         gDesiredRevision.load(std::memory_order_acquire),
         std::memory_order_release);
@@ -3837,12 +4152,13 @@ void RecordAcceptedSetOptionsLifecycleLocked(ControlRouteRecord& route,
 }
 
 void RecordSetOptionsLifecycle(ControlRouteRecord& route,
-    const sl::ViewportHandle& viewport, bool enabled, sl::Result result) noexcept
+    const sl::ViewportHandle& viewport, bool enabled, sl::Result result,
+    DlssgChoice sent = DlssgChoice::Unknown) noexcept
 {
     if (!IsAcceptedControlResult(result))
         return;
     std::lock_guard lifetimeLock(gFrameGenerationLifetimeMutex);
-    RecordAcceptedSetOptionsLifecycleLocked(route, viewport, enabled);
+    RecordAcceptedSetOptionsLifecycleLocked(route, viewport, enabled, sent);
 }
 
 void ResetReleasedPipelineStateLocked(ControlRouteRecord& route) noexcept
@@ -3862,6 +4178,8 @@ void ResetReleasedPipelineStateLocked(ControlRouteRecord& route) noexcept
     route.frameGenerationOffAccepted.store(false,
         std::memory_order_release);
     route.releaseObserved.store(true, std::memory_order_release);
+    gDlssgHistory.Release();
+    ampere_flip_metering::gPresentation.Enable(false);
     gAppliedFrameGenerationOn.store(false, std::memory_order_release);
     xess_d3d12::DlssgApplied(false);   // xemfglive.1
     // Applied/attempted revisions are scoped to the released native feature.
@@ -4002,6 +4320,8 @@ void ObserveAmpereFeatureLifetime(
         route->frameGenerationOffAccepted.store(false,
             std::memory_order_release);
         route->releaseObserved.store(true, std::memory_order_release);
+        gDlssgHistory.Release();
+        ampere_flip_metering::gPresentation.Enable(false);
         gAppliedFrameGenerationOn.store(false, std::memory_order_release);
         xess_d3d12::DlssgApplied(false);   // xemfglive.1
         gAppliedRevision.store(0, std::memory_order_release);
@@ -4362,7 +4682,7 @@ bool ReadLastGameOptions(
 
 void RecordAppliedControl(const ControlSnapshot& snapshot, sl::Result result,
     bool liveReapply, bool uiRecompositionEnabled, bool uiRecompositionForced,
-    uint32_t effectiveMultiplier, bool effectiveDynamicMode,
+    DlssgChoice sent, uint32_t effectiveMultiplier, bool effectiveDynamicMode,
     bool effectiveDynamicExperimental56, bool dynamicOverrideApplied,
     float effectiveDynamicTargetFrameRate, bool effectiveDynamicTargetValid)
 {
@@ -4378,8 +4698,14 @@ void RecordAppliedControl(const ControlSnapshot& snapshot, sl::Result result,
 
     const uint64_t previous = gAppliedRevision.load(std::memory_order_acquire);
     gAppliedDynamicMode.store(effectiveDynamicMode, std::memory_order_relaxed);
-    gAppliedDynamicMaxFrames.store(effectiveDynamicMode ? SafeMaximumMultiplier() : 0u, std::memory_order_relaxed);
-    gAppliedMultiplier.store(effectiveMultiplier, std::memory_order_relaxed);
+    // dmfgmax.1: Dynamic's own ceiling, under the limit the plug-in read at its start.
+    gAppliedDynamicMaxFrames.store(effectiveDynamicMode ? AppliedDynamicCeiling(SafeMaximumMultiplier(),
+        gNumFramesToGenerateMax.load(std::memory_order_relaxed)) : 0u, std::memory_order_relaxed);
+    // Keep revision/retry decisions independent of the diagnostic. A plugin
+    // ceiling can change the submitted count after the requested adjustment.
+    gAppliedMultiplier.store(sent == DlssgChoice::Off ? 1u :
+        sent >= DlssgChoice::X2 && sent <= DlssgChoice::X6 ? static_cast<uint32_t>(sent) :
+        sent == DlssgChoice::Unknown ? 0u : effectiveMultiplier, std::memory_order_relaxed);
     gAppliedDynamicTargetFrameRate.store(
         effectiveDynamicTargetValid ? effectiveDynamicTargetFrameRate : 0.0f,
         std::memory_order_relaxed);
@@ -4405,10 +4731,9 @@ void RecordAppliedControl(const ControlSnapshot& snapshot, sl::Result result,
     if (previous == snapshot.revision)
         return;
     if (snapshot.control.followGame)
-        Log(L"%s follow-game options: dynamic=%d multiplier=%ux result=%d",
+        Log(L"%s follow-game options: accepted=%hs result=%d",
             liveReapply ? L"Live-reapplied" : L"Applied",
-            effectiveDynamicMode, effectiveMultiplier,
-            static_cast<int>(result));
+            dlssg_reporting::Label(sent), static_cast<int>(result));
     else if (snapshot.control.dynamic && !dynamicOverrideApplied)
         Log(L"%s dynamic MFG request not applied: capability=%s; "
             L"preserved game options (%s %ux), result=%d",
@@ -4417,11 +4742,12 @@ void RecordAppliedControl(const ControlSnapshot& snapshot, sl::Result result,
             effectiveDynamicMode ? L"dynamic" : L"fixed",
             effectiveMultiplier, static_cast<int>(result));
     else if (effectiveDynamicMode)
-        Log(L"%s dynamic MFG: target=%u FPS experimental56=%d max=%ux result=%d",
+        Log(L"%s dynamic MFG: target=%u FPS experimental56=%d max=%ux limit=%ux result=%d",
             liveReapply ? L"Live-reapplied" : L"Applied",
             snapshot.control.dynamicTargetFrameRate,
             effectiveDynamicExperimental56,
-            SafeMaximumMultiplier(),
+            AppliedDynamicCeiling(SafeMaximumMultiplier(), gNumFramesToGenerateMax.load(std::memory_order_relaxed)),
+            dynamic_max_policy::Normalize(gDynamicMaxMultiplier.load(std::memory_order_relaxed)),
             static_cast<int>(result));
     else
         Log(L"%s fixed multiplier: %ux, result=%d",
@@ -4479,14 +4805,67 @@ private:
     bool active_ = false;
 };
 
+// xemfgcold.1: Streamline's DLSS-G refuses every count above the maximum its plug-in fixed at its startup
+// (eErrorInvalidState, frame after frame), so a count above it only stalls frame generation: no feature is created,
+// and a generator swap behind Streamline never gets its next one. The count sent is held at that maximum
+// (slDLSSGGetState's numFramesToGenerateMax; RTX 40/50 only, RTX 30/20 report their translated program's), and the log
+// says why, with what NGX's capability parameters held before the plug-in started (ngx_capability_policy.h).
+bool AbovePluginMaximum(const sl::DLSSGOptions& options) noexcept
+{
+    if (options.mode == sl::DLSSGMode::eOff || !gpu_dispatch::UsesNativeProgram()) return false;
+    const uint32_t maximum = gNumFramesToGenerateMax.load(std::memory_order_relaxed);
+    return ngx_capability_policy::WithinPluginMaximum(options.numFramesToGenerate, maximum)
+        != options.numFramesToGenerate;
+}
+
+void HoldWithinPluginMaximum(sl::DLSSGOptions& options, const ControlRouteRecord* route, const wchar_t* path) noexcept
+{
+    if (!AbovePluginMaximum(options)) return;
+    const uint32_t maximum = gNumFramesToGenerateMax.load(std::memory_order_relaxed);
+    const uint32_t asked = options.numFramesToGenerate;
+    options.numFramesToGenerate = ngx_capability_policy::WithinPluginMaximum(asked, maximum);
+    // Once for each maximum and asked count (a stream of options repeats both every frame), a few in all.
+    static std::atomic<uint64_t> lastLogged{0};
+    static std::atomic<uint32_t> lines{0};
+    const uint64_t key = (static_cast<uint64_t>(maximum) << 32) | asked;
+    if (lastLogged.exchange(key, std::memory_order_relaxed) == key
+        || lines.fetch_add(1, std::memory_order_relaxed) >= 8)
+        return;
+    const auto evidence = ampere_backend::ReadCapabilityEvidence();
+    const auto verdict = ngx_capability_policy::Classify(evidence.calls != 0, evidence.readable,
+        evidence.maximumResult, evidence.maximum, evidence.modelResult);
+    const wchar_t* why = ngx_capability_policy::LeavesPluginAtOne(verdict) && maximum == 1
+        ? L"NGX's capability parameters lacked the DLSS-G provider's maximum when the plug-in started"
+        : route && !route->wrapperPatched.load(std::memory_order_acquire)
+            ? L"the plug-in's own clamp was not lifted (wrapper not patched)"
+            : verdict == ngx_capability_policy::Verdict::eUnread
+                ? L"the NGX runtime's capability parameters were never seen (the plug-in read them elsewhere)"
+                : L"the plug-in's startup maximum (the driver's DRS limit or the provider's) is below it";
+    Log(L"DLSS-G frame count held at %u generated (%ux) on the %ls: Streamline's DLSS-G plug-in accepts at most %u "
+        L"(fixed at its startup), asked %u; %ls. NGX capability parameters: DLSSG.MultiFrameCountMax=%u (0x%08X), "
+        L"DLSSG.ModelVersion (0x%08X), FrameGeneration.Available=%u (0x%08X), calls=%u, refused by the mod=%u (%hs)",
+        options.numFramesToGenerate, options.numFramesToGenerate + 1u, path, maximum, asked, why,
+        evidence.maximum, static_cast<uint32_t>(evidence.maximumResult), static_cast<uint32_t>(evidence.modelResult),
+        evidence.available, static_cast<uint32_t>(evidence.availableResult), evidence.calls, evidence.refusedByMod,
+        ngx_capability_policy::VerdictName(verdict));
+}
+
 sl::Result CallRouteSetOptions(ControlRouteRecord& route,
     const sl::ViewportHandle& viewport,
-    const sl::DLSSGOptions& options) noexcept
+    const sl::DLSSGOptions& options, DlssgChoice* sent = nullptr) noexcept
 {
+    if (sent) *sent = SubmittedChoice(options);
     if (auto* original = EntryOriginal(
             route.publicSetOriginal, route.publicSetHandle))
     {
         ScopedInternalControlBypass bypass;
+        if (AbovePluginMaximum(options))
+        {
+            sl::DLSSGOptions held = CopyKnownOptions(options, true);
+            HoldWithinPluginMaximum(held, &route, L"mod's options");
+            if (sent) *sent = SubmittedChoice(held);
+            return original(viewport, held);
+        }
         return original(viewport, options);
     }
     auto* internal = EntryOriginal(
@@ -4496,6 +4875,8 @@ sl::Result CallRouteSetOptions(ControlRouteRecord& route,
     sl::ViewportHandle viewportCopy{
         static_cast<uint32_t>(viewport)};
     sl::DLSSGOptions optionsCopy = CopyKnownOptions(options, false);
+    HoldWithinPluginMaximum(optionsCopy, &route, L"mod's options");
+    if (sent) *sent = SubmittedChoice(optionsCopy);
     viewportCopy.next = &optionsCopy;
     ScopedInternalControlBypass bypass;
     return internal(&viewportCopy, nullptr);
@@ -4566,7 +4947,8 @@ sl::Result SubmitAdjustedOptionsImpl(
         source, snapshot, !liveReapply);
     ApplyPresetSwitchOff(adjusted);
     bool dynamicOverrideApplied = dynamicRequested && DynamicMfgSupported();
-    sl::Result result = submitOptions(adjusted);
+    DlssgChoice sent{};
+    sl::Result result = submitOptions(adjusted, sent);
     sl::Result acceptedResult = result;
     if ((result == sl::Result::eOk || result == sl::Result::eWarnOutOfVRAM)
         && hasState
@@ -4590,7 +4972,8 @@ sl::Result SubmitAdjustedOptionsImpl(
             source, snapshot, !liveReapply);
         ApplyPresetSwitchOff(adjusted);
         dynamicOverrideApplied = true;
-        result = submitOptions(adjusted);
+        const DlssgChoice fallbackSent = sent;
+        result = submitOptions(adjusted, sent);
         if (IsAcceptedControlResult(result))
             acceptedResult = result;
         else
@@ -4600,6 +4983,7 @@ sl::Result SubmitAdjustedOptionsImpl(
             // submission error; neither the requested target nor an older
             // accepted target describes the active options in this case.
             adjusted = acceptedFallback;
+            sent = fallbackSent;
             dynamicOverrideApplied = false;
         }
     }
@@ -4648,6 +5032,8 @@ sl::Result SubmitAdjustedOptionsImpl(
             gAttemptedRevision.store(snapshot.revision,
                 std::memory_order_release);
             gAppliedRevision.store(0, std::memory_order_release);
+            gDlssgHistory.Release();
+            ampere_flip_metering::gPresentation.Enable(false);
             if (gAppliedFrameGenerationOn.exchange(
                     false, std::memory_order_acq_rel))
             {
@@ -4666,7 +5052,7 @@ sl::Result SubmitAdjustedOptionsImpl(
     }
     RecordAppliedControl(snapshot, acceptedResult, liveReapply,
         uiRecompositionEnabled, uiRecompositionEnabled && !GameEnablesUiRecomposition(source),
-        effectiveMultiplier, effectiveDynamicMode,
+        sent, effectiveMultiplier, effectiveDynamicMode,
         effectiveDynamicExperimental56, dynamicOverrideApplied,
         adjusted.dynamicTargetFrameRate, effectiveDynamicTargetValid);
     if (result != acceptedResult)
@@ -4679,12 +5065,12 @@ sl::Result SubmitAdjustedOptionsImpl(
         if (liveFeatureLock.owns_lock())
         {
             RecordAcceptedSetOptionsLifecycleLocked(route, viewport,
-                adjusted.mode != sl::DLSSGMode::eOff);
+                adjusted.mode != sl::DLSSGMode::eOff, sent);
         }
         else
         {
             RecordSetOptionsLifecycle(route, viewport,
-                adjusted.mode != sl::DLSSGMode::eOff, acceptedResult);
+                adjusted.mode != sl::DLSSGMode::eOff, acceptedResult, sent);
         }
         // The lifecycle helper also serves unsnapshotted game calls. Restore
         // the exact revision accepted by this adjusted submission in case a
@@ -4704,8 +5090,8 @@ sl::Result SubmitAdjustedOptions(
     const bool hasState = RouteHasStateFunction(route);
     return SubmitAdjustedOptionsImpl(route, viewport, source, snapshot,
         liveReapply,
-        [&](const sl::DLSSGOptions& adjusted) {
-            return CallRouteSetOptions(route, viewport, adjusted);
+        [&](const sl::DLSSGOptions& adjusted, DlssgChoice& sent) {
+            return CallRouteSetOptions(route, viewport, adjusted, &sent);
         },
         [&](sl::DLSSGState& state, const sl::DLSSGOptions* options) {
             return CallRouteGetState(route, viewport, state, options);
@@ -4713,7 +5099,7 @@ sl::Result SubmitAdjustedOptions(
 }
 
 sl::Result PassPublicSet(ControlRouteRecord& route, const sl::ViewportHandle& viewport,
-    const sl::DLSSGOptions& options) noexcept;
+    const sl::DLSSGOptions& options, DlssgChoice* sent = nullptr) noexcept;
 
 // Live DLSS-G preset switching, on the game's own Streamline calls and
 // under gStreamlineCallMutex. With submit, this call sends the forced Off and
@@ -4757,11 +5143,12 @@ void AdvancePresetSwitch(const sl::ViewportHandle& viewport, bool submit)
             result = SubmitAdjustedOptions(*route, viewport, source, ReadControlSnapshot(), false);
         else
         {
-            result = UseAmpere() ? PassPublicSet(*route, viewport, source)
-                : CallRouteSetOptions(*route, viewport, source);
+            DlssgChoice sent{};
+            result = UseAmpere() ? PassPublicSet(*route, viewport, source, &sent)
+                : CallRouteSetOptions(*route, viewport, source, &sent);
             gLastSetOptionsResult.store(static_cast<int32_t>(result), std::memory_order_relaxed);
             RecordSetOptionsLifecycle(*route, viewport,
-                source.mode != sl::DLSSGMode::eOff && !AmpereAdmissionHeld(), result);
+                source.mode != sl::DLSSGMode::eOff && !AmpereAdmissionHeld(), result, sent);
         }
         if (!IsAcceptedControlResult(result))
             Log(L"DLSS-G preset switch: frame generation On after the re-create failed: result=%d",
@@ -4946,6 +5333,7 @@ bool SameMfgControl(const ControlConfig& left,
         && left.dlssRrPreset == right.dlssRrPreset
         && left.dlss5 == right.dlss5
         && left.vsyncMode == right.vsyncMode
+        && left.vsyncChosen == right.vsyncChosen
         && left.reflexFrameLimitFps == right.reflexFrameLimitFps
         && left.dynamicExperimental56 == right.dynamicExperimental56
         && left.generatedOnlyDebug == right.generatedOnlyDebug;
@@ -6186,13 +6574,17 @@ sl::DLSSGOptions AmpereFixedOptions(const sl::DLSSGOptions& source, bool preserv
 
 sl::Result PassPublicSet(ControlRouteRecord& route,
     const sl::ViewportHandle& viewport,
-    const sl::DLSSGOptions& options) noexcept
+    const sl::DLSSGOptions& options, DlssgChoice* sent) noexcept
 {
     auto* original = EntryOriginal(
         route.publicSetOriginal, route.publicSetHandle);
     if (!original)
         return sl::Result::eErrorNotInitialized;
     ScopedInternalControlBypass bypass;
+    const auto submit = [&](const sl::DLSSGOptions& value) {
+        if (sent) *sent = SubmittedChoice(value);
+        return original(viewport, value);
+    };
     if (UseAmpere())
     {
         sl::DLSSGOptions known{};
@@ -6202,7 +6594,7 @@ sl::Result PassPublicSet(ControlRouteRecord& route,
             return sl::Result::eErrorInvalidParameter;
         if (!CopySupportedOptions(&options, known, true)) return sl::Result::eErrorInvalidParameter;
         const sl::DLSSGOptions fixed = AmpereFixedOptions(known, true);
-        return original(viewport, fixed);
+        return submit(fixed);
     }
     else if (AdaProviderWithoutGate())
     {
@@ -6214,21 +6606,21 @@ sl::Result PassPublicSet(ControlRouteRecord& route,
             return sl::Result::eErrorInvalidParameter;
         if (!CopySupportedOptions(&options, known, true)) return sl::Result::eErrorInvalidParameter;
         if (known.numFramesToGenerate <= 1)
-            return original(viewport, options);
+            return submit(options);
         known.numFramesToGenerate = 1;
-        return original(viewport, known);
+        return submit(known);
     }
     else
     {
-        return original(viewport, options);
+        return submit(options);
     }
 }
 
 // Before the control path is ready, game options pass through unchanged.
 sl::Result PassPublicSetBeforeControl(ControlRouteRecord& route,
-    const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) noexcept
+    const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options, DlssgChoice& sent) noexcept
 {
-    return PassPublicSet(route, viewport, options);
+    return PassPublicSet(route, viewport, options, &sent);
 }
 
 // genswap.1: XeMFG standalone behind the game's Streamline (xess/streamline_provider.h). The switch names the generator
@@ -6359,7 +6751,8 @@ bool GeneratorSwapHolds() noexcept
 }
 
 // The game's options as XeMFG's while XeFG owns the feature: generation On at the menu's XeMFG frame count, within
-// what the wrapper takes (a wrapper whose maximum was not lifted keeps the game's own count).
+// what the wrapper takes (a wrapper whose maximum was not lifted keeps the game's own count). fgoff.1: the menu's XeMFG
+// Off is DLSS-G Off (the game's resource retention kept), so XeFG generates nothing and the game's upscaling runs on.
 sl::DLSSGOptions BuildXemfgStreamlineOptions(const sl::DLSSGOptions& source, const ControlRouteRecord& route,
     bool preserveNext)
 {
@@ -6369,15 +6762,25 @@ sl::DLSSGOptions BuildXemfgStreamlineOptions(const sl::DLSSGOptions& source, con
     // genswap30.1: RTX 30/20 keep the wrapper's own clamp; the count stays within the ring it allocated for XeFG.
     if (UseAmpere())
         wrapperMaximum = std::min(wrapperMaximum, ampere_backend::XefgRingMaximum());
-    adjusted.mode = sl::DLSSGMode::eOn;
+    const uint32_t frames = XemfgFrames(snapshot.control);
+    adjusted.mode = xess_streamline_provider::XemfgOff(frames) ? sl::DLSSGMode::eOff : sl::DLSSGMode::eOn;
     adjusted.numFramesToGenerate = xess_streamline_provider::GeneratedFrames(
-        XemfgFrames(snapshot.control), wrapperMaximum, source.numFramesToGenerate);
+        frames, wrapperMaximum, source.numFramesToGenerate);
+    // Apply the plug-in's startup limit on every entry path, including internal options and state-driven
+    // recounts. Only a count that reached the plug-in belongs in the accepted count and diagnostics.
+    HoldWithinPluginMaximum(adjusted, &route, L"XeMFG options");
     if (snapshot.control.generatedOnlyDebug)
     {
         adjusted.flags = static_cast<sl::DLSSGFlags>(static_cast<uint32_t>(adjusted.flags)
             | static_cast<uint32_t>(sl::DLSSGFlags::eShowOnlyInterpolatedFrame));
     }
     return adjusted;
+}
+
+// The XeMFG count XeMFG's options submit (1: Off), for the swap's recount.
+uint32_t XemfgSubmittedFrames(const sl::DLSSGOptions& options) noexcept
+{
+    return options.mode == sl::DLSSGMode::eOff ? 1u : options.numFramesToGenerate + 1u;
 }
 
 void StripResourceRetention(sl::DLSSGOptions& options) noexcept
@@ -6414,7 +6817,8 @@ void DriveGeneratorSwap(const sl::ViewportHandle& viewport)
     }
     const bool owns = XefgOwnsFrameGeneration();
     const sl::DLSSGOptions xemfg = owns ? BuildXemfgStreamlineOptions(source, *route, false) : sl::DLSSGOptions{};
-    const bool recount = owns && swap.appliedFrames && swap.appliedFrames != xemfg.numFramesToGenerate + 1u;
+    const bool recount = owns && xess_streamline_provider::Recount(GeneratorSwapInputs(), swap.appliedFrames,
+        XemfgSubmittedFrames(xemfg));
     if (!swap.forcedOff && !recount)
         return;
     swap.forcedOff = false;
@@ -6423,11 +6827,12 @@ void DriveGeneratorSwap(const sl::ViewportHandle& viewport)
     sl::Result result = sl::Result::eErrorNotInitialized;
     if (owns)
     {
-        result = CallRouteSetOptions(*route, viewport, xemfg);
+        DlssgChoice sent{};
+        result = CallRouteSetOptions(*route, viewport, xemfg, &sent);
         gLastSetOptionsResult.store(static_cast<int32_t>(result), std::memory_order_relaxed);
-        RecordSetOptionsLifecycle(*route, viewport, true, result);
+        RecordSetOptionsLifecycle(*route, viewport, xemfg.mode != sl::DLSSGMode::eOff, result, sent);
         if (IsAcceptedControlResult(result))
-            swap.appliedFrames = xemfg.numFramesToGenerate + 1u;
+            swap.appliedFrames = XemfgSubmittedFrames(xemfg);
         NoteXemfgOptions(true, source.numFramesToGenerate, xemfg.numFramesToGenerate, result);
     }
     else if (BridgeReady())
@@ -6437,9 +6842,10 @@ void DriveGeneratorSwap(const sl::ViewportHandle& viewport)
         // genswap30.1: back on RTX 30/20's translated program, its own options (the certified ring, startup admission)
         // apply again, as PassPublicSet's.
         const sl::DLSSGOptions submitted = UseAmpere() ? AmpereFixedOptions(source, false) : source;
-        result = CallRouteSetOptions(*route, viewport, submitted);
+        DlssgChoice sent{};
+        result = CallRouteSetOptions(*route, viewport, submitted, &sent);
         gLastSetOptionsResult.store(static_cast<int32_t>(result), std::memory_order_relaxed);
-        RecordSetOptionsLifecycle(*route, viewport, submitted.mode != sl::DLSSGMode::eOff, result);
+        RecordSetOptionsLifecycle(*route, viewport, submitted.mode != sl::DLSSGMode::eOff, result, sent);
     }
     if (!IsAcceptedControlResult(result))
         Log(L"XeMFG generator swap: the game's frame generation options after the swap were refused: result=%d",
@@ -6488,7 +6894,7 @@ sl::Result HandlePublicSetOptions(uint32_t routeSlot,
     const bool enabled = options.mode == sl::DLSSGMode::eOn
         || options.mode == sl::DLSSGMode::eAuto
         || options.mode == sl::DLSSGMode::eDynamic;
-    RecordGameFrameGenerationIntent(viewport, enabled);
+    RecordGameFrameGenerationIntent(viewport, enabled, options);
     // genswap.1: behind Streamline, a feature of the generator the switch no longer names is released first.
     const bool swapHolds = GeneratorSwapHolds();
     // XeMFG standalone replaces the game's DLSS Frame Generation. The game's switch (recorded above)
@@ -6543,9 +6949,9 @@ sl::Result HandlePublicSetOptions(uint32_t routeSlot,
         const sl::Result result = original(viewport, adjusted);
         gSetOptionsSeen.store(true, std::memory_order_release);
         gLastSetOptionsResult.store(static_cast<int32_t>(result), std::memory_order_relaxed);
-        RecordSetOptionsLifecycle(*route, viewport, true, result);
+        RecordSetOptionsLifecycle(*route, viewport, adjusted.mode != sl::DLSSGMode::eOff, result, SubmittedChoice(adjusted));
         if (IsAcceptedControlResult(result))
-            gGeneratorSwap.appliedFrames = adjusted.numFramesToGenerate + 1u;
+            gGeneratorSwap.appliedFrames = XemfgSubmittedFrames(adjusted);
         NoteXemfgOptions(true, options.numFramesToGenerate, adjusted.numFramesToGenerate, result);
         return HostControlResult(result);
     }
@@ -6553,12 +6959,13 @@ sl::Result HandlePublicSetOptions(uint32_t routeSlot,
     if (!gControlReady.load(std::memory_order_acquire)
         || !BridgeReady())
     {
-        const sl::Result result = PassPublicSetBeforeControl(*route, viewport, options);
+        DlssgChoice sent{};
+        const sl::Result result = PassPublicSetBeforeControl(*route, viewport, options, sent);
         gSetOptionsSeen.store(true, std::memory_order_release);
         gLastSetOptionsResult.store(static_cast<int32_t>(result),
             std::memory_order_relaxed);
         // A held request reached Streamline as Off.
-        RecordSetOptionsLifecycle(*route, viewport, !AmpereAdmissionHeld(), result);
+        RecordSetOptionsLifecycle(*route, viewport, !AmpereAdmissionHeld(), result, sent);
         if (route->wrapperPatched && IsAcceptedControlResult(result)
             && !gFrameGenerationCreateObserved.load(
                 std::memory_order_acquire)
@@ -6607,7 +7014,11 @@ sl::Result HandlePublicGetState(uint32_t routeSlot, ControlEntryPath path,
                     || !CopySupportedOptions(options, query, true)) return sl::Result::eErrorInvalidParameter;
                 query = AmpereFixedOptions(query, true);
             }
+            const auto atQuery = ampere_flip_metering::gPresentation.Query();
             const auto result = original(viewport, state, options ? &query : nullptr);
+            const bool available = DlssgStateAvailable(result);
+            ampere_flip_metering::gPresentation.State(atQuery, static_cast<int32_t>(result), available,
+                available ? state.numFramesActuallyPresented : 0);
             if (DlssgStateAvailable(result) && state.structVersion >= sl::kStructVersion2)
             {
                 // rtx30optimax.1: a replacement provider keeps the wrapper's own maximum.
@@ -6694,6 +7105,7 @@ sl::Result HandleInternalSetData(uint32_t routeSlot,
         return sl::Result::eErrorNotInitialized;
     if (InternalControlBypassDepth() != 0)
         return original(inputs, commandBuffer);
+    DlssgChoice passed{};
     const auto passThrough = [&]() {
         ScopedInternalControlBypass bypass;
         if (UseAmpere())
@@ -6711,6 +7123,7 @@ sl::Result HandleInternalSetData(uint32_t routeSlot,
                     || FindStructBounded(inputs, selectedViewport, viewportVersion) != ChainFindStatus::eFound
                     || !ReadViewportValue(selectedViewport, viewportValue)) return sl::Result::eErrorInvalidParameter;
                 sl::DLSSGOptions fixed = AmpereFixedOptions(known, false);
+                passed = SubmittedChoice(fixed);
                 sl::ViewportHandle viewportCopy{viewportValue};
                 viewportCopy.next = &fixed;
                 fixed.next = const_cast<sl::BaseStructure*>(inputs);
@@ -6764,7 +7177,7 @@ sl::Result HandleInternalSetData(uint32_t routeSlot,
     const bool enabled = source.mode == sl::DLSSGMode::eOn
         || source.mode == sl::DLSSGMode::eAuto
         || source.mode == sl::DLSSGMode::eDynamic;
-    RecordGameFrameGenerationIntent(publicViewport, enabled);
+    RecordGameFrameGenerationIntent(publicViewport, enabled, source);
     const bool swapHolds = GeneratorSwapHolds();   // genswap.1, as HandlePublicSetOptions
     // As HandlePublicSetOptions, XeMFG standalone holds DLSS-G at Off (our copy leads the chain).
     if (enabled && (swapHolds || XemfgReplacesDlssg()))
@@ -6812,9 +7225,9 @@ sl::Result HandleInternalSetData(uint32_t routeSlot,
         }
         gSetOptionsSeen.store(true, std::memory_order_release);
         gLastSetOptionsResult.store(static_cast<int32_t>(result), std::memory_order_relaxed);
-        RecordSetOptionsLifecycle(*route, publicViewport, true, result);
+        RecordSetOptionsLifecycle(*route, publicViewport, adjusted.mode != sl::DLSSGMode::eOff, result, SubmittedChoice(adjusted));
         if (IsAcceptedControlResult(result))
-            gGeneratorSwap.appliedFrames = adjusted.numFramesToGenerate + 1u;
+            gGeneratorSwap.appliedFrames = XemfgSubmittedFrames(adjusted);
         NoteXemfgOptions(true, source.numFramesToGenerate, adjusted.numFramesToGenerate, result);
         return HostControlResult(result);
     }
@@ -6826,17 +7239,19 @@ sl::Result HandleInternalSetData(uint32_t routeSlot,
     if (!gControlReady.load(std::memory_order_acquire)
         || !BridgeReady())
     {
+        passed = SubmittedChoice(source);
         const sl::Result result = passThroughBeforeControl();
         gSetOptionsSeen.store(true, std::memory_order_release);
         gLastSetOptionsResult.store(static_cast<int32_t>(result),
             std::memory_order_relaxed);
         // A held request reached Streamline as Off.
-        RecordSetOptionsLifecycle(*route, publicViewport, !AmpereAdmissionHeld(), result);
+        RecordSetOptionsLifecycle(*route, publicViewport, !AmpereAdmissionHeld(), result, passed);
         if (!IsAcceptedControlResult(result) || !BridgeReady())
             return HostControlResult(result);
     }
 
-    auto submit = [&](const sl::DLSSGOptions& adjustedSource) {
+    auto submit = [&](const sl::DLSSGOptions& adjustedSource, DlssgChoice& sent) {
+        sent = SubmittedChoice(adjustedSource);
         sl::ViewportHandle viewportCopy{viewportValue};
         sl::DLSSGOptions adjusted = CopyKnownOptions(
             adjustedSource, false);
@@ -6877,10 +7292,14 @@ sl::Result HandleInternalGetData(uint32_t routeSlot,
             const auto shape = FindStructBounded(outputs, known, version);
             if (shape == ChainFindStatus::eMalformed || (shape == ChainFindStatus::eFound
                 && !IsSupportedStateVersion(version))) return sl::Result::eErrorInvalidParameter;
+            const auto atQuery = ampere_flip_metering::gPresentation.Query();
             const auto result = original(inputs, outputs, commandBuffer);
             if (known)
             {
                 auto& state = *const_cast<sl::DLSSGState*>(known);
+                const bool available = DlssgStateAvailable(result);
+                ampere_flip_metering::gPresentation.State(atQuery, static_cast<int32_t>(result), available,
+                    available ? state.numFramesActuallyPresented : 0);
                 // rtx30optimax.1: beneath OptiScaler's hook too; a replacement keeps the wrapper's maximum.
                 if (DlssgStateAvailable(result) && state.structVersion >= sl::kStructVersion2)
                     state.numFramesToGenerateMax = ampere_policy::ReportedGeneratedFrames(
@@ -7843,6 +8262,9 @@ sl::Result HookSlSetTag(const sl::ViewportHandle& viewport,
         return sl::Result::eOk;
     std::vector<sl::ResourceTag> forwarded;
     tags = WithholdHudless(tags, numTags, forwarded);
+    // SceneFeed's camera-only vectors, when that proof switch is on (the storage outlives every use below).
+    scene_feed::camera_only::TagStorage cameraOnly;
+    tags = scene_feed::camera_only::RewriteTags(static_cast<uint32_t>(viewport), false, 0, tags, numTags, cmdBuffer, cameraOnly);
     const auto batch = PrepareUiResourceTags(viewport, tags, numTags, false, 0);
     const sl::Result result = original(viewport, tags, numTags, cmdBuffer);
     gSetTagCalls.fetch_add(1, std::memory_order_relaxed);
@@ -7870,6 +8292,10 @@ sl::Result HookSlSetTagForFrame(const sl::FrameToken& frame,
     // nulltoken.1: a null or unreadable token is forwarded without our UI or XeMFG bookkeeping.
     uint32_t id = 0;
     const bool readable = ReadFrameToken(frame, id);
+    // SceneFeed's camera-only vectors, when that proof switch is on (the storage outlives every use below).
+    scene_feed::camera_only::TagStorage cameraOnly;
+    if (readable)
+        tags = scene_feed::camera_only::RewriteTags(static_cast<uint32_t>(viewport), true, id, tags, numTags, cmdBuffer, cameraOnly);
     const auto batch = readable ? PrepareUiResourceTags(viewport, tags, numTags, true, id) : UiTagBatch{};
     const sl::Result result = original(frame, viewport, tags, numTags, cmdBuffer);
     gSetTagForFrameCalls.fetch_add(1, std::memory_order_relaxed);
@@ -7901,7 +8327,10 @@ sl::Result HookSlSetConstants(const sl::Constants& values, const sl::FrameToken&
     if (!ReadFrameToken(frame, id))
         NoteUnreadableToken(L"slSetConstants", result);
     else if (result == sl::Result::eOk)
+    {
+        scene_feed::camera_only::OnConstants(values, id, static_cast<uint32_t>(viewport));
         xess_d3d12::StreamlineConstants(values, id, static_cast<uint32_t>(viewport));
+    }
     return result;
 }
 
@@ -7953,6 +8382,9 @@ sl::Result HookSlSetD3DDevice(void* device)
     }
     const sl::Result result = UseAmpere()
         ? InvokeAmpereDeviceSetup(original, device) : original(device);
+    const DWORD error = GetLastError();
+    single_overlay::AfterStreamlineDevice(_ReturnAddress(), device, result == sl::Result::eOk, verifiedDevice);
+    SetLastError(error);
     return result;
 }
 
@@ -9482,6 +9914,8 @@ FARPROC WINAPI HookMainGetProcAddress(HMODULE module, LPCSTR functionName)
         std::memory_order_acquire);
     if (!original)
         return nullptr;
+    // noslfactory.1: the executable's first resolver call outside the loader arms factory imports left in DllMain.
+    single_overlay::ArmDeferredFactoryImports(L"executable GetProcAddress");
     FARPROC resolved = original(module, functionName);
     resolved = fault_capture::ResolveProc(module, functionName, resolved);
     // The NGX SDK library in the executable loads the runtime and calls its
@@ -10046,7 +10480,7 @@ bool AmpereFilteredWrapper(HMODULE module) noexcept
     return false;
 }
 
-// [Compatibility] Rtx30FlipMetering in RTX40MFG-UI.ini beside the game
+// [Compatibility] Rtx30FlipMetering in RTX40MFG-UI.ini in MFG-Unlocker beside the game
 // executable (on by default), read once on the first wrapper's
 // loader return (before its startup probe); the choice holds for the process.
 void ConfigureAmpereFlipMetering()
@@ -10105,16 +10539,30 @@ int __cdecl ObservedSetFlipConfig(void* device, void* reserved, void* params, vo
     const auto real = gWrapperSetFlipConfig.load(std::memory_order_acquire);
     if (!real) return -1; // NVAPI_ERROR
     uint32_t version = 0, framesPerBatch = 0;
+    const DWORD priorError = GetLastError();
     const bool read = ampere_flip_metering::ReadParams(params, version, framesPerBatch);
+    // Validate the calling wrapper against the live Create. The first
+    // argument is only compared to the verified presentation queue.
+    MEMORY_BASIC_INFORMATION image{};
+    void* caller = _ReturnAddress();
+    const uintptr_t wrapper = VirtualQuery(caller, &image, sizeof(image)) == sizeof(image)
+        && single_overlay::slots::ImageEntry(static_cast<HMODULE>(image.AllocationBase), caller)
+        ? reinterpret_cast<uintptr_t>(image.AllocationBase) : 0;
+    const auto ticket = ampere_flip_metering::gPresentation.BeginConfig(reinterpret_cast<uintptr_t>(device), wrapper);
+    SetLastError(priorError);
     const int status = real(device, reserved, params, extra);
+    const DWORD error = GetLastError();
+    ampere_flip_metering::gPresentation.EndConfig(ticket, read && ampere_flip_metering::OptIn()
+        && ampere_flip_metering::Classify(version, framesPerBatch, status) == ampere_flip_metering::Observation::eMetered);
     if (ampere_flip_metering::Observe(read ? version : 0, framesPerBatch, status))
     {
         static std::atomic<uint32_t> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
             Log(L"Ampere flip metering %s: SetFlipConfig version=0x%X nFramesPerBatch=%u status=%d",
-                ampere_flip_metering::Active() ? L"active (repeated outputs admitted)" : L"inactive",
+                ampere_flip_metering::Active() ? L"active (ordered queue evidence required)" : L"inactive",
                 version, framesPerBatch, status);
     }
+    SetLastError(error);
     return status;
 }
 
@@ -10976,6 +11424,130 @@ void RemoveLoadedModule(const ModuleRecord& expected)
     }
 }
 
+// dlss5import.2: another DLSS 5 mod whose own settings turn its DLSS 5 on runs it; ours then passes through
+// (dlss5_other_mod.h). Worker thread only.
+struct Dlss5ModFile
+{
+    std::wstring path;
+    FILETIME written{};
+    bool read = false;
+    std::string text;
+};
+bool gDlss5RenoDxDlss = false, gDlss5RenoDxDlss5 = false;
+// The first RenoDX DLSS add-on's folder: ReShade's, where its ReShade.ini is.
+std::wstring gDlss5RenoDxFolder;
+Dlss5ModFile gDlss5ReShadeIni, gDlss5OptiScalerIni;
+
+// The RenoDX DLSS add-ons among the loaded modules. False when the modules could not be listed (tried again).
+bool ScanDlss5ModModules()
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return false;
+    bool renoDxDlss = false, renoDxDlss5 = false;
+    std::wstring folder;
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Module32FirstW(snapshot, &entry); more; more = Module32NextW(snapshot, &entry))
+    {
+        const auto mod = dlss5::other_mod::FromModuleName(entry.szModule);
+        if (mod != dlss5::other_mod::Mod::eNone)
+        {
+            if (mod == dlss5::other_mod::Mod::eRenoDxDlss5)
+                renoDxDlss5 = true;
+            else
+                renoDxDlss = true;
+            if (folder.empty())
+            {
+                folder = entry.szExePath;
+                const size_t slash = folder.find_last_of(L"\\/");
+                folder.resize(slash == std::wstring::npos ? 0 : slash + 1);
+            }
+        }
+        entry.dwSize = sizeof(entry);
+    }
+    CloseHandle(snapshot);
+    if (renoDxDlss != gDlss5RenoDxDlss || renoDxDlss5 != gDlss5RenoDxDlss5)
+        Log(L"DLSS 5 mods loaded: RenoDX DLSS=%d RenoDX DLSS5=%d (%s)", renoDxDlss ? 1 : 0, renoDxDlss5 ? 1 : 0,
+            folder.empty() ? L"-" : folder.c_str());
+    gDlss5RenoDxDlss = renoDxDlss;
+    gDlss5RenoDxDlss5 = renoDxDlss5;
+    gDlss5RenoDxFolder = folder;
+    return true;
+}
+
+// `file` from `path`, read again only when its write time changed. False when absent or unreadable.
+bool RefreshDlss5ModFile(Dlss5ModFile& file, const std::wstring& path)
+{
+    FILETIME written{};
+    if (path.empty() || !ReadLastWriteTime(path, written))
+    {
+        file = Dlss5ModFile{};
+        return false;
+    }
+    if (file.read && file.path == path && CompareFileTime(&written, &file.written) == 0)
+        return true;
+    file.path = path;
+    file.written = written;
+    file.read = false;
+    file.text.clear();
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(handle, &size) && size.QuadPart >= 0 && size.QuadPart <= 4 * 1024 * 1024)
+    {
+        file.text.resize(static_cast<size_t>(size.QuadPart));
+        DWORD bytes = 0;
+        file.read = file.text.empty() || (ReadFile(handle, file.text.data(), static_cast<DWORD>(file.text.size()),
+            &bytes, nullptr) && bytes == file.text.size());
+    }
+    CloseHandle(handle);
+    if (!file.read)
+        file.text.clear();
+    return file.read;
+}
+
+// Which other DLSS 5 mod runs DLSS 5 now, for dlss5::SetOtherMod: a loaded RenoDX DLSS add-on by the ReShade.ini
+// beside it (else beside the game's executable), then OptiScaler by the OptiScaler.ini beside its module.
+void RefreshDlss5OtherMod()
+{
+    using dlss5::other_mod::Mod;
+    Mod active = Mod::eNone;
+    if (gDlss5RenoDxDlss || gDlss5RenoDxDlss5)
+    {
+        std::wstring path = gDlss5RenoDxFolder.empty() ? std::wstring{} : gDlss5RenoDxFolder + L"ReShade.ini";
+        if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+            path = mod_folder::GamePath(L"ReShade.ini");
+        const bool read = RefreshDlss5ModFile(gDlss5ReShadeIni, path);
+        const std::string_view settings = read ? std::string_view(gDlss5ReShadeIni.text) : std::string_view{};
+        if (gDlss5RenoDxDlss5 && dlss5::other_mod::RenoDxDlss5On(settings))
+            active = Mod::eRenoDxDlss5;
+        else if (gDlss5RenoDxDlss && dlss5::other_mod::RenoDxDlssOn(settings))
+            active = Mod::eRenoDxDlss;
+    }
+    if (active == Mod::eNone && optiscaler_host::Detected())
+    {
+        std::wstring path;
+        if (const HMODULE host = optiscaler_host::Module())
+        {
+            std::wstring module(32768, L'\0');
+            const DWORD length = GetModuleFileNameW(host, module.data(), static_cast<DWORD>(module.size()));
+            if (length && length < module.size())
+            {
+                module.resize(length);
+                const size_t slash = module.find_last_of(L"\\/");
+                if (slash != std::wstring::npos)
+                    path = module.substr(0, slash + 1) + L"OptiScaler.ini";
+            }
+        }
+        if (RefreshDlss5ModFile(gDlss5OptiScalerIni, path) && dlss5::other_mod::OptiScalerNrOn(gDlss5OptiScalerIni.text))
+            active = Mod::eOptiScalerNr;
+    }
+    dlss5::SetOtherMod(static_cast<uint32_t>(active));
+}
+
 bool InspectAlreadyLoadedModules()
 {
     // Only consider observations which predate the snapshot for retirement.
@@ -11250,6 +11822,7 @@ void CALLBACK OnDllNotification(
         else
             gOutputPullMaskLoads.Unloaded(module);
         gModuleInventoryDirty.store(true, std::memory_order_release);
+        gDlss5ModulesDirty.store(true, std::memory_order_release);
     }
 }
 
@@ -11274,20 +11847,27 @@ bool RegisterDllNotification()
 void LogSessionState(const ControlConfig& control, bool heartbeat)
 {
     wchar_t state[512]{};
-    int used = swprintf_s(state, L"route=%hs ready=%d routeFailure=%u control=%s %ux gameFG=%d appliedFG=%d restart=%d",
+    const auto options = gDlssgHistory.Read();
+    int used = swprintf_s(state, L"route=%hs ready=%d routeFailure=%u control=%hs hostRequest=%hs lastAccepted=%hs "
+        L"setResult=%d gameFG=%d appliedFG=%d restart=%d",
         PatchRouteName(), BridgeReady(), gUniversalRouteFailure.load(std::memory_order_acquire),
-        control.followGame ? L"follow" : control.dynamic ? L"dynamic" : L"fixed", control.multiplier,
+        dlssg_reporting::Control(control.followGame, control.dynamic, control.multiplier),
+        dlssg_reporting::Label(options.host), dlssg_reporting::Label(options.accepted),
+        gLastSetOptionsResult.load(std::memory_order_relaxed),
         gGameFrameGenerationOn.load(std::memory_order_acquire), gAppliedFrameGenerationOn.load(std::memory_order_acquire),
         gRestartRequired.load(std::memory_order_acquire));
     wchar_t counters[512]{};
     int counted = swprintf_s(counters, L"setOptions=%llu getState=%llu ngxCreate=%llu fgCreate=%llu ngxEvaluate=%llu "
-        L"presented=%u",
+        L"getStateResult=%d lastStateFrames=%u outputFpsMilli=%u fpsSource=%u",
         static_cast<unsigned long long>(gSetOptionsCalls.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(gGetStateCalls.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(gNgxCreateCalls.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(gNgxFrameGenerationCreateCalls.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(gNgxEvaluateCalls.load(std::memory_order_relaxed)),
-        gActualFramesPresented.load(std::memory_order_relaxed));
+        gLastGetStateResult.load(std::memory_order_relaxed),
+        gActualFramesPresented.load(std::memory_order_relaxed),
+        gDlssFpsMilli.load(std::memory_order_relaxed),
+        gFpsOutputSource.load(std::memory_order_relaxed));
     // admitoff.1: RTX 30/20 FG Creates, those refused before the provider, and
     // option requests held at Off; a refusal loop shows as a climbing blocked count.
     if (UseAmpere() && counted > 0)
@@ -11301,7 +11881,17 @@ void LogSessionState(const ControlConfig& control, bool heartbeat)
         if (added > 0) counted += added;
     }
     const auto xess = xess_mod::ReadSnapshot();
-    if (xess && xess->providerLoaded && used > 0 && counted > 0)
+    if (xess && xess->host.phase != xess_host::Phase::eUnknown && used > 0 && counted > 0)
+    {
+        const auto& host = xess->host;
+        const auto phase = host.At(GetTickCount64());
+        swprintf_s(state + used, _countof(state) - used, L" xefgHost=%u generation=%llu init=%llu enabled=%u failure=%hs result=%d",
+            static_cast<uint32_t>(phase), static_cast<unsigned long long>(host.generation),
+            static_cast<unsigned long long>(host.epoch), unsigned(host.enabled), *host.failure ? host.failure : "none", host.result);
+        swprintf_s(counters + counted, _countof(counters) - counted, L" xefgHostId=%u hostSdkFrames=%u hostFgResult=%d",
+            host.presentId, host.last.frames, host.last.fgResult);
+    }
+    else if (xess && xess->providerLoaded && used > 0 && counted > 0)
     {
         swprintf_s(state + used, _countof(state) - used, L" xefg=%s%s%s game=%d applied=%u capacity=%u model=%u "
             L"result=%d fgResult=%d", xess->initialized ? L"init" : L"-", xess->enabled ? L"+on" : L"",
@@ -11316,11 +11906,25 @@ void LogSessionState(const ControlConfig& control, bool heartbeat)
         if (length + 1 < _countof(counters))
             single_overlay::install::DescribeStage(counters + length, _countof(counters) - length);
     }
-    if (session_diagnostics::PublishState(state, counters))
+    const bool changed = session_diagnostics::PublishState(state, counters);
+    if (changed)
         Log(L"State: %s", state);
     else if (heartbeat)
         Log(L"State heartbeat: %s | %s suppressedRepeats=%llu", state, counters,
             session_diagnostics::SuppressedRepeats());
+    if ((changed || heartbeat) && UseAmpere())
+    {
+        const auto d = ampere_flip_metering::gPresentation.Read();
+        if (d.generation)
+            Log(L"Ampere presentation generation=%llu chain=%llu lifetime=%llu frame=%llu index=%d/%d "
+                L"submitted=%llu batches=%llu forwarded=%llu ok=%llu occluded=%llu failed=%llu other=%llu "
+                L"mismatches=%llu refusedRepeats=%llu hostQueries=%llu stateFrames=%u stableBatch=%u "
+                L"stateFrame=%llu atOk=%llu unmatched=%llu statsValid=%u statsPresentCount=%u disjoint=%llu",
+                d.generation, d.chain, d.lifetime, d.frame, d.index, d.count, d.submitted, d.completed,
+                d.forwarded, d.succeeded, d.occluded, d.failed, d.other, d.mismatches, d.refusedRepeats,
+                d.stateCalls, d.stateFrames, unsigned(d.stateMatched), d.stateFrame, d.stateAtSuccess,
+                d.unmatched, unsigned(d.statsValid), d.statsValid ? d.statsPresentCount : 0, d.disjoint);
+    }
 }
 #endif
 
@@ -11340,11 +11944,159 @@ void StartupStep(const wchar_t* step)
 #endif
 }
 
+// dmfgmax.2: the Dynamic MFG limit written live into every loaded sl.dlss_g that read it (dynamic_max_live.h).
+// Worker thread only. Runs when the plug-ins hold another value than the saved choice gives, under
+// gInventoryPassMutex so Streamline's slShutdown cannot unload a plug-in or free its context meanwhile, with a loader
+// reference on each image. A plug-in whose copy is not exactly what we answered or wrote is left alone, and the
+// change waits for the next game start (the menu's restart note).
+struct DynamicMaxLiveModule
+{
+    HMODULE module = nullptr;
+    uint64_t generation = 0;
+    dynamic_max_live::Layout layout{};
+    uint32_t written = 0;
+};
+std::array<DynamicMaxLiveModule, 8> gDynamicMaxLiveModules{};
+size_t gDynamicMaxLiveNext = 0;
+
+void PublishDynamicMax(const ControlConfig& control) noexcept
+{
+    gDynamicMaxMultiplier.store(dynamic_max_policy::Normalize(control.dynamicMaxMultiplier),
+        std::memory_order_release);
+}
+
+void ApplyDynamicMaxLive() noexcept
+{
+    try
+    {
+        DynamicMaxReadState read{};
+        DynamicMaxLiveSummary last{};
+        {
+            std::lock_guard lock(gDynamicMaxReadMutex);
+            read = gDynamicMaxRead;
+            last = gDynamicMaxLive;
+        }
+        if (!read.reads) return;   // no plug-in started yet: its startup read takes the choice
+        const uint32_t target = dynamic_max_policy::Answer(
+            gDynamicMaxMultiplier.load(std::memory_order_acquire), read.driverValid, read.driverGenerated);
+        if (target == read.receivedGenerated) return;
+        // A failed target is retried for about 2 s of worker ticks, and again after any new plug-in read.
+        const bool sameTry = last.ran && last.target == target && last.readsAtTarget == read.reads;
+        if (sameTry && last.failure != dynamic_max_live::Failure::eNone && last.attempts >= 20) return;
+        std::unique_lock pass(gInventoryPassMutex, std::try_to_lock);
+        if (!pass)
+        {
+            std::lock_guard lock(gDynamicMaxReadMutex);
+            gDynamicMaxLive.failure = dynamic_max_live::Failure::eBusy;
+            return;
+        }
+        std::vector<std::pair<HMODULE, uint64_t>> candidates;
+        {
+            std::lock_guard lock(gModuleMutex);
+            // dmfgmax.3: every Streamline plug-in, whatever its file is called: the driver's own updates are
+            // sl_dlss_g_0/versions/<n>/files/190_E658703.dll (Fallen Order, 2.14.16). Decode finds the key or not.
+            for (const ModuleRecord& record : gModuleRecords)
+                if (record.module && record.generation && (record.wrapperExport || record.wrapperCandidate
+                        || ModuleFileNameEquals(record.path, L"sl.dlss_g.dll")))
+                    candidates.emplace_back(record.module, record.generation);
+        }
+        uint32_t accepted = read.answeredMask;
+        // A startup answer above the plug-in's own maximum was clamped to that maximum.
+        const uint32_t maximum = gNumFramesToGenerateMax.load(std::memory_order_relaxed);
+        if (maximum >= 1 && maximum < dynamic_max_policy::kUnlimitedGenerated && (read.answeredMask >> (maximum + 1)))
+            accepted |= 1u << maximum;
+        uint32_t applicable = 0, written = 0;
+        dynamic_max_live::Failure failure = dynamic_max_live::Failure::eNone;
+        for (const auto& [module, generation] : candidates)
+        {
+            HMODULE held = nullptr;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(module), &held)
+                || held != module)
+            {
+                if (held) FreeLibrary(held);
+                continue;
+            }
+            if (LiveModuleGeneration(module) != generation)
+            {
+                FreeLibrary(held);
+                continue;
+            }
+            DynamicMaxLiveModule* entry = nullptr;
+            for (auto& cached : gDynamicMaxLiveModules)
+                if (cached.module == module && cached.generation == generation) entry = &cached;
+            if (!entry)
+            {
+                entry = &gDynamicMaxLiveModules[gDynamicMaxLiveNext++ % gDynamicMaxLiveModules.size()];
+                *entry = {module, generation, dynamic_max_live::Decode(module), 0};
+                const auto& layout = entry->layout;
+                const std::wstring path = LoadedModulePath(module);
+                Log(L"Dynamic MFG limit live: %ls decoded=%hs slot=+0x%X block=+0x%X value=+0x%X latch=+0x%X",
+                    path.c_str(), dynamic_max_live::FailureName(layout.failure), layout.slotRva, layout.block,
+                    layout.value, layout.latch);
+            }
+            if (entry->layout.failure == dynamic_max_live::Failure::eNoKey)
+            {
+                FreeLibrary(held);   // a plug-in without Dynamic MFG's limit
+                continue;
+            }
+            dynamic_max_live::Result result{};
+            result.failure = entry->layout.failure;
+            if (entry->layout)
+                result = dynamic_max_live::Write(module, entry->layout,
+                    accepted | (entry->written ? 1u << entry->written : 0u), target);
+            // dmfgmax.3: loaded but never started (no context, or its keys not read): Streamline did not run it (the
+            // game folder's copy beside the driver's newer one), or its startup read will take the choice.
+            if (result.failure == dynamic_max_live::Failure::eNoContext
+                || result.failure == dynamic_max_live::Failure::eNotRead)
+            {
+                FreeLibrary(held);
+                continue;
+            }
+            ++applicable;
+            if (result.failure == dynamic_max_live::Failure::eNone)
+            {
+                entry->written = target;
+                ++written;
+            }
+            else if (failure == dynamic_max_live::Failure::eNone)
+                failure = result.failure;
+            if (!sameTry || result.failure != last.failure)
+                Log(L"Dynamic MFG limit live write: module=%p generated %u -> %u (%ux) result=%hs accepted=0x%X",
+                    reinterpret_cast<void*>(module), result.before, target, target + 1,
+                    dynamic_max_live::FailureName(result.failure), accepted);
+            FreeLibrary(held);
+        }
+        if (!applicable) failure = dynamic_max_live::Failure::eNoKey;
+        const bool done = applicable && written == applicable;
+        {
+            std::lock_guard lock(gDynamicMaxReadMutex);
+            gDynamicMaxLive.attempts = sameTry && !done ? last.attempts + 1 : done ? 0 : 1;
+            gDynamicMaxLive.target = target;
+            gDynamicMaxLive.applicable = applicable;
+            gDynamicMaxLive.written = written;
+            gDynamicMaxLive.readsAtTarget = read.reads;
+            gDynamicMaxLive.failure = done ? dynamic_max_live::Failure::eNone : failure;
+            gDynamicMaxLive.ran = true;
+            // The plug-ins hold the target now: status, ceiling and restart note follow.
+            if (done && gDynamicMaxRead.reads == read.reads) gDynamicMaxRead.receivedGenerated = target;
+        }
+        if (done || !sameTry)
+            Log(L"Dynamic MFG limit live: %ux (generated %u) in %u of %u plug-ins, failure=%hs",
+                target + 1, target, written, applicable,
+                dynamic_max_live::FailureName(done ? dynamic_max_live::Failure::eNone : failure));
+    }
+    catch (...) {}
+}
+
 DWORD WINAPI PatchWorker(void* context)
 {
+    // noslfactory.1: first, before the game's graphics start, when the executable has not resolved anything yet.
+    single_overlay::ArmDeferredFactoryImports(L"worker start");
+    // eldenfps.1: Elden Ring's frame limit and 60 Hz lock, before it creates its window (nothing elsewhere).
+    fromsoft_fps::Apply();
     EnsureAmpereFeatureLifetimeObserver();
     const DWORD pid = GetCurrentProcessId();
-    // The game folder, or %TEMP% when it cannot be written.
+    // MFG-Unlocker in the game folder, or %TEMP% when it cannot be written.
     const std::wstring& logDirectory = diagnostic_paths::LogDirectory();
     // GitHub issue 122: Diagnostics > Write log file in the menu, [Diagnostics] Logging in RTX40MFG-UI.ini. Off, this
     // session neither rotates nor opens the log (OutputDebugString still carries every line).
@@ -11424,7 +12176,7 @@ DWORD WINAPI PatchWorker(void* context)
     bool uiDelegated = optiscaler_host::UiDelegated();
     bool menuTabOffered = optiscaler_menu_tab::Offered();
     const ControlConfig initialControl = EffectiveControl(savedControl);
-    StoreControl(initialControl);
+    StoreControl(initialControl, true);
     // Before the game's first Vulkan instance (its API version is raised only while the harness-only
     // standalone host is on; OptiScaler raises it for its XeFG output).
     ConfigureXemfg(initialControl);
@@ -11483,6 +12235,13 @@ DWORD WINAPI PatchWorker(void* context)
     LogAmpereArchitectureDetection(ampere_provider_arch::DetectAndArm());
     Log(L"Diagnostics reused per executable: log=%s status=%s processBirth=%llu executable=%s",
         logPath.c_str(),gStatusPath.c_str(),static_cast<unsigned long long>(diagnostic_paths::ProcessBirth()),executablePath.c_str());
+    const mod_folder::State& modFolder = mod_folder::Current();
+    if (modFolder.own)
+        Log(L"Mod folder %s (%s): earlier files beside the game %u taken in, %u left there", modFolder.folder.c_str(),
+            modFolder.created ? L"made by this launch" : L"kept", modFolder.taken, modFolder.left);
+    else
+        Log(L"Mod folder MFG-Unlocker could not be made beside the game (error %lu); its files stay in %s",
+            static_cast<unsigned long>(modFolder.error), modFolder.folder.c_str());
     // GitHub issue 122: the menu reads the status from process memory every second; the status file is rewritten
     // on changes and every 30 s. Harnesses that poll the file opt into every second.
     const bool statusFileEverySecond = [] {
@@ -11495,7 +12254,7 @@ DWORD WINAPI PatchWorker(void* context)
         runtime_log_setting::kSection, runtime_log_setting::kKey,
         statusFileEverySecond ? L"second" : L"30 s and on changes",
         temporal_interval_trace::FileEnabled() ? temporal_interval_trace::FilePath() : L"off");
-    Log(L"RTXMFG build=1.7.3 source=v1.5-flipmeter-20261006 base=intel6.6+optiscaler.1+ring2.3+dltb.2+slhost.1+flipmeter.18+hairdiscovery.1.4.2+reflexfg.2+capture.2+optixell.1+optiout.1+optipace.1+model2x.1+mvfill.1+uioff.1+uistable.1+mfgport.1+hudmatch.1+optiport.1+optcapture.1+optiportdefault.1+xefgdiscovery.1+slrestart.1+nvapipin.1+modeltoggle.1+uirefresh.1+noport.1+optiredirect.1+reflexport.1+portback.1+optionly.1+delayload.1+rtx30.3+xellungated.1+specialk.1a+themidaimports.1+modelchoice.1+xefgmodel.1+splat.2+scenechange.1+xellinput.1+rtx30sl2732.1+mfgunlocker.1+presetc.3+rtx30presetc.1+rtx30stable.1+rtx30ota.1+cudawrapped.2+l10n.8+pin.4+turing.1+sm120.1+unet.1+nvlist.1+rtx30nvapi.1+rtx30buffers.1+gpuname.1+arcnative.3+rtx30flip.2+cudaowner.1+dredtable.1+optidlssg.1+xefgflipmeter.2+releaseleak.1+flipkey.1+cap6.1+optirtx30.1+livepreset.2+routegen.1+hitch.1+xefg134.1+rtx30vulkan.1+vkholes.1+vkvsync.1+vkfps.1+srpreset.1+srpreset.2+srpreset.3+srpreset.4+seam.1+scene.1+logpath.1+rtx20dlssg.1+slinitloop.1+lean160.1+xefgrace.1+latency.1+livepresetall.1+rtx50.1+slinitfg.1+slinitfg.2+psorefused.1+ring2.4+flipqueue.2+vsync.1+coupled.1+wine.1+follow.1+prodtarget.1+menucap.1+vkpreset.1+vsync.2+gatepass.1+vkxefg.1+vkxefg.2+vkxefg.3+vkxefg.4+vkxefg.5+hostgate.1+menu16.1+amdkeep.1+rtx30presetstatus.1+vkswapext.1+presentqueue.1+lockin.1+logkeep.1+amdflip.1+amdqueue.1+presenterlead.1+cudafault.1+mailbox.1+stallguard.1+reflexgate.1+slinitfg.3+dlaalabel.1+crashhost.1+ngxforward.1+vkreflex.1+amdcount.1+hdrpq.1+amdlog.1+amdqueue.2+amdqueue.3+heldrate.1+dlss5.1+dlss5queue.1+dlss5tab.1+dlss5inputs.1+dlss5present.1+dlss5layout.1+dlss5auto.1+dlss5autolabel.1+dlss5rgbamv.1+dlss5unwrap.2+dlss5optiui.1+dlss5optichain.2+dlss5optikey.1+dlss5compare.5+dlss5unwrap.3+dlss5inputs.2+vkdlss5.1+xefgmenu.1+dlss5boost.1+dlss5boost.2+dlss5boost.3+dlss5boost.4+dlss5dots.1+diag171.1+ringcap.1+xemfgsa.1+xemfgsa.2+xemfgsa.3+xemfgsa.4+xemfgsa.5+xemfgsa.6+dlss5adv.1+hairshade.1+hairtrans.3+hairbounce.1+hairalbedo.1+hairtrans.4+hairrefl.1+hairdebug.1+hairstencil.1+hairfold.1+dlss5halfrate.1+dlss5gate.1+vkstages.1+xemfghint.1+underlinetabs.1+halfrateoff.1+firstready.1+interopmenu.3+halfgrid.1+menupoll.1+autoscale.1+autoscale.2+outputwait.1+menufallback.1+dlss5owner.1+runtimesearch.1+startwatch.1+seamstats.1+dlss5cost.1+dx11note.1+faultalive.1+exposureoff.1+amd6x.1+bimodal.1+hdrbridge.1+optiuirevert.1+deepheld.1+smallchain.1+factoryhook.1+smallchain.2+flipkeyoff.1+optimenu.1+admitoffmin.1+dlss5noratio.1+menutab.2+menumouse.1+sapacing.2+admitoff.1+oldruntime.1+nvpresent.1+keybinds.2+debloat.1+debloat.2+slim.1+keybinds.3+winemenu.1+menunotes.1+menuout.1+dlssgtab.1+dlssgtab.2+nrouter.1+optinr.1+menuout.2+nrnames.1+dx11nr.1+nrscale.1+latency.2+pacelock.1+idanchor.1+tabdefault.1+clstate.1+latmon.1+xemfglive.1+latmon.2+latmon.3+xemfglive.2+latmon.4+xemfglive.3+xemfglive.4+xemfglive.6+autorect.1+autofps.1+xemfglive.7+xemfglive.8+xemfglive.9+keyrelease.1+pluginabi.1+diskwrites.1+diskwrites.2+diskwrites.3+pacerfix.3+vmemlog.1+privboot.1+heldprobe.1+wrapbuffers.1+metergate.1+hosthandle.1+rejectlog.1+winequeue.1+rejectlog.2+sleepsight.1+optisleep.1+sdkscan.1+optispace.1+dispoll.1+rtxhair.1+rtxhair.2+rtxhair.3+rtxhair.4+rtxhair.5+rtxhair.6+vkprov.1+vkprov.2+vkprov.3+vkprov.4+hairauto.1+nulltoken.1+discordfix.1+hudlatch.1+portstatus.1+pacediag.1+dlss5presets.1+dlss5presets.2+dlss5tab.1+ngxprov.1+fg95prov.1+vkhair.1+apisetgpa.1+beta2fix.1+ngxrect.1+rtx30ngx.1+ghfix.1+vkhairchain.1+ngxcuda.1+ngxcuda.2+hairmem.2+sl212direct.1+beta3fix.1+pluginprov.2+gatehold.1+xmxdefault.1+hostport.1+slim.2+sl1pass.1+dlss5mips.1+dlss5finite.1+cowtwin.1+cudaheld.1+provkey.1+slprov.1+genswap.1+genswap.2+slshutdown.1+nolzma.1+takeover.1+slshutdown.2+psocache.1+compat.1+genswap30.1+beta2fix.1+hairmenu.1+rtx30optimax.1+rulocale.1+dsretry.1+gpuname.1+vkintermediary.1+witcherlist.1+xemfgcount.1+rtx30ota.1+witcher502.1+discordfix.1" MFG_SESSION_DIAGNOSTICS_LABEL L" outputPullMask=%d occupancyHint=%d "
+    Log(L"RTXMFG build=1.8.0 source=v1.5-flipmeter-20261006 base=intel6.6+optiscaler.1+ring2.3+dltb.2+slhost.1+flipmeter.18+hairdiscovery.1.4.2+reflexfg.2+capture.2+optixell.1+optiout.1+optipace.1+model2x.1+mvfill.1+uioff.1+uistable.1+mfgport.1+hudmatch.1+optiport.1+optcapture.1+optiportdefault.1+xefgdiscovery.1+slrestart.1+nvapipin.1+modeltoggle.1+uirefresh.1+noport.1+optiredirect.1+reflexport.1+portback.1+optionly.1+delayload.1+rtx30.3+xellungated.1+specialk.1a+themidaimports.1+modelchoice.1+xefgmodel.1+splat.2+scenechange.1+xellinput.1+rtx30sl2732.1+mfgunlocker.1+presetc.3+rtx30presetc.1+rtx30stable.1+rtx30ota.1+cudawrapped.2+l10n.8+pin.4+turing.1+sm120.1+unet.1+nvlist.1+rtx30nvapi.1+rtx30buffers.1+gpuname.1+arcnative.3+rtx30flip.2+cudaowner.1+dredtable.1+optidlssg.1+xefgflipmeter.2+releaseleak.1+flipkey.1+cap6.1+optirtx30.1+livepreset.2+routegen.1+hitch.1+xefg134.1+rtx30vulkan.1+vkholes.1+vkvsync.1+vkfps.1+srpreset.1+srpreset.2+srpreset.3+srpreset.4+seam.1+scene.1+logpath.1+rtx20dlssg.1+slinitloop.1+lean160.1+xefgrace.1+latency.1+livepresetall.1+rtx50.1+slinitfg.1+slinitfg.2+psorefused.1+ring2.4+flipqueue.2+vsync.1+coupled.1+wine.1+follow.1+prodtarget.1+menucap.1+vkpreset.1+vsync.2+gatepass.1+vkxefg.1+vkxefg.2+vkxefg.3+vkxefg.4+vkxefg.5+hostgate.1+menu16.1+amdkeep.1+rtx30presetstatus.1+vkswapext.1+presentqueue.1+lockin.1+logkeep.1+amdflip.1+amdqueue.1+presenterlead.1+cudafault.1+mailbox.1+stallguard.1+reflexgate.1+slinitfg.3+dlaalabel.1+crashhost.1+ngxforward.1+vkreflex.1+amdcount.1+hdrpq.1+amdlog.1+amdqueue.2+amdqueue.3+heldrate.1+dlss5.1+dlss5queue.1+dlss5tab.1+dlss5inputs.1+dlss5present.1+dlss5layout.1+dlss5auto.1+dlss5autolabel.1+dlss5rgbamv.1+dlss5unwrap.2+dlss5optiui.1+dlss5optichain.2+dlss5optikey.1+dlss5compare.5+dlss5unwrap.3+dlss5inputs.2+vkdlss5.1+xefgmenu.1+dlss5boost.1+dlss5boost.2+dlss5boost.3+dlss5boost.4+dlss5dots.1+diag171.1+ringcap.1+xemfgsa.1+xemfgsa.2+xemfgsa.3+xemfgsa.4+xemfgsa.5+xemfgsa.6+dlss5adv.1+hairshade.1+hairtrans.3+hairbounce.1+hairalbedo.1+hairtrans.4+hairrefl.1+hairdebug.1+hairstencil.1+hairfold.1+dlss5halfrate.1+dlss5gate.1+vkstages.1+xemfghint.1+underlinetabs.1+halfrateoff.1+firstready.1+interopmenu.3+halfgrid.1+menupoll.1+autoscale.1+autoscale.2+outputwait.1+menufallback.1+dlss5owner.1+runtimesearch.1+startwatch.1+seamstats.1+dlss5cost.1+dx11note.1+faultalive.1+exposureoff.1+amd6x.1+bimodal.1+hdrbridge.1+optiuirevert.1+deepheld.1+smallchain.1+factoryhook.1+smallchain.2+flipkeyoff.1+optimenu.1+admitoffmin.1+dlss5noratio.1+menutab.2+menumouse.1+sapacing.2+admitoff.1+oldruntime.1+nvpresent.1+keybinds.2+debloat.1+debloat.2+slim.1+keybinds.3+winemenu.1+menunotes.1+menuout.1+dlssgtab.1+dlssgtab.2+nrouter.1+optinr.1+menuout.2+nrnames.1+dx11nr.1+nrscale.1+latency.2+pacelock.1+idanchor.1+tabdefault.1+clstate.1+latmon.1+xemfglive.1+latmon.2+latmon.3+xemfglive.2+latmon.4+xemfglive.3+xemfglive.4+xemfglive.6+autorect.1+autofps.1+xemfglive.7+xemfglive.8+xemfglive.9+keyrelease.1+pluginabi.1+diskwrites.1+diskwrites.2+diskwrites.3+pacerfix.3+vmemlog.1+privboot.1+heldprobe.1+wrapbuffers.1+metergate.1+hosthandle.1+rejectlog.1+winequeue.1+rejectlog.2+sleepsight.1+optisleep.1+sdkscan.1+optispace.1+dispoll.1+rtxhair.1+rtxhair.2+rtxhair.3+rtxhair.4+rtxhair.5+rtxhair.6+vkprov.1+vkprov.2+vkprov.3+vkprov.4+hairauto.1+nulltoken.1+discordfix.1+hudlatch.1+portstatus.1+pacediag.1+dlss5presets.1+dlss5presets.2+dlss5tab.1+ngxprov.1+fg95prov.1+vkhair.1+apisetgpa.1+beta2fix.1+ngxrect.1+rtx30ngx.1+ghfix.1+vkhairchain.1+ngxcuda.1+ngxcuda.2+hairmem.2+sl212direct.1+beta3fix.1+pluginprov.2+gatehold.1+xmxdefault.1+hostport.1+slim.2+sl1pass.1+dlss5mips.1+dlss5finite.1+cowtwin.1+cudaheld.1+provkey.1+slprov.1+genswap.1+genswap.2+slshutdown.1+nolzma.1+takeover.1+slshutdown.2+psocache.1+compat.1+genswap30.1+beta2fix.1+hairmenu.1+rtx30optimax.1+rulocale.1+dsretry.1+gpuname.1+vkintermediary.1+witcherlist.1+xemfgcount.1+rtx30ota.1+witcher502.1+discordfix.1+scenefeed.5+scenefeed.6+scenefeed.7+scenefeed.8+scenefeed.9+scenefeed.10+scenefeed.11+scenefeed.12+scenefeed.13+scenefeed.14+scenefeed.15+scenefeed.16+scenefeed.17+scenefeed.18+scenefeed.19+camconst.1+ue4diag.1+ooaimports.1+hdr10bridge.1+fpsseat.1+ue4effects.1+fpsseat.2+ue4cstaa.1+ue4jitter.1+fpsseat.3+noslfactory.1+noslfactory.2+noslfactory.3+eldenfps.1+eldenfps.2+camvec.1+camfov.1+keepproof.1+vsyncdefault.1+fpsseat.4+ue4scale.1+ue4cvars.1+ue4taau.1+ue4steady.1+notaa.1+seatlatency.1+seatlatency.2+xemfgseat.1+d3d12dlss.1+fromsoftres.1+menuinput.1+d3d12taa.3+fromsoftfps.1+d3d11list.1+menucursor.1+ue4view.1+c4723fix.1+slota.1+taawarm.1+slota.2+floor.1+floor.2+mfgfolder.1+discovery.1+gameinputs.1+gameinputs.2+gameinputs.3+gameinputs.4+gameinputs.5+gameinputs.6+menulayout.1+gameinputs.7+gameinputs.8+layerview.1+statuspanel.1+gameinputs.9+gameinputs.10+dynstatus.1+dmfgmax.2+dmfgmax.3+unityview.1+unityview.2+unityview.3+gamecam.1+gamecam.2+xemfgstatus.1+statusgroups.1+statusgroups.2+statusgroups.3+fgoff.1+fgoff.2+camtrust.1+optiinput.5+optiinput.6+optiupscale.2+optiupscale.3+dlss5import.1+dlss5import.2+fromsoftres.2+xemfgcold.1+fromsoftres.3+fromsoftres.4+optiupscale.4+optigaps.1+compatsweep.1+discord173.1+gh7.1+generic.1+opticontrols.1+dlssfetch.1+logline.1+mipbias.1+testdrift.1+globalfix.1+unitymv.5+urpdet.1+nvlist.2" MFG_SESSION_DIAGNOSTICS_LABEL L" outputPullMask=%d occupancyHint=%d "
         L"uiInputs=framed-observations uiRecomposition=game-managed",
         MFG_UNLOCK_OUTPUT_PULL_MASK_ONLY,
         MFG_UNLOCK_OUTPUT_PULL_MASK_OCCUPANCY);
@@ -11605,6 +12364,8 @@ DWORD WINAPI PatchWorker(void* context)
     constexpr uint32_t kStatusFileSeconds = 30;
     uint32_t statusFileSeconds = 0;
     uint32_t inventoryTicks = 0;
+    // dlss5import.2: ticks since the worker last checked for another DLSS 5 mod (once a second).
+    uint32_t dlss5OtherModTicks = 0;
     bool previousReady = BridgeReady();
     std::string previousRoute = PatchRouteName();
     auto optiscalerNgxRoute = ampere_backend::OptiScalerNgxRoute::eWaiting;
@@ -11620,6 +12381,7 @@ DWORD WINAPI PatchWorker(void* context)
         Sleep(100);
         single_module::DrainLog(&QueuedLog);
         latency_probe::Flush();
+        rtx_hair::universal::CollectVertices();
         LogProviderLoads();
 #if MFG_UNLOCK_SESSION_DIAGNOSTICS
         ULONGLONG faultTick = 0;
@@ -11656,8 +12418,24 @@ DWORD WINAPI PatchWorker(void* context)
             xess_d3d12::DiscoverUpscalers();   // XeSS SR and FidelityFX API modules
             xessDiscoveryTicks = 0;
         }
+        // dlss5import.2: the RenoDX DLSS add-ons when the loaded modules changed, every mod's settings once a second.
+        if (inventoryPass && gDlss5ModulesDirty.exchange(false, std::memory_order_acq_rel))
+        {
+            if (!ScanDlss5ModModules())
+                gDlss5ModulesDirty.store(true, std::memory_order_release);
+            dlss5OtherModTicks = 10;
+        }
         if (inventoryPass)
             inventoryPass.unlock();
+        // dmfgmax.2: a live limit change that could not run yet (slShutdown held the plug-ins, or a plug-in had not
+        // finished its startup); a no-op while the plug-ins hold the saved limit.
+        ApplyDynamicMaxLive();
+        if (++dlss5OtherModTicks >= 10)
+        {
+            dlss5OtherModTicks = 0;
+            RefreshDlss5OtherMod();
+        }
+        ngx_provider::FlushExportProbes();
         // A missed load notification still finds the SDK pair within 5 s.
         if (++xessDiscoveryTicks >= 50)
         {
@@ -11684,12 +12462,14 @@ DWORD WINAPI PatchWorker(void* context)
                 const bool mfgChanged = !SameMfgControl(activeControl, control);
                 activeControl = control;
                 xess_mod::ConfigureModel(control.xessModel, OptiScalerHostModel());
+                StoreControl(activeControl, mfgChanged);
                 ConfigureXemfg(control);
-                if (mfgChanged)
-                    StoreControl(activeControl);
-                else
+                if (!mfgChanged)
                     temporal_interval_trace::SetEnabled(gpu_dispatch::UsesNativeProgram() || UseAmpere()
                         || activeControl.intervalLogging);
+                // dmfgmax.2: NVIDIA Dynamic MFG's limit, live, before the status reports it.
+                PublishDynamicMax(activeControl);
+                ApplyDynamicMaxLive();
                 PublishLiveBridge(activeControl);
                 WriteBridgeStatus(activeControl, pid);
                 Log(L"Live control requested: mode=%s multiplier=%ux dynamicTarget=%u FPS "
@@ -11716,9 +12496,10 @@ DWORD WINAPI PatchWorker(void* context)
             const bool mfgChanged = !SameMfgControl(activeControl, control);
             activeControl = control;
             xess_mod::ConfigureModel(control.xessModel, OptiScalerHostModel());
+            StoreControl(activeControl, mfgChanged);
             ConfigureXemfg(control);
-            if (mfgChanged)
-                StoreControl(activeControl);
+            PublishDynamicMax(activeControl);
+            ApplyDynamicMaxLive();
             PublishLiveBridge(activeControl);
             WriteBridgeStatus(activeControl, pid);
             const auto host = optiscaler_host::Read();
@@ -11825,7 +12606,7 @@ BOOL SampleFrameTelemetry(uint64_t owner, uint32_t presentCount,
         gFpsTelemetryActive = true;
     }
 
-    if (dlssgPresented)
+    if (dlssgPresented || gPreferDlssgPresented.load(std::memory_order_acquire))
         UpdateFpsTelemetryForOutputPresent(0u, false, kFpsOutputDlssgPresented);
     else if (cumulative)
     {
@@ -11848,6 +12629,22 @@ void frame_telemetry::SamplePresentCounter(
 void frame_telemetry::SampleVulkanPresent()
 {
     SampleFrameTelemetry(0, 0, false, false, true);
+}
+
+void frame_telemetry::PreferDlssgPresented(bool prefer) noexcept
+{
+    gPreferDlssgPresented.store(prefer, std::memory_order_release);
+}
+
+void frame_telemetry::SeatDlssgPresented(uint32_t presented) noexcept
+{
+    LARGE_INTEGER now{};
+    if (!QueryPerformanceCounter(&now))
+        return;
+    std::lock_guard lock(gSeatPresentedMutex);
+    ++gSeatPresented.frames;
+    gSeatPresented.presented += presented;
+    gSeatPresented.lastTicks = now.QuadPart;
 }
 
 extern "C" __declspec(dllexport) BOOL WINAPI MfgUnlockSampleFrameTelemetry()
@@ -11881,6 +12678,9 @@ extern "C" BOOL WINAPI MfgUnlockCoreEntry(HINSTANCE instance, DWORD reason, LPVO
         gExecutablePathBuffer.back() = L'\0';
         gExecutablePath = gExecutablePathBuffer.data();
         gExecutableDirectory = ParentPath(gExecutablePathBuffer.data());
+        // The first launch makes MFG-Unlocker beside the game and takes in the files an earlier version left
+        // beside the executable (mod_folder.h), before anything reads a setting or opens the log.
+        mod_folder::Directory();
         // The slInit detour runs before the worker thread in early loaders.
         // Resolve the startup-only wrapper policy now so HookSlInit can read
         // the same control file before Streamline selects its plugins.
@@ -11901,8 +12701,10 @@ extern "C" BOOL WINAPI MfgUnlockCoreEntry(HINSTANCE instance, DWORD reason, LPVO
         dlss_sr::SetInitialRrSelectionLoader(&ReadInitialDlssRrPreset);
         dlss_sr::SetDrsHookInstaller(&InstallDlssSrDrsHook);
         dlss_sr::SetRuntimeEligibilityProbe(&LivePresetGpu);
-        dlssg_preset::SetSettingFilter(dlss_sr::kDrsPresetSetting, &dlss_sr::FilterDrsRead);
-        dlssg_preset::SetSettingFilter(dlss_sr::kDrsRrPresetSetting, &dlss_sr::FilterDrsRead);
+        dlssg_preset::SetSettingFilter(dlss_sr::kDrsPresetSetting, &FilterDrsSetting);
+        dlssg_preset::SetSettingFilter(dlss_sr::kDrsRrPresetSetting, &FilterDrsSetting);
+        // dmfgmax.1: Streamline's DLSS-G plug-in reads its Dynamic MFG limit at startup, after this point.
+        dlssg_preset::SetSettingFilter(dynamic_max_policy::kSettingId, &FilterDrsSetting);
         if (HMODULE interposer = GetModuleHandleW(L"sl.interposer.dll"))
         {
             const std::wstring path = LoadedModulePath(interposer);

@@ -101,6 +101,41 @@ void Found()
     CHECK(result.reason == "runtime_not_found" && result.misnamed.empty());
 }
 
+void ProviderPair()
+{
+    // AOT3: an ASI in OptiScaler\plugins, an old pair beside the EXE and a second
+    // complete pair under OptiScaler. Folder selection does not admit a runtime.
+    const Layout game(L"host-pair");
+    const auto opti = game.game / L"OptiScaler";
+    const auto plugin = opti / L"plugins";
+    const auto bases = ReadBases((plugin / L"MFGUnlocker.asi").wstring(), (game.game / L"Game.exe").wstring());
+    const auto order = ProviderOrder(bases, game.game / L"winmm.dll");
+    CHECK(order == Order::eOptiScaler);
+    CHECK(ProviderOrder(bases, {}) == Order::eVulkan);
+    CHECK(ProviderOrder(bases, L"winmm.dll") == Order::eVulkan);
+    CHECK(ProviderOrder(bases, opti / L"winmm.dll") == Order::eVulkan);
+    const auto selected = [](const Result& r) {
+        return r.found < r.folders.size() ? r.folders[r.found].path : fs::path{};
+    };
+    Touch(game.game / kFg);
+    Touch(opti / kLl);
+    CHECK(Find(bases, order).reason == "runtime_split");
+    Touch(game.game / kLl);
+    CHECK(Is(selected(Find(bases, order)), game.game));
+    Touch(opti / kFg);
+    CHECK(Is(selected(Find(bases, order)), opti));
+    CHECK(Is(selected(Find(bases, Order::eVulkan)), game.game));
+    CHECK(Is(selected(Find(game.Read(), order)), opti)); // sibling proxy in the host folder
+    CHECK(Find(game.Read(), order).folders.size() == 3);
+    CHECK(Is(NewerPairFolder(Find(bases, order)), plugin / L"RTXMFG-XeSS"));
+    Touch(game.game / L"RTXMFG-XeSS" / kFg);
+    Touch(game.game / L"RTXMFG-XeSS" / kLl);
+    CHECK(Is(selected(Find(bases, order)), game.game / L"RTXMFG-XeSS"));
+    Touch(plugin / L"RTXMFG-XeSS" / kFg);
+    Touch(plugin / L"RTXMFG-XeSS" / kLl);
+    CHECK(Is(selected(Find(bases, order)), plugin / L"RTXMFG-XeSS"));
+}
+
 void Missing()
 {
     const Layout none(L"missing-none");
@@ -257,6 +292,7 @@ int main()
     fs::create_directories(gRoot);
     Orders();
     Found();
+    ProviderPair();
     Missing();
     Misnamed();
     TooLong();

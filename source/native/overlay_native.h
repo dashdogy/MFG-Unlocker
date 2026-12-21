@@ -46,7 +46,10 @@ inline constexpr GUID kStreamlineBase = {0xadec44e2,0x61f0,0x45c3,{0xad,0x9f,0x1
 // NVIDIA, ReShade and Special K's public COM unwrapping contracts. No private
 // object offsets, no replacement of an application's interface, and bounded
 // cycle detection.
-template<class T> bool Unwrap(IUnknown* input, Microsoft::WRL::ComPtr<T>& output) noexcept {
+// A consumer may record the pinned wrappers on a successful walk. A non-image
+// terminal is considered only for an AddRef'd public base, never the initial object.
+template<class T, class Wrapper, class Terminal>
+bool WalkBases(IUnknown* input, Microsoft::WRL::ComPtr<T>& output, Wrapper wrapper, Terminal terminal) noexcept {
     using Microsoft::WRL::ComPtr;
     constexpr GUID baseGuid = kStreamlineBase;
     // ReShade 6.8.0 source/com_utils.hpp: IID_UnwrappedObject. The returned
@@ -61,7 +64,8 @@ template<class T> bool Unwrap(IUnknown* input, Microsoft::WRL::ComPtr<T>& output
     ComPtr<IUnknown> current = input;
     std::array<ComPtr<IUnknown>, 4> visited;
     for (size_t i = 0; current && i < visited.size(); ++i) {
-        if (!PinInterface(current.Get(), 2) || FAILED(current.As(&visited[i]))) return false;
+        if (!PinInterface(current.Get(), 2)) return i != 0 && terminal(current.Get(), output);
+        if (FAILED(current.As(&visited[i])) || !visited[i]) return false;
         for (size_t j = 0; j < i; ++j) if (visited[j].Get() == visited[i].Get()) return false;
         ComPtr<IUnknown> base;
         HRESULT hr = current->QueryInterface(baseGuid, reinterpret_cast<void**>(base.GetAddressOf()));
@@ -73,8 +77,14 @@ template<class T> bool Unwrap(IUnknown* input, Microsoft::WRL::ComPtr<T>& output
         if (hr == E_NOINTERFACE && base) return false;
         if (hr == E_NOINTERFACE) return SUCCEEDED(current.As(&output)) && output;
         if (hr != S_OK || !base) return false;
+        wrapper(current.Get());
         current = base;
     }
     return false;
+}
+
+template<class T> bool Unwrap(IUnknown* input, Microsoft::WRL::ComPtr<T>& output) noexcept {
+    return WalkBases(input, output, [](IUnknown*) noexcept {},
+        [](IUnknown*, Microsoft::WRL::ComPtr<T>&) noexcept { return false; });
 }
 }

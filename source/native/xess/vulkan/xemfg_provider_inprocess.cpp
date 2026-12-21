@@ -287,13 +287,6 @@ bool Registered() noexcept { return gRegistered.load(std::memory_order_acquire);
 void* GetProc(void*, const char* exportName) noexcept
 {
     if (!exportName) return nullptr;
-    // With every entry null OptiScaler uses another provider. Refusal is lock-free.
-    const auto* api = Api();
-    if (!api) return nullptr;
-    if (MFG_PROVIDES(api, Refusal)) {
-        char why[96]{};
-        if (api->Refusal(why, sizeof(why))) return nullptr;
-    }
 #define MFG_NGX_ENTRY(name) {#name, reinterpret_cast<void*>(&name)}
     static const struct { const char* name; void* entry; } kEntries[] = {
         MFG_NGX_ENTRY(NVSDK_NGX_VULKAN_Init),
@@ -320,8 +313,19 @@ void* GetProc(void*, const char* exportName) noexcept
         MFG_NGX_ENTRY(NVSDK_NGX_D3D12_PopulateParameters_Impl),
     };
 #undef MFG_NGX_ENTRY
-    for (const auto& item : kEntries)
-        if (std::strcmp(item.name, exportName) == 0) return item.entry;
+    for (const auto& item : kEntries) {
+        if (std::strcmp(item.name, exportName) != 0) continue;
+        // Unknown exports say nothing about availability. A refusal here prevents
+        // the host from calling Populate, so ngx_provider_max alone misses it.
+        const auto* api = Api();
+        char why[96]{};
+        if (!api || (MFG_PROVIDES(api, Refusal) && api->Refusal(why, sizeof(why)))) {
+            ngx_provider::NoteExportProbe(api ? why : "provider_api");
+            return nullptr;
+        }
+        ngx_provider::NoteExportProbe(nullptr);
+        return item.entry;
+    }
     return nullptr;
 }
 }

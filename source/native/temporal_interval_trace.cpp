@@ -63,6 +63,7 @@ std::atomic<uint64_t> gDroppedSamples{0};
 std::atomic<uint32_t> gSeenCountMask{0};
 std::atomic<uint32_t> gSeenIndexMask{0};
 std::atomic<int32_t> gLastCount{0};
+std::atomic<int64_t> gLastValidQpc{0};
 std::atomic<int32_t> gLastIndex{0};
 std::atomic<uint32_t> gLastPositionNumerator{0};
 std::atomic<uint32_t> gLastPositionDenominator{0};
@@ -196,6 +197,7 @@ bool RecordImpl(const NVSDK_NGX_Handle* handle,
             std::memory_order_relaxed);
         gLastCount.store(event.count, std::memory_order_relaxed);
         gLastIndex.store(event.index, std::memory_order_relaxed);
+        gLastValidQpc.store(event.qpc, std::memory_order_relaxed);
         gLastPositionNumerator.store(
             static_cast<uint32_t>(event.index), std::memory_order_relaxed);
         gLastPositionDenominator.store(
@@ -366,6 +368,7 @@ Snapshot ReadSnapshot() noexcept
     snapshot.seenCountMask = gSeenCountMask.load(std::memory_order_relaxed);
     snapshot.seenIndexMask = gSeenIndexMask.load(std::memory_order_relaxed);
     snapshot.lastCount = gLastCount.load(std::memory_order_relaxed);
+    snapshot.lastValidQpc = gLastValidQpc.load(std::memory_order_relaxed);
     snapshot.lastIndex = gLastIndex.load(std::memory_order_relaxed);
     snapshot.lastPositionNumerator =
         gLastPositionNumerator.load(std::memory_order_relaxed);

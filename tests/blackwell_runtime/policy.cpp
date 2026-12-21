@@ -142,6 +142,62 @@ int main()
         check(xess_ui::ActivePort(port) == FgPort::XmxPort
             && xess_ui::PortTensorCoreNote(port) == PortTensorCores::None, "other vendors run the XMX port without a note");
 
+        const auto hudlessSetting = [](const std::string& json) {
+            return xess_ui::Read(json, [](const std::string& text, const char* field, BOOL& value) {
+                if (text != field) return false;
+                value = TRUE;
+                return true;
+            }, [](const auto&, const char*, auto&) {}, [](const auto&, const char*, auto&) {}).xemfgBlockHudless;
+        };
+        check(!hudlessSetting("") && hudlessSetting("xemfgBlockHudless"), "HUD-less input is kept unless explicitly blocked");
+
+        xess_ui::State routeChoice;
+        routeChoice.xemfgApi = "d3d12";
+        check(!xess_ui::XemfgRouteChoice(routeChoice), "no route switch for an older backend");
+        routeChoice = xess_ui::Read("", [](const auto&, const char*, auto&) { return false; },
+            [](const auto&, const std::string& key, auto& value) {
+                if (key == "xemfgStreamline") value = 2;
+                if (key == "xemfgStreamlineAtStartup") value = 0;
+            }, [](const auto&, const std::string& key, auto& value) { if (key == "xemfgApi") value = "d3d12"; });
+        check(xess_ui::XemfgRoutePending(routeChoice), "requested a separate chain but the game started in auto");
+        routeChoice.xemfgStreamlineAtStartup = 2;
+        check(!xess_ui::XemfgRoutePending(routeChoice), "next launch uses the selected policy");
+        routeChoice.xemfgStreamline = 0;
+        check(xess_ui::XemfgRoutePending(routeChoice), "returning to auto also takes a restart");
+        routeChoice.xemfgStreamlineAtStartup = 1;
+        check(!xess_ui::XemfgRoutePending(routeChoice), "on and auto both allow Streamline");
+        routeChoice.optiScaler = TRUE;
+        check(!xess_ui::XemfgRouteChoice(routeChoice), "OptiScaler controls its own chain");
+        routeChoice.optiScaler = FALSE;
+        routeChoice.xemfgApi = "vulkan";
+        check(!xess_ui::XemfgRouteChoice(routeChoice), "Vulkan has no D3D12 chain policy");
+
+        // xemfgstatus.1: XeMFG standalone behind Streamline (genswap.1) is what the menu reads as DLSS-G, and XeLL's
+        // pacing and limit do not run there. Elden Ring's status on 6 Dec: active, dlssg, frames 0.
+        xess_ui::State swap{};
+        swap.xemfgStandalone = TRUE;
+        swap.xemfgState = "active";
+        swap.xemfgSource = "dlssg";
+        check(xess_ui::XemfgBehindStreamline(swap) && xess_ui::XemfgInDlssgPlace(swap),
+            "XeMFG generating in DLSS-G's place behind Streamline");
+        check(xess_ui::ParseLatencyPacing("mode=0 frames=0 window=0 held=0.00 slack=0.00 slept=0.00 takes=0 missed=0 "
+                "backoffs=0 ineffective=0 age=-1", swap) && !xess_ui::LatencyPacingCurrent(swap),
+            "the pacing reads no frame of XeMFG's behind Streamline");
+        swap.xemfgState = "waiting";
+        check(xess_ui::XemfgBehindStreamline(swap) && !xess_ui::XemfgInDlssgPlace(swap),
+            "waiting behind Streamline: no pacing, not yet in DLSS-G's place");
+        swap.xemfgState = "switching";
+        check(!xess_ui::XemfgBehindStreamline(swap), "switching: DLSS-G still generates");
+        swap.xemfgState = "active";
+        swap.xemfgSource = "streamline";
+        check(!xess_ui::XemfgBehindStreamline(swap), "the chain takeover with Streamline's inputs keeps XeLL");
+        swap.xemfgSource = "dlssg";
+        swap.optiScaler = TRUE;
+        check(!xess_ui::XemfgBehindStreamline(swap), "OptiScaler's XeFG is not XeMFG standalone");
+        swap.optiScaler = FALSE;
+        swap.xemfgStandalone = FALSE;
+        check(!xess_ui::XemfgInDlssgPlace(swap), "switched off: DLSS-G is DLSS-G again");
+
         MfgUnlockReShadeSnapshot state{};
         state.gpuFamily = 5;
         state.safeMaximumMultiplier = 4;

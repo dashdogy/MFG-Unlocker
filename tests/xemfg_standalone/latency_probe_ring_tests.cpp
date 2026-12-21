@@ -122,6 +122,7 @@ void Rows()
     event.kind = Kind::eGamePresent;
     event.qpc = -1;
     CHECK(Format(event, row, sizeof(row)) > 0 && std::strncmp(row, "game_present,-1,", 16) == 0);
+    CHECK(std::strcmp(KindName(Kind::eInputPump), "input_pump") == 0); // seatlatency.2
     CHECK(std::strcmp(KindName(static_cast<Kind>(200)), "unknown") == 0);
     CHECK(std::strcmp(kHeader, "kind,qpc,thread,sub,a,b,c,d\n") == 0);
 }

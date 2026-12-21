@@ -86,6 +86,43 @@ int main()
     Check(guid("00000123456789abcdef0123456789ab") && !guid("00000023456789abcdef0123456789ab")
         && !guid("000-000-23456789abcdef0123456789ab") && guid("aaaaaAAAAAbcdef0123456789abcdef0"),
         "project ID check: a run of 6 identical characters fails, 5 passes; dashes do not end a run; case counts");
+    {
+        using namespace ampere_diagnostics;
+        StartupObserver startup;
+        FirstCreateRefusal first;
+        Check(startup.Read().state == Startup::eUnobserved && !startup.Read().mask,
+            "issue 184: zero mask before setup is not admission");
+        const auto early = CheckCreate(true, true, false, false, false, false, false, false);
+        Check(early == CreateBlock::eStartup && first.Record({early, 2, startup.Read()}),
+            "raw Vulkan Create blocked before setup");
+        startup.Begin();
+        Check(startup.Read().state == Startup::eInProgress, "device setup running");
+        startup.Finish(0x0c);
+        Check(startup.Read().state == Startup::eRejected && startup.Read().mask == 0x0c,
+            "startup rejection carries the mask");
+        Check(!first.Record({CreateBlock::eNoSlot, 1, startup.Read()}), "later D3D12 rejection cannot replace the first one");
+        startup.Begin();
+        startup.Finish(0);
+        Check(startup.Read().state == Startup::eReady && !startup.Read().mask
+            && first.Read().startup.state == Startup::eUnobserved && first.Read().reason == early
+            && !std::strcmp(first.Read().ApiName(), "Vulkan"), "recovery preserves first cause, state and API");
+        Check(CheckCreate(false, false, true, true, true, true, false, true) == CreateBlock::eNoOutput
+            && CheckCreate(true, false, true, true, true, true, false, true) == CreateBlock::eNoCommand
+            && CheckCreate(true, true, true, true, true, true, false, true) == CreateBlock::eInCreate
+            && CheckCreate(true, true, false, true, true, true, false, true) == CreateBlock::eInEvaluate
+            && CheckCreate(true, true, false, false, true, true, false, true) == CreateBlock::eInRelease
+            && CheckCreate(true, true, false, false, false, true, false, true) == CreateBlock::eAttemptActive
+            && CheckCreate(true, true, false, false, false, false, true, true) == CreateBlock::eFatal
+            && CheckCreate(true, true, false, false, false, false, true, false) == CreateBlock::eNone,
+            "guard precedence and successful admission are unchanged");
+    }
+    using ampere_diagnostics::ExplainStartup;
+    using ampere_diagnostics::StartupNote;
+    Check(ExplainStartup(177, 0x88) == StartupNote::ePlugin, "issue 239: no wrapper at device setup");
+    Check(ExplainStartup(170, 0x88) == StartupNote::eCapacity, "issue 140: unverified wrapper capacity");
+    Check(ExplainStartup(174, 0x4C) == StartupNote::eProvider, "issue 235: missing provider precedes missing capacity");
+    Check(ExplainStartup(120, 0) == StartupNote::eOther && ExplainStartup(174, 0x7C) == StartupNote::eOther,
+        "a premature Create or missing device is not proof of a missing provider");
     Check(ampere_diagnostics::kStartupWrapperMissingFailure == 177
         && std::strstr(ampere_diagnostics::FailureName(177), "DLSS-G plug-in at device setup") != nullptr
         && std::strcmp(ampere_diagnostics::FailureName(170), "early wrapper allocation could not be established") == 0,

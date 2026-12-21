@@ -10,20 +10,25 @@
 // libxess_fg.dll and libxell.dll are never bundled: the player's copy in an RTXMFG-XeSS folder beside MFG Unlocker or
 // the game, or beside either, as for the Vulkan host. Everything fails closed: a chain, frame or input that does not
 // meet every requirement stays the game's own.
+#include "present_outcome.h"
 #include <Windows.h>
 #include <dxgi1_6.h>
 #include <cstdint>
 #include <string>
 
+struct ID3D12Device;
 struct ID3D12GraphicsCommandList;
+struct ID3D12Resource;
 struct NVSDK_NGX_Parameter;
 namespace sl { struct ResourceTag; struct Constants; }
+namespace scene_feed::live { struct FeedFrame; }
 
 namespace xess_d3d12
 {
 // The menu's XeMFG standalone switch and frame count (2..6), read at start and on every control change. A chain
 // created while the switch is on is taken over at its creation; a running game's chain moves live (below).
-void Configure(bool enabled, uint32_t frames) noexcept;
+void Configure(bool enabled, uint32_t frames, bool blockHudless) noexcept;
+bool BlockHudless() noexcept;
 bool Enabled() noexcept;
 // xemfglive.1: XeMFG could start in this process without a restart: it is on, or the player's XeSS pair is installed
 // where the host loads it (one file search; nothing is loaded) and OptiScaler does not host XeFG. Launch-time hooks
@@ -51,11 +56,15 @@ bool InsideTakeover() noexcept;
 void Abandon(IDXGISwapChain* chain) noexcept;
 bool Owns(IDXGISwapChain* chain) noexcept;
 // Around the game's own Present/Present1 on a host chain (the menu proxy's outer call, not DXGI_PRESENT_TEST).
-void BeforePresent(IDXGISwapChain* chain) noexcept;
-void AfterPresent(IDXGISwapChain* chain, HRESULT result) noexcept;
+using xemfg_standalone::PresentTicket;
+PresentTicket BeforePresent(IDXGISwapChain* chain, bool partial = false) noexcept;
+void AfterPresent(IDXGISwapChain* chain, HRESULT result, PresentTicket ticket) noexcept;
+// Only for proxy chains owned by this host. Return the actual failure until replacement.
+HRESULT RemovedPresentResult() noexcept;
 // pacerfix.1: the game's ResizeBuffers / ResizeBuffers1 on a host chain succeeded (the menu proxy): the flip queue reads
 // XeFG's native chain's back buffers again (sdk_pacing.h RecheckCapacity).
-void ChainResized(IDXGISwapChain* chain) noexcept;
+// A different set of presentation queues also invalidates the original generator binding.
+void ChainResized(IDXGISwapChain* chain, bool sameQueue = true) noexcept;
 // The menu proxy released its reference to the chain (the game's last): XeFG's context goes.
 void ChainReleased(IDXGISwapChain* chain, const char* why = "game_release") noexcept;
 
@@ -144,6 +153,19 @@ void PrepareRoute(IUnknown* queue) noexcept;
 // The route changed under a running game (XeFG refused a feature, or the game turned out not to drive DLSS-G): the
 // menu proxies ask again, as after the switch itself, so a native chain now moves to XeFG the way it did before.
 void RouteChanged(const char* why) noexcept;
+// xemfgseat.1: SceneFeed's DLSS-G seat (scene_feed/seat_dlssg.h) is a Streamline the mod starts itself, which the mod's
+// Streamline hooks treat as the game's, so XeMFG can run behind it as above. RouteFitsBehindStreamline: whether XeFG
+// could, on the GPU of `device` (the game's), before that Streamline has started (its DLSS-G plug-in and its options
+// are taken as given). PrepareBehindStreamline: once it started, with the switch on: the provider's preparation on
+// `device`, then BehindStreamline. False leaves XeMFG to the takeover, as before.
+bool RouteFitsBehindStreamline(ID3D12Device* device) noexcept;
+bool PrepareBehindStreamline(ID3D12Device* device) noexcept;
+// The seat's chain was created natively, behind that Streamline (the host takes no chain then). Should the route end,
+// the menu says why; the switch then needs a restart for the takeover.
+void SceneSeatChain() noexcept;
+// The proxy over the seat's chain, at its first Present after the switch changed: prepares the route as PrepareRoute
+// does. Switched on where XeFG cannot run behind that Streamline, the chain stays (it never moves): the menu says so.
+void SceneSeatSwitched(IUnknown* queue) noexcept;
 // genswap.2: the player's libxess_fg for the D3D12 provider behind the game's Streamline (xess/d3d12_provider.cpp):
 // the pair this host loads, from its folders in its order. The provider and a takeover that follows its refusal then
 // drive one pair (the route admits one per process), and a game's own older copy beside its EXE stays the game's.
@@ -170,8 +192,19 @@ bool ReplacesReflexSleep() noexcept;
 // A DLSS Super Resolution / Ray Reconstruction D3D12 evaluation is about to run on this list (ampere_backend.cpp's
 // NGX thunks, before the real Evaluate).
 void CaptureDlssEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters) noexcept;
-// Hooks the XeSS SR (libxess) and FidelityFX API (amd_fidelityfx_*_dx12) modules the process loaded; the worker
-// calls it on module changes and every few seconds. While XeMFG is Ready (xemfglive.1), so a live switch finds them.
+// SceneFeed (scene_feed/live.h): depth and motion vectors the mod recovered itself for the frame about to be presented,
+// in textures of the feed that are the same size and readable as NON_PIXEL_SHADER_RESOURCE; motion in pixels, current to
+// previous. `list` is the feed's open list on the game's device, which the feed executes on the presenting queue before
+// Present: XeFG copies both textures on it. eYielded: an upscaler or Streamline owns this frame (or recent ones);
+// eIdle: no host chain is generating inputs right now.
+enum class SceneTag { eTagged, eYielded, eIdle };
+SceneTag TagSceneFrame(ID3D12GraphicsCommandList* list, const scene_feed::live::FeedFrame& frame, uint64_t& submission) noexcept;
+// Withdraw just this list's input record if submitting it failed.
+void CancelSceneFrame(uint64_t submission) noexcept;
+// The game's upscaler modules (XeSS SR, the FidelityFX API, V1.8 also FSR 2 / 3.0) are hooked by the game inputs tap
+// (game_inputs/game_inputs.h), which hands each call to this host while XeMFG is Ready (xemfglive.1, so a live switch
+// finds them) and to SceneFeed. The worker calls this on module changes and every few seconds: it subscribes the host
+// once and lets the tap look at the modules loaded since.
 void DiscoverUpscalers() noexcept;
 
 struct Snapshot
@@ -187,6 +220,8 @@ struct Snapshot
     uint32_t frames = 0;           // XeFG's presented frames per base frame (generated + 1) once applied
     uint32_t source = 0;           // xemfg_standalone::Source of the last frame
     uint64_t basePresents = 0, inputFrames = 0;
+    uint64_t presentGeneration = 0;
+    xemfg_standalone::PresentFailures presentFailures{};
     // The game's and XeFG's frame rates (FPS x 1000) and the sample's age (UINT64_MAX before the first);
     // the FPS limit and the XeLL interval it set (0 = none).
     uint32_t baseFpsMilli = 0, outputFpsMilli = 0;

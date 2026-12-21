@@ -22,13 +22,14 @@
 #include <cstdint>
 
 namespace rtx_hair::universal {
-// On unless [RtxHair] Universal=0 in RTXMFG.RtxHair.ini beside the game executable; the
+// On unless [RtxHair] Universal=0 in RTXMFG.RtxHair.ini in MFG-Unlocker beside the game executable; the
 // environment variable RTXMFG_RTX_HAIR=0 or 1 decides whatever the file says. Read once
 // per process.
 bool Requested() noexcept;
 // After the game's D3D12CreateDevice returned `device` (or a forwarding wrapper of it):
 // prepares on the first device of an admitted GPU, once per process.
 void ObserveDevice(IUnknown* device) noexcept;
+void CollectVertices() noexcept;
 // nulltoken.1: after the game created a Vulkan device (converted by vk_hair.h; a D3D12 device
 // seen before or after still decides as above).
 void ObserveVulkanDevice() noexcept;
@@ -54,7 +55,8 @@ struct Snapshot
     uint64_t lastBuildAgeMs{UINT64_MAX}; // since the latest converted hair build
     uint64_t poolBuffers{}, poolBytes{}, evictions{}, rebuilds{};
     uint64_t hairBlas{}, topLevelPatched{}, topLevelUnpatched{}, instanceCopyBytes{}; // hair instance culling (instance_patch.h)
-    // hairmem.1, Vulkan only (held now): spare and retired vertex buffers, reuses, and the game's own hair BLASes.
+    uint64_t retiredBuffers{}, peakBytes{}, releases{}, growths{}; // D3D12
+    // Both APIs report retiredBytes. Spare, reuses and the game's BLAS size are Vulkan only.
     bool vulkan{};
     uint32_t ribbons{};
     uint64_t spareBytes{}, retiredBytes{}, reuses{}, gameHairBlasBytes{};

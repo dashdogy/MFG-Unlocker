@@ -1,7 +1,9 @@
 
 #include "dlss5.h"
+#include "d3d12_fence.h"
 #include "dlss5_auto.h"
 #include "dlss5_d3d11_policy.h"
+#include "dlss5_other_mod.h"
 #include "dlss5_stage_common.h"
 #include "overlay_native.h"
 #include "physical_key.h"
@@ -33,6 +35,14 @@ std::atomic<uint64_t> gTestUsage{0},gTestBudget{0};
 std::atomic<size_t> gTestAutoLevel{SIZE_MAX};
 #endif
 bool gForeign=false;
+// dlss5import.2: DLSS 5 passes through, as with Off, while another DLSS 5 mod's is on (gOtherMod, dlss5_other_mod.h
+// Mod, from the worker) or after another caller created the feature (gForeignSeen, gForeign readable without gMutex).
+std::atomic<uint32_t> gOtherMod{0};
+std::atomic<bool> gForeignSeen{false};
+bool PassThrough() noexcept
+{
+    return gOtherMod.load(std::memory_order_acquire)!=0 || gForeignSeen.load(std::memory_order_acquire);
+}
 // The provider-ownership snapshot, taken once per process before the first native create, so a
 // provider NGX mapped for our own first native attempt never counts as another loader's for a later or reset slot.
 bool gProviderChecked=false,gProviderForeign=false;
@@ -167,6 +177,7 @@ struct Captures {
 struct PresentStage {
     Slot slot;
     uintptr_t owner=0;
+    bool untracked=false; // the list executed, but its signal failed
     ComPtr<ID3D12GraphicsCommandList> list;
     std::array<ComPtr<ID3D12CommandAllocator>,kSets> allocators;
     std::array<uint64_t,kSets> allocatorFence{};
@@ -678,7 +689,13 @@ void Failure(State state,uint32_t result) noexcept {
 void SlotFailure(Slot& slot,State state,uint32_t result) noexcept {
     slot.failed=true;slot.failureRevision=slot.revision;slot.failureState=state;slot.failureResult=result;Failure(state,result);
 }
-Settings Wanted(uint64_t& revision) noexcept {std::lock_guard lock(gSettingsMutex);revision=gRevision;return gWanted;}
+// The settings DLSS 5 runs on: the player's, Off while it passes through to another DLSS 5 mod (dlss5import.2).
+Settings Wanted(uint64_t& revision) noexcept {
+    std::lock_guard lock(gSettingsMutex);revision=gRevision;
+    Settings wanted=gWanted;
+    if(PassThrough())wanted.enabled=false;
+    return wanted;
+}
 Slot* Find(size_t route,uintptr_t game) noexcept {
     if(!game)return nullptr;
     for(auto& slot:gSlots) if(slot.occupied && !slot.retiring && slot.route==route && slot.game==game)return &slot;
@@ -769,7 +786,7 @@ void Pump() noexcept {
         Destroy(slot);
         if(!Outstanding(slot)){slot.gpuMs=-1.0f;Log(L"DLSS 5 off: its feature was released");LogVideoMemory(slot,L"released",true);}
     }
-    if(!gPresentSelected.load(std::memory_order_acquire))ReleasePresentStage();
+    if(!gPresentSelected.load(std::memory_order_acquire) || PassThrough())ReleasePresentStage();
 }
 // typed: the game stored the value as ID3D12Resource* (else void*).
 bool Resource(const NVSDK_NGX_Parameter* params,const char* key,uintptr_t& out,bool* typed=nullptr) noexcept {
@@ -2167,7 +2184,11 @@ bool SubmitPresent(PresentStage& stage,ID3D12CommandQueue* queue,bool native,siz
     const uint64_t value=slot.flight.Next();
     const bool signaled=value && SUCCEEDED(queue->Signal(fence.Get(),value));
     slot.flight.Signaled(list,value,signaled);
-    if(!signaled){SlotFailure(slot,State::eEvaluateFailed,kProviderFault);return false;}
+    if(!signaled){
+        stage.untracked=true;
+        if(read){read->reader=slot.fence;read->read=UINT64_MAX;}
+        SlotFailure(slot,State::eEvaluateFailed,kProviderFault);return false;
+    }
     stage.allocatorFence[allocator]=value;
     if(read){read->reader=slot.fence;read->read=value;}
     slot.lastQueue=queue;
@@ -2222,6 +2243,11 @@ bool ProcessPresent(PresentStage& stage,const PresentTarget& target,const Settin
     }
     if(slot.device && slot.device.Get()!=device.Get())return PresentRefused(L"the DLSS device changed");
     if(queue->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT)return PresentRefused(L"the presentation queue is not DIRECT");
+    // A queue change must not make the previous submission look complete by overtaking it.
+    if(stage.untracked || (slot.lastQueue && slot.lastQueue.Get()!=queue && !Complete(slot))){
+        slot.resetHistory=true;
+        return false;
+    }
     D3D12_RESOURCE_DESC image{};
     if(!PresentImage(target.buffer,image))return PresentRefused(L"swapchain image layout or format");
     if(!TypedLoadStore(device.Get(),image.Format))return PresentRefused(L"no typed UAV load/store for the swapchain format");
@@ -2299,17 +2325,32 @@ void GameCreated(size_t route,const NVSDK_NGX_Handle* handle,const dlss_sr::Crea
 bool Owns(size_t route,const NVSDK_NGX_Handle* game) noexcept {
     std::lock_guard lock(gMutex);return Find(route,reinterpret_cast<uintptr_t>(game))!=nullptr;
 }
-// Which caller and NGX runtime, once per process.
+// Which caller and NGX runtime, once per process. From then on DLSS 5 passes through, its features released as with Off.
 void ForeignCreated(const void* caller,HMODULE runtime) noexcept {
     bool first=false;
     {std::lock_guard lock(gMutex);first=!gForeign;gForeign=true;gState=State::eOtherMod;}
     if(!first)return;
+    gForeignSeen.store(true,std::memory_order_release);
+    {std::lock_guard lock(gSettingsMutex);++gRevision;}
     wchar_t where[1200]{},path[1024]{};
     if(caller)Owner(caller,where,1200);else wcscpy_s(where,L"-");
     const DWORD length=runtime?GetModuleFileNameW(runtime,path,1024):0;
     if(!length || length>=1024)wcscpy_s(path,L"-");
     wchar_t message[2400]{};
     swprintf_s(message,L"DLSS 5 stopped: NGX feature %u was created by another caller (caller=%ls runtime=%ls)",kFeature,where,path);
+    Log(message);
+}
+// dlss5import.2: the worker found another DLSS 5 mod with its DLSS 5 on (or none any more). A new revision makes
+// work resolved for the earlier settings record nothing; Pump releases the features as with Off.
+void SetOtherMod(uint32_t mod) noexcept {
+    if(mod>=other_mod::kModCount)mod=0;
+    const uint32_t previous=gOtherMod.exchange(mod,std::memory_order_acq_rel);
+    if(previous==mod)return;
+    {std::lock_guard lock(gSettingsMutex);++gRevision;}
+    const char* name=other_mod::Name(static_cast<other_mod::Mod>(mod));
+    wchar_t message[200]{};
+    if(mod)swprintf_s(message,L"DLSS 5 passes through: %hs runs DLSS 5 in this game (mod %u)",name?name:"another mod",mod);
+    else swprintf_s(message,L"DLSS 5 no longer passes through: no other DLSS 5 mod runs it");
     Log(message);
 }
 Substitution BeforeEvaluate(size_t route,const Api& api,ID3D12GraphicsCommandList* cmd,const NVSDK_NGX_Handle* game,
@@ -2430,20 +2471,24 @@ Snapshot Read() noexcept {
     const bool present=view.requested.stage==static_cast<uint32_t>(Stage::ePresent);
     // Off measures nothing: no cost left from before while the feature is released.
     if(!view.requested.enabled){view.gpuMs=view.boostNetworkMs=-1.0f;view.budgetMs=0.0f;}
+    // dlss5import.2: the mod DLSS 5 passes through to, whether or not ours is on.
+    const uint32_t otherMod=gOtherMod.load(std::memory_order_acquire);
+    view.otherMod=otherMod?otherMod:gForeign?static_cast<uint32_t>(other_mod::Mod::eFeature):0u;
+    if(view.otherMod){view.gpuMs=view.boostNetworkMs=-1.0f;view.budgetMs=0.0f;}
     if(!view.requested.enabled)view.state=State::eOff;
-    else if(gForeign)view.state=State::eOtherMod;
+    else if(view.otherMod)view.state=State::eOtherMod;
     // A Present-stage refusal stays; one left from another Hook Method does not.
     else if(view.state==State::eOff || (view.state==State::eStageUnavailable && !present)
         || (view.state==State::eRunning && GetTickCount64()-gLastEvaluate>1000))view.state=State::eWaitingForDlss;
     // Before upscaling or Present on a Vulkan game has no stage yet.
-    if(view.requested.enabled && !gForeign && vulkanLive && vulkan.stageUnavailable)view.state=State::eStageUnavailable;
+    if(view.requested.enabled && !view.otherMod && vulkanLive && vulkan.stageUnavailable)view.state=State::eStageUnavailable;
     // dx11nr.1: the DirectX 11 bridge (its view is lock-free): Present has no stage there, an outdated driver stops
     // it, and a refusal of the game's device keeps DLSS 5 off.
     shared::D3D11View bridge{};
     const auto d3d11View=gD3D11View.load(std::memory_order_acquire);
     if(d3d11View && d3d11View(bridge)){
         view.d3d11|=bridge.tracked;view.d3d11Refusal=bridge.refusal;
-        if(view.requested.enabled && !gForeign){
+        if(view.requested.enabled && !view.otherMod){
             if(bridge.initFailure){view.state=CreateFailureState(bridge.initFailure);view.result=bridge.initFailure;}
             else if(bridge.stageUnavailable)view.state=State::eStageUnavailable;
             else if(d3d11::Blocking(static_cast<d3d11::Refusal>(bridge.refusal)) && view.state==State::eWaitingForDlss)
@@ -2463,8 +2508,10 @@ void Present(const PresentTarget& target) noexcept {
         if(wanted.enabled && wanted.stage==static_cast<uint32_t>(Stage::ePresent)){
             ++gPresents;
             auto& stage=gPresent;
-            if(stage.owner!=target.owner){stage.owner=target.owner;stage.slot.resetHistory=true;}
-            blocked=ProcessPresent(stage,target,wanted,revision) && wanted.blockHudless;
+            if(stage.owner==target.owner || (!stage.untracked && Complete(stage.slot))){
+                if(stage.owner!=target.owner){stage.owner=target.owner;stage.slot.resetHistory=true;}
+                blocked=ProcessPresent(stage,target,wanted,revision) && wanted.blockHudless;
+            }
         }
         gHudlessBlocked.store(blocked,std::memory_order_release);
     }catch(...){
@@ -2478,22 +2525,30 @@ bool DrainPresent(uintptr_t owner) noexcept {
     {
         std::lock_guard lock(gMutex);
         if(!owner || gPresent.owner!=owner)return true;
-        gPresent.owner=0;gPresent.slot.resetHistory=true;
+        gPresent.slot.resetHistory=true;
         // hudlatch.1: no present processes the game's image until a chain owns the stage again (a chain moved to
         // XeFG never does), so frame generation gets the HUD-less tag back here.
         if(gHudlessBlocked.exchange(false,std::memory_order_acq_rel))
             Log(L"DLSS 5 Present stage: its swapchain was released or resized; frame generation gets the game's HUD-less tag until a present is processed again");
+        if(gPresent.untracked)return false;
         fence=gPresent.slot.fence;value=gPresent.slot.flight.submitted;
     }
-    if(!fence || fence->GetCompletedValue()>=value)return true;
-    HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-    const bool done=event && SUCCEEDED(fence->SetEventOnCompletion(value,event)) && WaitForSingleObject(event,3000)==WAIT_OBJECT_0;
-    if(event)CloseHandle(event);
-    if(!done)Log(L"DLSS 5 Present stage: swapchain work did not complete within 3 s");
-    return done;
+    if(value && !Executed(fence.Get(),value)){
+        HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        const bool done=d3d12_fence::Wait(fence.Get(),value,event,3000);
+        if(event)CloseHandle(event);
+        if(!done){Log(L"DLSS 5 Present stage: swapchain work did not complete within 3 s");return false;}
+    }
+    // A timeout must leave ownership intact for the next resize attempt. A concurrent
+    // submission must not lose its owner when the older wait returns.
+    std::lock_guard lock(gMutex);
+    if(gPresent.owner!=owner)return true;
+    if(gPresent.untracked || gPresent.slot.fence.Get()!=fence.Get() || gPresent.slot.flight.submitted!=value)return false;
+    gPresent.owner=0;
+    return true;
 }
-bool PresentStageSelected() noexcept {return gPresentSelected.load(std::memory_order_acquire);}
-bool BlockHudless() noexcept {return gHudlessBlocked.load(std::memory_order_acquire);}
+bool PresentStageSelected() noexcept {return gPresentSelected.load(std::memory_order_acquire) && !PassThrough();}
+bool BlockHudless() noexcept {return gHudlessBlocked.load(std::memory_order_acquire) && !PassThrough();}
 namespace shared {
 Settings Wanted(uint64_t& revision) noexcept {return dlss5::Wanted(revision);}
 void SetState(State state,uint32_t result) noexcept {std::lock_guard lock(gMutex);gState=state;gResult=result;}

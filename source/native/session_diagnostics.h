@@ -41,6 +41,12 @@ void OnProcessDetach(bool processTerminating) noexcept;
 // the last call (session_diagnostics.cpp). One caller at a time.
 bool InjectedModulesChanged(wchar_t* text, size_t count) noexcept;
 
+// discovery.1: lines written just before the "Session end" record (scene_feed::discovery's last report). The writer
+// runs at DLL_PROCESS_DETACH under the loader lock: no heap, no lock it could wait on. `line` stamps and writes one
+// line straight to the log's handle.
+using ClosingWriter = void (*)(void (*line)(const wchar_t*));
+void SetClosingWriter(ClosingWriter writer) noexcept;
+
 // The patch worker's current start-up step (a literal). When the worker has not published its
 // first state 15 s after Start, the writer thread logs the step and writes <log>.hang.dmp once (threads and handles).
 void StartupStep(const wchar_t* step) noexcept;

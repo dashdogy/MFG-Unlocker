@@ -19,6 +19,10 @@
 //   the refresh it reports; otherwise estimated from the refresh period of exact samples.
 // - Latency: start -> the first output's flip (and -> the real, last output's flip); parts: game (start -> hand-over),
 //   frame generation (hand-over -> the first output's Present), display (that Present -> its flip).
+// - seatlatency.2: a frame whose simulation start is SceneFeed's seat's marker (set on the presenting thread after the
+//   previous Present) starts instead at the game window's message pump that took in its input, when the pumps come
+//   one per hand-over (InputStart has the rules). In an engine whose game thread runs a frame ahead of the thread that
+//   presents, the seat's marker is about a frame late.
 namespace latency_monitor
 {
 using latency_probe::Event;
@@ -42,13 +46,14 @@ struct Stats
     int64_t meanFirst = 0, p99First = 0, meanReal = 0, meanGame = 0, meanFg = 0, meanDisplay = 0; // QPC ticks
     int64_t newest = 0;           // the newest frame's first flip (QPC), 0 none
     bool widened = false;         // latmon.4: too few frames in the last second; the means are over kTailSeconds
+    uint32_t inputPermille = 0;   // seatlatency.2: of those, frames started at the game's input pump
 };
 
 class Estimator
 {
 public:
     static constexpr size_t kOutputs = 256, kFrames = 64, kSims = 128, kSamples = 512, kThreads = 8, kPeriods = 16,
-        kMarks = 32;
+        kMarks = 32, kPumps = 64, kCounts = 32;
     static constexpr uint32_t kMinimumFrames = 5;
 
     // Forgets every frame and sample; keeps SetFrequency's timings.
@@ -70,6 +75,11 @@ public:
         marks_ = {};
         hasAnchor_ = false;
         lastExactChain_ = 0;
+        // seatlatency.2: the gap may have taken pumps or hand-overs, so their one-to-one count starts again.
+        pumps_ = {};
+        pumpCounts_ = {};
+        nextCount_ = 0;
+        lastEntry_ = lastReturn_ = lastPick_ = 0;
     }
 
     void Feed(const Event& e) noexcept
@@ -90,6 +100,10 @@ public:
             slot.hasLabel = true;
             break;
         }
+        case Kind::eInputPump:
+            pumps_[nextPump_++ % kPumps] = Pump{e.qpc, e.thread, true};
+            pumpThread_ = e.thread;
+            break;
         default: break;
         }
     }
@@ -105,13 +119,14 @@ public:
         struct Window
         {
             int64_t sumFirst = 0, sumReal = 0, sumGame = 0, sumFg = 0, sumDisplay = 0, newest = 0;
-            uint32_t count = 0, reals = 0, exact = 0;
+            uint32_t count = 0, reals = 0, exact = 0, inputs = 0;
             void Add(const Sample& sample) noexcept
             {
                 ++count;
                 sumFirst += sample.first; sumGame += sample.game; sumFg += sample.fg; sumDisplay += sample.display;
                 if (sample.real >= 0) { sumReal += sample.real; ++reals; }
                 if (sample.exact) ++exact;
+                if (sample.input) ++inputs;
                 newest = std::max(newest, sample.flip);
             }
         };
@@ -140,6 +155,7 @@ public:
             stats.meanDisplay = window.sumDisplay / count;
             stats.meanReal = window.reals ? window.sumReal / window.reals : 0;
             stats.exactPermille = window.exact * 1000u / count;
+            stats.inputPermille = window.inputs * 1000u / count;
             const size_t rank = (static_cast<size_t>(tailCount) * 99 + 99) / 100 - 1; // 99th percentile, nearest rank
             std::nth_element(tail.begin(), tail.begin() + rank, tail.begin() + tailCount);
             stats.p99First = tail[rank];
@@ -159,10 +175,14 @@ public:
     // `implausible` by reason: the first flip or the hand-over before the frame's start (beforeStart), the first
     // output before the hand-over or its flip before its Present (beforePresent), over a second (tooLong); `clamped`:
     // flips named in a refresh that began before their Present (immediate, tearing flips), placed at the Present.
+    // seatlatency.2: measured frames started at the game's input pump (inputStarts); hand-overs given a pump on their
+    // own thread (inputSame) or one frame back on another (inputAhead), of those moved to the next pump (inputBumped);
+    // hand-overs while the pumps were not one per hand-over (inputUneven).
     struct Counters
     {
         uint64_t frames, noStart, noFlip, noOutputs, implausible, overwritten, unassigned, inferred, interpolated;
         uint64_t beforeStart, beforePresent, tooLong, clamped;
+        uint64_t inputStarts, inputSame, inputAhead, inputBumped, inputUneven;
     };
     Counters ReadCounters() const noexcept { return counters_; }
 
@@ -178,10 +198,13 @@ private:
     {
         uint64_t seq = 0, token = 0, first = 0, last = 0;
         int64_t handOver = 0, returned = 0, firstEntry = 0, lastEntry = 0;
+        int64_t inputStart = 0; // seatlatency.2: the game's input pump for this frame (InputStart), 0 none
         uint32_t thread = 0;
         bool hasToken = false, closed = false, done = false;
     };
-    struct Sim { uint64_t token = 0; int64_t qpc = 0; bool used = false; };
+    struct Sim { uint64_t token = 0; int64_t qpc = 0; uint32_t source = 0; bool used = false; };
+    // seatlatency.2: the game window's thread emptied its message queue (Kind::eInputPump).
+    struct Pump { int64_t qpc = 0; uint32_t thread = 0; bool used = false; };
     // A present-start marker: the frame the game's next Present carries.
     struct Mark { uint64_t token = 0; int64_t qpc = 0; uint32_t thread = 0; bool used = false, taken = false; };
     struct ThreadSlot
@@ -190,7 +213,11 @@ private:
         uint64_t label = 0, lastOutput = 0;
         bool used = false, hasLabel = false, labelGenerated = false;
     };
-    struct Sample { int64_t flip = 0, first = 0, real = -1, game = 0, fg = 0, display = 0; bool exact = false, used = false; };
+    struct Sample
+    {
+        int64_t flip = 0, first = 0, real = -1, game = 0, fg = 0, display = 0;
+        bool exact = false, used = false, input = false;
+    };
 
     ThreadSlot& Thread(uint32_t thread) noexcept
     {
@@ -215,10 +242,15 @@ private:
             {
                 if (!sim.used || sim.token != e.a) continue;
                 // latmon.4: the same frame id over a second later is a new frame (the game reused the id).
-                if (e.qpc - sim.qpc > staleTicks_) { sim.qpc = e.qpc; lastSimStart_ = e.qpc; }
+                if (e.qpc - sim.qpc > staleTicks_)
+                {
+                    sim.qpc = e.qpc;
+                    sim.source = static_cast<uint32_t>(e.b);
+                    lastSimStart_ = e.qpc;
+                }
                 return;
             }
-            sims_[nextSim_++ % kSims] = Sim{e.a, e.qpc, true};
+            sims_[nextSim_++ % kSims] = Sim{e.a, e.qpc, static_cast<uint32_t>(e.b), true};
             lastSimStart_ = e.qpc;
         }
         else if (e.sub == 4) // present start: the frame the game's next Present carries
@@ -256,6 +288,70 @@ private:
         return true;
     }
 
+    // seatlatency.2: the game window's pump this hand-over's frame took its input in, 0 for none. Complete uses it in
+    // place of the seat's marker only. Pumps reach the estimator as they happen, the hand-over when its Present returns,
+    // so every pump before this Present began is here.
+    // - Pumps one per hand-over: over the last kCounts hand-overs, kCounts +- kCounts/8 pumps between their entries.
+    //   Otherwise (a game that pumps twice a frame, or on a thread at a pace of its own) the seat's marker stays.
+    // - Pumps on the presenting thread: the first after the previous hand-over returned (its Present, the seat's Reflex
+    //   sleep inside it) and before this one began.
+    // - Pumps on another thread, while a render thread presents: that game thread runs one frame ahead, as render
+    //   threads are built to (Unreal's one-frame thread lag; Unity's main thread waits only for the previous frame's
+    //   present). This frame's pump is the one before the newest before this Present began. Pumps and hand-overs being
+    //   one to one, a pick no newer than the previous frame's (the game thread's next pump came after this Present
+    //   began) moves on to the next pump.
+    // - Never over a quarter second before the hand-over.
+    int64_t InputStart(const Event& e) noexcept
+    {
+        const int64_t entry = e.qpc;
+        const uint32_t thread = pumpThread_;
+        uint32_t since = 0;
+        int64_t newest = 0, second = 0;
+        for (const auto& pump : pumps_)
+        {
+            if (!pump.used || pump.thread != thread || pump.qpc > entry) continue;
+            if (pump.qpc > lastEntry_) ++since;
+            if (pump.qpc > newest) { second = newest; newest = pump.qpc; }
+            else if (pump.qpc > second) second = pump.qpc;
+        }
+        const bool counted = lastEntry_ != 0;
+        const int64_t previousReturn = lastReturn_;
+        lastEntry_ = entry;
+        lastReturn_ = static_cast<int64_t>(e.a);
+        if (!counted || !thread) return 0;
+        pumpCounts_[nextCount_++ % kCounts] = static_cast<uint8_t>(std::min<uint32_t>(since, 255));
+        if (nextCount_ < kCounts) return 0;
+        uint32_t total = 0;
+        for (const uint8_t count : pumpCounts_) total += count;
+        if (total + kCounts / 8 < kCounts || total > kCounts + kCounts / 8) { ++counters_.inputUneven; return 0; }
+        const auto firstAfter = [&](int64_t after) {
+            int64_t pick = 0;
+            for (const auto& pump : pumps_)
+                if (pump.used && pump.thread == thread && pump.qpc > after && pump.qpc <= entry && (!pick || pump.qpc < pick))
+                    pick = pump.qpc;
+            return pick;
+        };
+        int64_t pick = 0;
+        if (thread == e.thread)
+        {
+            pick = previousReturn ? firstAfter(previousReturn) : 0;
+            if (pick) ++counters_.inputSame;
+        }
+        else
+        {
+            pick = second;
+            if (pick && pick <= lastPick_)
+            {
+                pick = firstAfter(lastPick_);
+                if (pick) ++counters_.inputBumped;
+            }
+            if (pick) ++counters_.inputAhead;
+        }
+        if (!pick || entry - pick > staleTicks_ / 4) return 0;
+        lastPick_ = pick;
+        return pick;
+    }
+
     void OnHandOver(const Event& e) noexcept
     {
         if (e.sub & latency_probe::kRoleNested) return;
@@ -265,6 +361,7 @@ private:
         frame.returned = static_cast<int64_t>(e.a);
         frame.thread = e.thread;
         frame.hasToken = TakeMark(e, frame.token);
+        frame.inputStart = InputStart(e);
         auto& place = frames_[frame.seq % kFrames];
         if (place.seq && !place.done) ++counters_.overwritten;
         place = frame;
@@ -512,12 +609,16 @@ private:
             frame.done = true;
             const Sim* start = frame.hasToken ? FindSim(frame.token) : nullptr;
             if (!start) { ++counters_.noStart; continue; }
+            // seatlatency.2: the seat's marker gives way to the game's input pump for this frame.
+            const bool input = frame.inputStart && start->source == latency_probe::kSourceSeat;
+            const int64_t begin = input ? frame.inputStart : start->qpc;
             Sample sample{};
             sample.used = true;
+            sample.input = input;
             sample.flip = first->flip;
-            sample.first = first->flip - start->qpc;
-            sample.real = lastKnown ? last->flip - start->qpc : -1;
-            sample.game = frame.handOver - start->qpc;
+            sample.first = first->flip - begin;
+            sample.real = lastKnown ? last->flip - begin : -1;
+            sample.game = frame.handOver - begin;
             sample.fg = first->entry - frame.handOver;
             sample.display = first->flip - first->entry;
             sample.exact = first->exact;
@@ -533,6 +634,7 @@ private:
             }
             samples_[nextSample_++ % kSamples] = sample;
             ++counters_.frames;
+            if (input) ++counters_.inputStarts;
         }
     }
 
@@ -563,5 +665,12 @@ private:
     int64_t activeSince_ = 0, newest_ = 0, lastHandOver_ = 0, lastOutput_ = 0, lastSimStart_ = 0, lastFlip_ = 0;
     int64_t waitTicks_ = 2'500'000, staleTicks_ = 10'000'000;
     Counters counters_{};
+    // seatlatency.2: the game window's pumps, the pumps seen between each of the last kCounts hand-overs' entries, the
+    // thread of the newest pump, and the previous hand-over's entry and return and pump (InputStart).
+    std::array<Pump, kPumps> pumps_{};
+    std::array<uint8_t, kCounts> pumpCounts_{};
+    uint64_t nextPump_ = 0, nextCount_ = 0;
+    uint32_t pumpThread_ = 0;
+    int64_t lastEntry_ = 0, lastReturn_ = 0, lastPick_ = 0;
 };
 }

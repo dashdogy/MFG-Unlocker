@@ -24,6 +24,11 @@ target_compile_features(XemfgRuntimeSearchTests PRIVATE cxx_std_20)
 target_include_directories(XemfgRuntimeSearchTests PRIVATE "${NATIVE}")
 target_compile_definitions(XemfgRuntimeSearchTests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(XemfgRuntimeSearchTests PRIVATE /W4 /WX /utf-8)
+# Public COM wrappers over a per-list Agility table, without a graphics device.
+add_executable(XemfgWrappedListTests wrapped_list_tests.cpp)
+target_compile_features(XemfgWrappedListTests PRIVATE cxx_std_20)
+target_include_directories(XemfgWrappedListTests PRIVATE "${NATIVE}")
+target_compile_definitions(XemfgWrappedListTests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 # The D3D12 takeover on a real device (GPU, a window, the profiled XeSS SDK 3.0.2 pair): run by a build folder's
 # runner against an exact candidate DLL, not by CTest.
 add_library(XessFixture SHARED xess_fixture.cpp)
@@ -62,14 +67,17 @@ add_test(NAME xemfg-host-probes COMMAND XemfgStandalonePolicyTests probes)
 add_test(NAME xemfg-module-list COMMAND XemfgStandalonePolicyTests modules)
 # ngxprov.1: the Nvngx replacement provider's batch rule, OptiScaler's custom DLSSG DLL choice and the D3D12 formats.
 add_test(NAME xemfg-ngx-provider COMMAND XemfgStandalonePolicyTests provider)
+add_test(NAME xemfg-provider-lists COMMAND XemfgWrappedListTests)
 # pluginprov.2: Chromium-family helpers (CEF: BeamNG.drive's --type=renderer) get proxy forwarding only.
 # genswap.1: where XeMFG standalone runs on D3D12 and its live switch behind the game's Streamline.
 add_test(NAME xemfg-generator-swap COMMAND XemfgStandalonePolicyTests genswap)
 # takeover.1: which refusals of a live swap-chain move are tried again, and for how long (xess/live_move_policy.h).
 add_test(NAME xemfg-live-move COMMAND XemfgStandalonePolicyTests livemove)
+add_test(NAME xemfg-present-failures COMMAND XemfgStandalonePolicyTests presentfailures)
 add_test(NAME xemfg-chromium-helper COMMAND XemfgStandalonePolicyTests chromium)
 # hostport.1: OptiScaler's own XeFG publishes the port on a tracked route's idle unlock (a game's own XeFG probe first).
 add_test(NAME xemfg-host-port COMMAND XemfgStandalonePolicyTests hostport)
+add_test(NAME xemfg-host-activity COMMAND XemfgStandalonePolicyTests hostactivity)
 add_test(NAME xemfg-dynamic-count COMMAND Xemfg_dynamic_count_tests)
 add_test(NAME xemfg-dynamic-cap COMMAND Xemfg_dynamic_cap_tests)
 add_test(NAME xemfg-runtime-search COMMAND XemfgRuntimeSearchTests)
@@ -82,6 +90,7 @@ target_compile_features(XemfgFlipQueueClockTests PRIVATE cxx_std_20)
 target_include_directories(XemfgFlipQueueClockTests PRIVATE "${NATIVE}")
 target_compile_definitions(XemfgFlipQueueClockTests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 add_test(NAME xemfg-flip-queue-small-chain COMMAND XemfgFlipQueueClockTests small)
+add_test(NAME xemfg-flip-queue-failure COMMAND XemfgFlipQueueClockTests failure)
 add_test(NAME xemfg-flip-queue-pass COMMAND XemfgFlipQueueClockTests pass)
 add_test(NAME xemfg-flip-queue-lead COMMAND XemfgFlipQueueClockTests lead)
 add_test(NAME xemfg-flip-queue-margin COMMAND XemfgFlipQueueClockTests margin)

@@ -1,0 +1,7 @@
+EXPORTS
+    NVSDK_NGX_D3D12_Init_Ext=FakeInit
+    NVSDK_NGX_D3D12_GetCapabilityParameters=FakeParameters
+    NVSDK_NGX_D3D12_DestroyParameters=FakeDestroy
+    NVSDK_NGX_D3D12_CreateFeature=FakeCreate
+    NVSDK_NGX_D3D12_EvaluateFeature=FakeEvaluate
+    NVSDK_NGX_D3D12_ReleaseFeature=FakeRelease

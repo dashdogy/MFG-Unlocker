@@ -16,6 +16,10 @@ void NoteRefusal(const std::string& reason) noexcept;
 // DllMain): a noted refusal, else the active SDK pair's XeFG image when OptiScaler has loaded one.
 uint32_t Refused(char* reason, uint32_t capacity) noexcept;
 
+// Registration and export availability are separate. Defer diagnostics to the patch worker.
+void NoteExportProbe(const char* refusal) noexcept;
+void FlushExportProbes() noexcept;
+
 // DLSSG.MultiFrameCountMax: 0 while Refused, else ngx_provider::kMaxGenerated.
 uint32_t MaxGeneratedFrames() noexcept;
 

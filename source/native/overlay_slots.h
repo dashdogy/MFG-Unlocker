@@ -153,7 +153,7 @@ struct Batch
 
 // Bounded inspection of the PE import directory. No delay imports, private
 // wrapper layouts, foreign code writes, or module loading inside this scan.
-template<class Visitor>
+template<bool IncludeLibrary = false, class Visitor>
 bool VisitImports(HMODULE image, Visitor visit) noexcept
 {
     if (!image) return false;
@@ -173,6 +173,13 @@ bool VisitImports(HMODULE image, Visitor visit) noexcept
         const auto& imp = imports[i];
         if (!imp.Name) return true;
         if (!imp.OriginalFirstThunk || !imp.FirstThunk) continue;
+        const char* library = nullptr;
+        if constexpr (IncludeLibrary)
+        {
+            if (!valid(imp.Name, 1)) return false;
+            library = reinterpret_cast<const char*>(base + imp.Name);
+            if (!memchr(library, 0, (std::min)(size_t(4096), size - imp.Name))) return false;
+        }
         for (size_t j = 0; j < 4096; ++j)
         {
             const size_t nameRva = size_t(imp.OriginalFirstThunk) + j * sizeof(IMAGE_THUNK_DATA64);
@@ -187,7 +194,12 @@ bool VisitImports(HMODULE image, Visitor visit) noexcept
             // legally exceed 127 bytes. Keep the scan bounded without rejecting
             // those unrelated imports before reaching the graphics/input slots.
             if (!memchr(name, 0, (std::min)(size_t(4096), size - static_cast<size_t>(value) - 2))) return false;
-            if (!visit(name, reinterpret_cast<void**>(base + slotRva))) return false;
+            auto slot = reinterpret_cast<void**>(base + slotRva);
+            if constexpr (IncludeLibrary)
+            {
+                if (!visit(library, name, slot)) return false;
+            }
+            else if (!visit(name, slot)) return false;
         }
     }
     return false;

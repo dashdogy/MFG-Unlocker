@@ -3,6 +3,7 @@
 #include "game_profile.h"
 #include "frame_time_profile.h"
 #include "sdk_pacing.h"
+#include "sdk_pacing_meter.h"
 #include "xess_api.h"
 #include "xess_policy.h"
 #include "adapter_support.h"
@@ -147,7 +148,13 @@ struct State
     // output = our proxy on XeFG's native output chain (the menu), retired after the context's destruction.
     // outputReason = why the last initialization's menu attach did not keep a chain (a literal).
     struct HostContext { ComPtr<ID3D12Device> device; uint64_t generation{}; bool paced{}; bool nativeUnlocked{};
-        ComPtr<IDXGISwapChain> output; const char* outputReason{}; };
+        ComPtr<IDXGISwapChain> output; const char* outputReason{};
+        bool standalone{};
+        xess_host::Monitor activity;
+    };
+    // Readers never need fgMutex (which may be held while calling the SDK).
+    std::mutex activityMutex;
+    xess_host::Activity hostActivity{};
     std::map<xefg_swapchain_handle_t, HostContext> hostFg;
     std::set<xell_context_handle_t> hostLl;
     std::once_flag hostUnlockOnce;
@@ -169,6 +176,7 @@ struct State
     bool portRejected{};
     // The ported model was published for OptiScaler's own XeFG (kept for the process lifetime).
     bool hostPorted{};
+    xess_host_port::IntelRecording intelRecording;
     uint64_t generation{};
     uint64_t foreignResourceCalls{};
     bool uncertainFgLifetime{}, uncertainLlLifetime{};
@@ -641,28 +649,40 @@ std::atomic<ID3D12Device*> vulkanHostDevice{};
 // cores of RTX 20/30/40/50 GPUs, launched in XeFG's own command list (xess/cuda/cuda_route.h); other layers, other
 // GPUs and anything not established keep the DXIL port. OptiScaler.ini [XeFG] XeFGTensorCores = off turns it
 // off. Decided once per process, at the first XeFG creation on the port.
-void InstallTensorCores(HMODULE provider, ID3D12Device* device, bool adoptLists = true) noexcept
+bool InstallTensorCores(HMODULE provider, ID3D12Device* device, bool adoptLists = true) noexcept
 {
     try
     {
-        if (device && device == vulkanHostDevice.load(std::memory_order_acquire)) return;
+        if (!device || device == vulkanHostDevice.load(std::memory_order_acquire)) return false;
         static std::once_flag logOnce;
         std::call_once(logOnce, [] { xefg_cuda::SetLog(&WriteLog); });
         std::wstring setting;
-        if (!optiscaler_host::ReadXefgTensorCores(setting))
+        bool forcedOn = false;
+        if (!optiscaler_host::ReadXefgTensorCores(setting, &forcedOn))
         {
             xefg_cuda::Disable("optiscaler_ini_off");
-            return;
+            return false;
+        }
+        if (!adoptLists && optiscaler_host::Detected())
+        {
+            adapter_vendor_kmt::Ids ids{};
+            if (adapter_vendor_kmt::Query(device->GetAdapterLuid(), ids) &&
+                ngx_provider::PreferDxil(ModulePath(nullptr).filename().native(), ids.vendor, ids.device, forcedOn))
+            {
+                WriteLog("cuda_provider_list", "\"state\":\"dxil\",\"reason\":\"miles_morales_3080ti_auto\"");
+                return false;
+            }
         }
         const auto fatbin = xess_payload::Read(Self(), xefg_cuda::embedded::fatbin);
         std::string reason;
         xefg_cuda::SetLayerMask(optiscaler_host::ReadXefgTensorCoresMask(setting));
-        xefg_cuda::Install(device, provider, fatbin, reason, adoptLists);
+        return xefg_cuda::Install(device, provider, fatbin, reason, adoptLists);
     }
     catch (const std::exception& error)
     {
         WriteLog("cuda_route", "\"state\":\"error\",\"reason\":\""+escape(error.what())+"\"");
     }
+    return false;
 }
 
 void RestoreIdlePort(State& state)
@@ -828,6 +848,43 @@ void FgLog(const char* message, xefg_swapchain_logging_level_t level, void* user
 HostCallScope::HostCallScope(bool host) noexcept : previous(tHostCall) { tHostCall = host; }
 HostCallScope::~HostCallScope() { tHostCall = previous; }
 
+// fgMutex is held by writers. Keep publication small and independent of
+// Publish, which builds a full status snapshot for tracked contexts.
+static void UpdateHostActivity(State& state)
+{
+    xess_host::Activity selected{};
+    for (const auto& [handle, host] : state.hostFg)
+        if (!host.standalone) xess_host::AddCandidate(selected, host.activity.Read());
+    std::lock_guard lock(state.activityMutex);
+    state.hostActivity = selected;
+}
+
+xess_host::Ticket BeginHostObservation(const void* handle, xess_host::Operation op, uint32_t argument) noexcept
+{
+    try {
+        auto& state = Get();
+        std::lock_guard lock(state.fgMutex);
+        const auto it = state.hostFg.find(static_cast<xefg_swapchain_handle_t>(const_cast<void*>(handle)));
+        if (it == state.hostFg.end() || it->second.standalone) return {};
+        const auto call = it->second.activity.Begin(op, argument);
+        if (op == xess_host::Operation::eEnable) UpdateHostActivity(state);
+        return call;
+    } catch (...) { return {}; }
+}
+
+void FinishHostObservation(const void* handle, xess_host::Ticket call, uint32_t argument,
+    int32_t result, xess_host::Sample sample) noexcept
+{
+    try {
+        auto& state = Get();
+        std::lock_guard lock(state.fgMutex);
+        const auto it = state.hostFg.find(static_cast<xefg_swapchain_handle_t>(const_cast<void*>(handle)));
+        if (it != state.hostFg.end() && it->second.generation == call.generation
+            && it->second.activity.Complete(call, argument, result, sample, GetTickCount64()))
+            UpdateHostActivity(state);
+    } catch (...) {}
+}
+
 // A host-created XeLL context also counts through OptiScaler's XeLL wrapper (its real handle,
 // with the matching libxell header; see FindLatencyContext).
 bool HostOutputAttached(const void* handle, const char** reason) noexcept
@@ -942,8 +999,15 @@ std::shared_ptr<const Snapshot> ReadSnapshot() noexcept
         // activity is read here instead.
         const bool nativeEnabled = state.nativeEnabled.load(std::memory_order_acquire);
         const uint64_t nativeTick = state.nativeActivityTick.load(std::memory_order_acquire);
-        if (snapshot->nativeEnabled == nativeEnabled && snapshot->nativeActivityTick == nativeTick) return snapshot;
+        xess_host::Activity host;
+        {
+            std::lock_guard lock(state.activityMutex);
+            host = state.hostActivity;
+        }
+        if (snapshot->nativeEnabled == nativeEnabled && snapshot->nativeActivityTick == nativeTick
+            && host.phase == xess_host::Phase::eUnknown) return snapshot;
         auto current = std::make_shared<Snapshot>(*snapshot);
+        current->host = host;
         current->nativeEnabled = nativeEnabled;
         current->nativeActivityTick = nativeTick;
         return current;
@@ -1129,6 +1193,13 @@ void ApplyHostUnlock(State& state, UINT vendor, bool provider = false)
             const HMODULE fg = NativeFgModule(), ll = NativeLlModule();
             if (!GameCopyMatches(fg, ll)) throw std::runtime_error("host_pair_not_profiled");
             std::lock_guard lock(state.fgMutex);
+            // Claim before publication. Never overlay the recorded port on a public
+            // Intel context or switch to native on a partially published image.
+            const bool intel = vendor == adapter_support::kIntelVendor;
+            if (intel && (!provider || !ProviderPortRequested() ||
+                !state.intelRecording.Claim(!state.hostFg.empty(), !state.contexts.empty(), state.uncertainFgLifetime,
+                    state.model || state.unlock)))
+                throw std::runtime_error("intel_recorded_pair_busy_or_model");
             // When the game's own XeFG context came first, the tracked route has published the port on this
             // image. Port and unlock are process-wide on the image, so OptiScaler's contexts already run on them:
             // adopt both for the process lifetime. Rejecting them would leave the host "unlocked":false, and the
@@ -1142,7 +1213,7 @@ void ApplyHostUnlock(State& state, UINT vendor, bool provider = false)
                 return;
             }
             const std::string routeField = std::string(",\"route\":\"") + (provider ? "provider" : "host") + "\"";
-            if (provider ? ProviderPortRequested() : HostPortRequested())
+            if (intel || (provider ? ProviderPortRequested() : HostPortRequested()))
             {
                 try
                 {
@@ -1157,6 +1228,7 @@ void ApplyHostUnlock(State& state, UINT vendor, bool provider = false)
                 }
                 catch (const std::exception& error)
                 {
+                    if (vendor == adapter_support::kIntelVendor) throw;
                     WriteLog("host_model_port_rejected", "\"reason\":\""+escape(error.what())+"\",\"fallback\":\"xefg_2x_model\"");
                 }
             }
@@ -1234,7 +1306,10 @@ xefg_swapchain_result_t HostCreateFg(State& state, ID3D12Device* device, xefg_sw
     }
     if (result == XEFG_SWAPCHAIN_RESULT_SUCCESS && *output && !state.contexts.contains(*output))
     {
-        state.hostFg[*output] = {device, ++state.generation, false, nativeUnlocked};
+        auto& host = state.hostFg[*output];
+        host = {device, ++state.generation, false, nativeUnlocked};
+        host.standalone = StandaloneHostCall();
+        UpdateHostActivity(state);
         state.retiredFg.erase(*output);
     }
     WriteLog("host_context_create", "\"result\":"+std::to_string(result)+",\"handle\":"+
@@ -1467,14 +1542,57 @@ void ConfigureFlipQueue(ID3D12Device* device) noexcept
     catch (...) {}
 }
 
+// Use the initialization queue's LUID. A wrapper's adapter index or reported PCI
+// name may differ. Never touch a provider heap or retry an initialized HWND here.
+uint32_t BudgetedBuffers(ID3D12Device* device, IDXGIFactory2* factory, const DXGI_SWAP_CHAIN_DESC1* desc,
+    uint64_t generation, uint32_t wanted, bool automatic) noexcept
+{
+    if (!automatic || !device || !factory || !desc || !generation || desc->BufferCount >= wanted
+        || desc->SampleDesc.Count != 1 || device->GetNodeCount() != 1) return wanted;
+    uint32_t bytes{};
+    switch (desc->Format)
+    {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UNORM: bytes = 4; break;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: bytes = 8; break;
+    default: return wanted;
+    }
+    const uint64_t payload = sdk_pacing::cadence::BufferPayload(desc->Width, desc->Height, bytes, wanted);
+    if (!payload) return wanted;
+    ComPtr<IDXGIFactory4> dxgi;
+    ComPtr<IDXGIAdapter3> adapter;
+    DXGI_ADAPTER_DESC1 identity{};
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    const LUID luid = device->GetAdapterLuid();
+    if ((!luid.LowPart && !luid.HighPart) || FAILED(factory->QueryInterface(IID_PPV_ARGS(&dxgi))) || !dxgi
+        || FAILED(dxgi->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) || !adapter
+        || FAILED(adapter->GetDesc1(&identity)) || !adapter_support::SameLuid(luid, identity.AdapterLuid)
+        || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) || !local.Budget)
+        return wanted;
+    const bool skip = sdk_pacing::cadence::SkipBufferRaise(automatic, desc->BufferCount, wanted, payload,
+        local.Budget, local.CurrentUsage);
+    try
+    {
+        WriteLog("native_buffers_budget", "\"generation\":"+std::to_string(generation)+
+            ",\"original\":"+std::to_string(desc->BufferCount)+",\"wanted\":"+std::to_string(wanted)+
+            ",\"payload_bytes\":"+std::to_string(payload)+",\"budget_bytes\":"+std::to_string(local.Budget)+
+            ",\"usage_bytes\":"+std::to_string(local.CurrentUsage)+",\"skip_raise\":"+(skip ? "true" : "false"));
+    }
+    catch (...) {}
+    return skip ? 0u : wanted;
+}
+
 // The back buffers XeFG's native swap chain gets for OptiScaler's contexts (0 = the game's count): OptiScaler.ini
 // [XeFG] XeFGNativeBuffers while the flip queue is on (FlipQueueEnabled), decided once per process. At most what
 // OptiScaler's menu can draw on (optiscaler_host.h MenuBackBuffers): 8 (also the default), or 16 with the upstream
 // menu fix (default 10); menu_fix in the log says which applied. Without OptiScaler the limit stays 8 (RTXMFG's menu).
-uint32_t HostNativeBuffers(ID3D12Device* device) noexcept
+uint32_t HostNativeBuffers(ID3D12Device* device, IDXGIFactory2* factory, const DXGI_SWAP_CHAIN_DESC1* desc,
+    uint64_t generation) noexcept
 {
     static std::once_flag once;
     static uint32_t buffers{};
+    static bool automatic{};
     try
     {
         std::call_once(once, [device] {
@@ -1482,6 +1600,7 @@ uint32_t HostNativeBuffers(ID3D12Device* device) noexcept
             uint32_t requested{};
             const bool queue = FlipQueueEnabled(device, queueSetting);
             buffers = queue ? optiscaler_host::ReadXefgNativeBuffers(setting, requested) : 0;
+            automatic = setting.empty() || !_wcsicmp(setting.c_str(), L"auto");
             WriteLog("native_buffers_config", "\"buffers\":"+std::to_string(buffers)+",\"requested\":"+std::to_string(requested)+
                 ",\"limit\":"+std::to_string(optiscaler_host::MenuBackBuffers())+",\"menu_fix\":"+
                 (optiscaler_host::MenuBackBuffers() >= optiscaler_host::kFixedMenuBackBuffers ? "true" : "false")+
@@ -1489,8 +1608,8 @@ uint32_t HostNativeBuffers(ID3D12Device* device) noexcept
                 (!queue ? ",\"reason\":\"flip_queue_off\"" : requested > buffers ? ",\"reason\":\"optiscaler_menu_limit\"" : ""));
         });
     }
-    catch (...) {}
-    return buffers;
+    catch (...) { return 0; }
+    return BudgetedBuffers(device, factory, desc, generation, buffers, automatic);
 }
 
 // With factory_not_dxgi, the modules holding the factory's table and its CreateSwapChainForHwnd
@@ -1522,6 +1641,7 @@ struct HostOutput
 {
     uint64_t generation{};
     bool wanted{}, called{};
+    uint64_t initEpoch{};
     const char* reason{};
     ComPtr<IDXGISwapChain> chain;
 };
@@ -1554,7 +1674,8 @@ void FinishHostOutput(State& state, xefg_swapchain_handle_t handle, HostOutput& 
     {
         std::lock_guard lock(state.fgMutex);
         const auto it = state.hostFg.find(handle);
-        if (it != state.hostFg.end() && it->second.generation == output.generation && !it->second.output)
+        if (it != state.hostFg.end() && it->second.activity.Matches(output.generation, output.initEpoch)
+            && !it->second.output)
         {
             it->second.output = output.chain;
             kept = true;
@@ -1568,7 +1689,7 @@ void FinishHostOutput(State& state, xefg_swapchain_handle_t handle, HostOutput& 
     {
         std::lock_guard lock(state.fgMutex);
         const auto it = state.hostFg.find(handle);
-        if (it != state.hostFg.end() && it->second.generation == output.generation)
+        if (it != state.hostFg.end() && it->second.activity.Matches(output.generation, output.initEpoch))
             it->second.outputReason = kept ? nullptr : reason ? reason : "not_kept";
     }
     WriteLog("host_ui_attachment", "\"generation\":"+std::to_string(output.generation)+",\"attached\":"+
@@ -1580,14 +1701,31 @@ template<class Initialize>
 xefg_swapchain_result_t HostInitFg(State& state, xefg_swapchain_handle_t handle, HostOutput* output, Initialize initialize)
 {
     const ULONGLONG started = GetTickCount64();
+    uint64_t generation{}, epoch{};
     ComPtr<ID3D12Device> device;   // hostinit.1: the context's device, for a failed init's line below
     try
     {
         std::lock_guard lock(state.fgMutex);
-        if (const auto it = state.hostFg.find(handle); it != state.hostFg.end()) device = it->second.device;
+        if (const auto it = state.hostFg.find(handle); it != state.hostFg.end()
+            && (!output || output->generation == it->second.generation))
+        {
+            auto& host = it->second;
+            device = host.device;
+            generation = host.generation;
+            epoch = host.activity.BeginInit(generation);
+            if (output) output->initEpoch = epoch;
+            UpdateHostActivity(state);
+        }
     }
     catch (...) {}
     const auto result = initialize();
+    bool current = false;
+    {
+        std::lock_guard lock(state.fgMutex);
+        const auto it = state.hostFg.find(handle);
+        current = it != state.hostFg.end() && it->second.activity.FinishInit(generation, epoch, static_cast<int32_t>(result));
+        if (current) UpdateHostActivity(state);
+    }
     if (output) try { FinishHostOutput(state, handle, *output, result); } catch (...) {}
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
     {
@@ -1607,14 +1745,16 @@ xefg_swapchain_result_t HostInitFg(State& state, xefg_swapchain_handle_t handle,
         catch (...) {}
         return result;
     }
+    if (!current) return result;
     {
         std::lock_guard lock(state.fgMutex);
-        if (!state.hostFg.contains(handle)) return result;
+        const auto it = state.hostFg.find(handle);
+        if (it == state.hostFg.end() || !it->second.activity.Matches(generation, epoch)) return result;
     }
     ApplyHostSceneChangeThreshold(handle);
     std::lock_guard lock(state.fgMutex);
     const auto it = state.hostFg.find(handle);
-    if (it == state.hostFg.end()) return result;
+    if (it == state.hostFg.end() || !it->second.activity.Matches(generation, epoch)) return result;
     auto& host = it->second;
     if (host.paced) { sdk_pacing::Unregister(handle, host.generation); host.paced = false; } // initialized again
     std::string failure;
@@ -1663,6 +1803,8 @@ xefg_swapchain_result_t HostDestroyFg(State& state, xefg_swapchain_handle_t hand
         if (it != state.hostFg.end())
         {
             generation = it->second.generation;
+            it->second.activity.Retire(generation);
+            UpdateHostActivity(state);
             output = std::move(it->second.output);
             if (it->second.paced) { sdk_pacing::Unregister(handle, generation); it->second.paced = false; }
         }
@@ -1683,7 +1825,12 @@ xefg_swapchain_result_t HostDestroyFg(State& state, xefg_swapchain_handle_t hand
     }
     const auto result = original.xefgSwapChainDestroy(handle);
     std::lock_guard lock(state.fgMutex);
-    if (result == XEFG_SWAPCHAIN_RESULT_SUCCESS) state.hostFg.erase(handle);
+    if (auto it = state.hostFg.find(handle); it != state.hostFg.end() && generation && it->second.generation == generation)
+    {
+        if (result == XEFG_SWAPCHAIN_RESULT_SUCCESS) state.hostFg.erase(it);
+        else it->second.activity.DestroyFailed(static_cast<int32_t>(result));
+        UpdateHostActivity(state);
+    }
     // The provider released the destroyed contexts' pipeline states.
     if (result == XEFG_SWAPCHAIN_RESULT_SUCCESS && state.hostFg.empty() && state.contexts.empty()) xefg_cuda::ForgetLayers();
     WriteLog("host_context_destroy", "\"generation\":"+std::to_string(generation)+",\"handle\":"+
@@ -1696,6 +1843,22 @@ xefg_swapchain_result_t Hook_xefgSwapChainD3D12CreateContext(ID3D12Device* devic
     if (!device || !output) return kArgument;
     *output = nullptr;
     auto& state = Get();
+    {
+        std::lock_guard lock(state.fgMutex);
+        if (!state.intelRecording.BeginPublic()) {
+            WriteLog("public_context_refused", "\"reason\":\"intel_recorded_image\",\"restart_required\":true");
+            return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+        }
+    }
+    struct PublicCreate {
+        State& state;
+        xefg_swapchain_handle_t* output;
+        ~PublicCreate()
+        {
+            std::lock_guard lock(state.fgMutex);
+            state.intelRecording.FinishPublic(*output && !state.hostFg.contains(*output) && !state.contexts.contains(*output));
+        }
+    } publicCreate{state, output};
     if (tHostCall) return HostCreateFg(state, device, output);
     xefg_swapchain_handle_t created{};
     try
@@ -1744,7 +1907,7 @@ xefg_swapchain_result_t Hook_xefgSwapChainD3D12CreateContext(ID3D12Device* devic
         }
         context->handle = created;
         if (state.contexts.contains(created)) throw std::runtime_error("provider_reused_live_context");
-        state.hostFg.erase(created); // a reused value of a destroyed host context
+        if (state.hostFg.erase(created)) UpdateHostActivity(state); // reused handle
         auto* record = context.get();
         state.contexts.emplace(created, std::move(context));
         state.retiredFg.erase(created);
@@ -1948,7 +2111,8 @@ xefg_swapchain_result_t Hook_xefgSwapChainD3D12InitFromSwapChainDesc(xefg_swapch
             Microsoft::WRL::ComPtr<ID3D12Device> queueDevice;
             if (queue) queue->GetDevice(IID_PPV_ARGS(&queueDevice));
             // And RTXMFG's menu (AttachHostOutput).
-            const sdk_pacing::NativeBuffersScope buffers(factory, NativeFgModule(), HostNativeBuffers(queueDevice.Get()),
+            const uint32_t count = HostNativeBuffers(queueDevice.Get(), factory, desc, output.generation);
+            const sdk_pacing::NativeBuffersScope buffers(factory, NativeFgModule(), count,
                 output.wanted ? &AttachHostOutput : nullptr, &output);
             if (buffers.Reason())
             {
@@ -2661,20 +2825,33 @@ xell_result_t Hook_xellSleep(xell_context_handle_t handle, uint32_t frame)
 // vkprov.1: the XeMFG DLSS-G provider (xess/vulkan/vk_provider.cpp) runs XeFG's internal frame generator on the
 // active pair's module, on its xvk recorded device. The frame-count unlock and the ported model are image-wide
 // patches, applied once as for the Vulkan host's contexts.
-HMODULE PrepareProvider(ID3D12Device* device, std::string& reason) noexcept
+HMODULE PrepareProvider(ID3D12Device* device, HMODULE expectedFg, std::string& reason,
+    uint32_t recordedIntelDevice) noexcept
 {
     try
     {
         HMODULE fg{}, ll{};
         if (!ActiveSdkPair(fg, ll)) { reason = "sdk_route_inactive"; return nullptr; }
-        const UINT vendor = adapter_support::VendorOf(device);
-        if (vendor == adapter_support::kIntelVendor) { reason = "intel_adapter"; return nullptr; }
+        if (!expectedFg || expectedFg != fg) { reason = "pair_changed"; return nullptr; }
+        UINT vendor = adapter_support::VendorOf(device);
+        if (recordedIntelDevice)
+        {
+            adapter_vendor_kmt::Ids ids{};
+            if (!device || !adapter_vendor_kmt::Query(device->GetAdapterLuid(), ids) ||
+                ids.vendor != adapter_support::kIntelVendor || ids.device != recordedIntelDevice)
+            { reason = "intel_adapter_mismatch"; return nullptr; }
+            vendor = ids.vendor;
+        }
+        else if (vendor == adapter_support::kIntelVendor) { reason = "intel_adapter"; return nullptr; }
+        if (!vendor) { reason = "adapter_unknown"; return nullptr; }
         auto& state = Get();
         ApplyHostUnlock(state, vendor, true);
         bool unlocked{}, ported{};
         {
             std::lock_guard lock(state.fgMutex);
             unlocked = state.hostUnlocked;
+            if (unlocked && state.intelRecording.Claimed() != (recordedIntelDevice != 0))
+            { reason = "provider_owner_changed"; return nullptr; }
             ported = state.hostPorted && state.model;
             // The status shows the model the provider runs (xessModelActive), as host_context_create does for the host.
             Publish(state);
@@ -2682,6 +2859,7 @@ HMODULE PrepareProvider(ID3D12Device* device, std::string& reason) noexcept
         WriteLog("provider_prepare", std::string("\"unlocked\":")+(unlocked ? "true" : "false")+",\"ported\":"+
             (ported ? "true" : "false")+",\"vendor\":"+std::to_string(vendor));
         if (!unlocked) { reason = "host_unlock_rejected"; return nullptr; }
+        if (recordedIntelDevice && !ported) { reason = "intel_recorded_model"; return nullptr; }
         return fg;
     }
     catch (...)
@@ -2705,11 +2883,11 @@ const char* ProviderModelName() noexcept
         return "stock";
     }
 }
-void InstallProviderTensorCores(HMODULE provider, ID3D12Device* device) noexcept
+bool InstallProviderTensorCores(HMODULE provider, ID3D12Device* device) noexcept
 {
     auto& state = Get();
     std::lock_guard lock(state.fgMutex);
-    if (state.hostPorted && state.model) InstallTensorCores(provider, device, false);
+    return state.hostPorted && state.model && InstallTensorCores(provider, device, false);
 }
 std::span<const unsigned char> TensorCoreFatbin()
 {

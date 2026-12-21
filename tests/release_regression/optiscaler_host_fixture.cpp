@@ -317,7 +317,18 @@ void TabNothing() { Widget(); }
 void TabDisabled(bool disabled) { Widget(); gDisabledOpen = disabled; }
 void TabTextColored(float, float, float, float, const char* text) { Record(text); }
 bool TabButton(const char* label) { Record(label); return false; }
-bool TabCheckbox(const char* label, bool* value) { Record(label); if (!value) ++gTabBad; return false; }
+bool TabCheckbox(const char* label, bool* value)
+{
+    Record(label);
+    if (!value) ++gTabBad;
+#if defined(OPTISCALER_FIXTURE_SCENEFEED)
+    if (label && value && !*value && !gDisabledOpen && !std::strcmp(label, "Upscaling only (restart required)")) {
+        *value = true;
+        return true;
+    }
+#endif
+    return false;
+}
 bool TabSliderFloat(const char* label, float* value, float, float, const char*) { Record(label); if (!value) ++gTabBad; return false; }
 bool TabSliderInt(const char* label, int32_t* value, int32_t, int32_t, const char*) { Record(label); if (!value) ++gTabBad; return false; }
 bool TabComboItems(const char* label, int32_t* current, const char* const* items, int32_t count)
@@ -432,6 +443,12 @@ extern "C" __declspec(dllexport) int __cdecl NVSDK_NGX_D3D12_EvaluateFeature() {
 extern "C" __declspec(dllexport) int __cdecl NVSDK_NGX_D3D12_GetFeatureRequirements() { return -1; }
 extern "C" __declspec(dllexport) int __cdecl NVSDK_NGX_D3D12_Init_ProjectID() { return -1; }
 extern "C" __declspec(dllexport) int __cdecl NVSDK_NGX_D3D12_ReleaseFeature() { return -1; }
+#if defined(OPTISCALER_FIXTURE_SCENEFEED)
+// Export discovery only, no device. The WARP fixture exercises the actual signatures.
+extern "C" __declspec(dllexport) int __cdecl NVSDK_NGX_D3D12_Init_Ext() { return -1; }
+extern "C" __declspec(dllexport) int __cdecl NVSDK_NGX_D3D12_GetCapabilityParameters() { return -1; }
+extern "C" __declspec(dllexport) int __cdecl NVSDK_NGX_D3D12_DestroyParameters() { return -1; }
+#endif
 
 extern "C" __declspec(dllexport) void* __cdecl nvapi_QueryInterface(uint32_t id)
 {

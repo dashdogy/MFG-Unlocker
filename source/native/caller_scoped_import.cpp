@@ -6,6 +6,7 @@
 #include <MinHook.h>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <cwchar>
 #include <memory>
@@ -18,6 +19,8 @@ struct Entry {
     void* target = nullptr;
     void* replacement = nullptr;
     alignas(8) std::atomic<void*> active{nullptr};
+    // noslfactory.2: where a caller outside the scopes goes while set (SetForeign), instead of the trampoline.
+    alignas(8) std::atomic<void*> foreign{nullptr};
     void* relay = nullptr;
     void* trampoline = nullptr;
     bool installed = false;
@@ -181,7 +184,12 @@ bool MakeRelay(Entry& entry, uintptr_t begin, uintptr_t end, const HostScope& ho
     bytes({0x49,0xba});qword(reinterpret_cast<uintptr_t>(&entry.active));
     bytes({0x49,0x8b,0x02,0x48,0x85,0xc0,0x74});const auto inactive=at++;
     bytes({0xff,0xe0});
-    bind(belowHost);bind(aboveHost);bind(inactive);
+    // Any other caller: the published foreign handler (noslfactory.2), else the trampoline as before.
+    bind(belowHost);bind(aboveHost);
+    bytes({0x49,0xba});qword(reinterpret_cast<uintptr_t>(&entry.foreign));
+    bytes({0x49,0x8b,0x02,0x48,0x85,0xc0,0x74});const auto noForeign=at++;
+    bytes({0xff,0xe0});
+    bind(inactive);bind(noForeign);
     bytes({0x48,0xb8});qword(reinterpret_cast<uintptr_t>(entry.trampoline));bytes({0xff,0xe0});
     DWORD previous=0,observed=0;
     return VirtualProtect(code,4096,PAGE_EXECUTE_READ,&previous)
@@ -264,7 +272,11 @@ bool Prepare(HMODULE importer, void** slot, void* expected, void* replacement, c
     Entry* entry=nullptr;
     for (auto& e:entries) {
         if (e.target==expected) {
-            if (e.replacement!=replacement || !Current(e)) return false;
+            // A re-arm (slInit, a second boundary) reuses the retained relay. An active one stays reusable when a
+            // later hook has patched the entry above it (noslfactory.2): the relay still runs beneath that hook, and
+            // refusing here would make the batch roll the active relay back.
+            if (e.replacement!=replacement
+                || (!Current(e) && e.active.load(std::memory_order_acquire)!=replacement)) return false;
             original=e.trampoline;
             return true;
         }
@@ -333,7 +345,9 @@ bool SetInterposerHost(HMODULE host) noexcept {
 }
 bool Activate(void* expected, void* replacement) noexcept {
     std::lock_guard lock(mutex);
-    for(auto& e:entries)if(e.target==expected&&e.replacement==replacement&&Current(e)) {
+    // Already active counts too: a re-arm after a later hook covered the entry (see Prepare).
+    for(auto& e:entries)if(e.target==expected&&e.replacement==replacement
+            &&(Current(e)||e.active.load(std::memory_order_acquire)==replacement)) {
         e.active.store(replacement,std::memory_order_release);
         return true;
     }
@@ -342,10 +356,96 @@ bool Activate(void* expected, void* replacement) noexcept {
 bool Deactivate(void* expected, void* replacement) noexcept {
     std::lock_guard lock(mutex);
     for (auto& e:entries) if (e.target==expected && e.replacement==replacement) {
+        e.foreign.store(nullptr,std::memory_order_release);
         void* active=replacement;
         e.active.compare_exchange_strong(active,nullptr,std::memory_order_acq_rel);
         return e.active.load(std::memory_order_acquire)==nullptr;
     }
     return false;
+}
+bool SetForeign(void* expected, void* replacement, void* foreign) noexcept {
+    if (!foreign) return false;
+    std::lock_guard lock(mutex);
+    for (auto& e:entries) if (e.target==expected && e.replacement==replacement && e.installed
+            && e.active.load(std::memory_order_acquire)==replacement) {
+        void* none=nullptr;
+        return e.foreign.compare_exchange_strong(none,foreign,std::memory_order_acq_rel) || none==foreign;
+    }
+    return false;
+}
+
+namespace {
+HMODULE ModuleOf(const void* address) noexcept {
+    HMODULE module=nullptr;
+    return address && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        static_cast<LPCWSTR>(address),&module) ? module : nullptr;
+}
+// The module holding this code (the product DLL, or a test fixture that links this file).
+HMODULE SelfModule() noexcept {
+    static const HMODULE self=ModuleOf(reinterpret_cast<const void*>(&ModuleOf));
+    return self;
+}
+bool Readable(const void* address, size_t size, bool code) noexcept {
+    MEMORY_BASIC_INFORMATION memory{};
+    if (!address || VirtualQuery(address,&memory,sizeof(memory))!=sizeof(memory) || memory.State!=MEM_COMMIT
+        || (memory.Protect&(PAGE_GUARD|PAGE_NOACCESS))) return false;
+    if (code && !(memory.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))) return false;
+    const auto begin=reinterpret_cast<uintptr_t>(address);
+    const auto end=reinterpret_cast<uintptr_t>(memory.BaseAddress)+memory.RegionSize;
+    return begin<=end && size<=end-begin;
+}
+// Where a chain of plain jumps starting at `at` ends: E9 rel32, EB rel8, FF 25 [rip+d32], and mov rax/r11 imm64 with
+// jmp rax/r11 (hook relays). Null when a hop is unreadable or the chain is longer than any detour's.
+const unsigned char* FollowJumps(const unsigned char* at) noexcept {
+    for (unsigned hop=0; hop<8; ++hop) {
+        if (!Readable(at,2,true)) return nullptr;
+        const unsigned char* next=nullptr;
+        if (at[0]==0xEB) next=at+2+static_cast<int8_t>(at[1]);
+        else if (at[0]==0xE9) {
+            if (!Readable(at,5,true)) return nullptr;
+            int32_t d=0; memcpy(&d,at+1,4); next=at+5+d;
+        }
+        else if (at[0]==0xFF && at[1]==0x25) {
+            if (!Readable(at,6,true)) return nullptr;
+            int32_t d=0; memcpy(&d,at+2,4);
+            const unsigned char* slot=at+6+d;
+            if (!Readable(slot,sizeof(void*),false)) return nullptr;
+            memcpy(&next,slot,sizeof(next));
+        }
+        else if (at[0]==0x48 && at[1]==0xB8 && Readable(at,12,true) && at[10]==0xFF && at[11]==0xE0)
+            memcpy(&next,at+2,sizeof(next));   // mov rax,imm64; jmp rax
+        else if (at[0]==0x49 && at[1]==0xBB && Readable(at,13,true) && at[10]==0x41 && at[11]==0xFF && at[12]==0xE3)
+            memcpy(&next,at+2,sizeof(next));   // mov r11,imm64; jmp r11
+        else return at;
+        at=next;
+    }
+    return nullptr;
+}
+}
+Stacked StackedApplicationCall(void* entry, void* caller, HMODULE& forwarder, void*& above) noexcept {
+    above=nullptr;
+    forwarder=ModuleOf(caller);
+    const HMODULE executable=GetModuleHandleW(nullptr);
+    const HMODULE self=SelfModule();
+    if (!forwarder || !entry || forwarder==executable || forwarder==self || forwarder==ModuleOf(entry))
+        return Stacked::eNotStacked;
+    // The entry's jumps must lead into the caller's module: its detour now owns the public entry, above our relay.
+    const unsigned char* detour=FollowJumps(static_cast<const unsigned char*>(entry));
+    if (!detour || detour==entry || ModuleOf(detour)!=forwarder) return Stacked::eNotStacked;
+    DWORD64 base=0;
+    const auto* function=RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(detour),&base,nullptr);
+    if (!function || base!=reinterpret_cast<DWORD64>(forwarder)) return Stacked::eShapeUnknown;
+    // Past this module's own frames: exactly one frame of that detour function (the call it passes on), and the
+    // executable's frame directly above it. Middleware the game called, or the overlay's own code, is not the game.
+    void* frames[32]{};
+    const USHORT count=RtlCaptureStackBackTrace(0,32,frames,nullptr);
+    USHORT i=0;
+    while (i<count && ModuleOf(frames[i])==self) ++i;
+    if (i+1>=count || frames[i]!=caller) return Stacked::eNotApplication;
+    above=frames[i+1];
+    DWORD64 frameBase=0;
+    if (RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(frames[i]),&frameBase,nullptr)!=function)
+        return Stacked::eNotApplication;
+    return ModuleOf(frames[i+1])==executable ? Stacked::eApplication : Stacked::eNotApplication;
 }
 }

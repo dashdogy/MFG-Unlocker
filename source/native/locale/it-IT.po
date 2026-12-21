@@ -349,6 +349,15 @@ msgstr "Metodo di aggancio non disponibile"
 msgid "Waiting for DLSS"
 msgstr "In attesa di DLSS"
 
+msgid "Restart with other DLSS 5 add-ons disabled to give MFGUnlocker ownership of the provider."
+msgstr "Riavvia disabilitando gli altri componenti DLSS 5 per affidare il provider a MFGUnlocker."
+
+msgid "%s runs DLSS 5 in this game, so MFG Unlocker passes it through and these settings are locked. Turn DLSS 5 off in %s to use them."
+msgstr "%s esegue DLSS 5 in questo gioco, quindi MFG Unlocker lo lascia passare e queste impostazioni sono bloccate. Disattiva DLSS 5 in %s per usarle."
+
+msgid "Left to %s"
+msgstr "Lasciato a %s"
+
 msgid "This game evaluates DLSS on a deferred DirectX 11 context. DLSS 5 needs the immediate context, so it leaves the frame as is."
 msgstr "Questo gioco esegue il DLSS su un contesto DirectX 11 differito. DLSS 5 richiede il contesto immediato, quindi lascia il fotogramma invariato."
 
@@ -487,15 +496,24 @@ msgstr "Massimo %u preset. Eliminane uno per salvarne un altro."
 msgid "The presets file could not be read or written."
 msgstr "Impossibile leggere o scrivere il file dei preset."
 
+msgid "Added from other DLSS 5 mods: %s."
+msgstr "Aggiunto da altre mod DLSS 5: %s."
+
+msgid "No DLSS 5 settings from other mods were found beside the game."
+msgstr "Nessuna impostazione DLSS 5 di altre mod trovata accanto al gioco."
+
+msgid "The DLSS 5 settings from other mods are already in Presets."
+msgstr "Le impostazioni DLSS 5 delle altre mod sono già nei preset."
+
 msgid "Some settings in this code need a newer MFG Unlocker and were left out."
 msgstr "Alcune impostazioni di questo codice richiedono una versione più recente di MFG Unlocker e sono state escluse."
 
 msgid ""
 "Saves the current DLSS 5 settings as a preset under this name; a preset with the same name is replaced.\n"
-"Presets are kept beside the game."
+"Presets are kept in the MFG-Unlocker folder beside the game."
 msgstr ""
 "Salva le impostazioni DLSS 5 attuali come preset con questo nome; un preset con lo stesso nome viene sostituito.\n"
-"I preset sono salvati accanto al gioco."
+"I preset sono salvati nella cartella MFG-Unlocker accanto al gioco."
 
 msgid ""
 "Export copies the current settings to the clipboard as a code starting with DLSS5-, to share with other players.\n"
@@ -503,6 +521,13 @@ msgid ""
 msgstr ""
 "Esporta copia le impostazioni attuali negli appunti come codice che inizia con DLSS5-, da condividere con altri giocatori.\n"
 "Importa applica un codice incollato e lo salva come preset. Con il campo vuoto, Importa legge gli appunti."
+
+msgid ""
+"Adds the DLSS 5 settings other mods saved beside the game as presets: RenoDX DLSS and RenoDX DLSS5 (ReShade.ini) and OptiScaler builds with DLSS 5 (OptiScaler.ini).\n"
+"New settings are also added on their own when Presets first show. Settings with no match here keep their defaults."
+msgstr ""
+"Aggiunge come preset le impostazioni DLSS 5 che altre mod hanno salvato accanto al gioco: RenoDX DLSS e RenoDX DLSS5 (ReShade.ini) e le build di OptiScaler con DLSS 5 (OptiScaler.ini).\n"
+"Le nuove impostazioni vengono aggiunte anche da sole la prima volta che compaiono i preset. Le impostazioni senza corrispondenza qui mantengono i valori predefiniti."
 
 msgid "Subtle"
 msgstr "Delicato"
@@ -527,6 +552,9 @@ msgstr "Importa"
 
 msgid "Export"
 msgstr "Esporta"
+
+msgid "From mods"
+msgstr "Da altre mod"
 
 msgid "Paste a code"
 msgstr "Incolla un codice"
@@ -741,9 +769,6 @@ msgstr "La scala risoluzione auto resta al %.0f%%, il suo limite minimo di quali
 
 msgid "Auto Resolution Scale runs at %.0f%% of up to %.0f%% to keep DLSS 5 within its budget, and rises again with headroom."
 msgstr "La scala risoluzione auto lavora al %.0f%% su un massimo del %.0f%% per tenere DLSS 5 nel suo budget, e risale quando c'è margine."
-
-msgid "Restart with other DLSS 5 add-ons disabled to give MFGUnlocker ownership of the provider."
-msgstr "Riavvia disabilitando gli altri componenti DLSS 5 per affidare il provider a MFGUnlocker."
 
 msgid "The Present stage does not run with XeMFG standalone. Choose Auto or an upscaling stage."
 msgstr "La fase Presentazione non funziona con XeMFG autonomo. Scegli Auto o una fase di upscaling."
@@ -1067,6 +1092,9 @@ msgstr ""
 "Limita il frame rate presentato da XeMFG.\n"
 "XeLL regola il ritmo dei frame del gioco di conseguenza."
 
+msgid "Caps the game's frame rate through Reflex."
+msgstr "Limita il frame rate del gioco tramite Reflex."
+
 msgid ""
 "Caps the game's frame rate through Reflex.\n"
 "Paused while Dynamic MFG is on; the saved limit is kept."
@@ -1152,8 +1180,8 @@ msgstr "Pronto"
 msgid "waiting for game hair"
 msgstr "in attesa dei capelli del gioco"
 
-msgid "Universal hair runs the game's own RTX 50 hair on this GPU. It is on by default; set Universal=0 under [RtxHair] in RTXMFG.RtxHair.ini beside the game to turn it off."
-msgstr "I capelli universali eseguono i capelli RTX 50 del gioco su questa GPU. Sono attivi per impostazione predefinita; imposta Universal=0 sotto [RtxHair] in RTXMFG.RtxHair.ini accanto al gioco per disattivarli."
+msgid "Universal hair runs the game's own RTX 50 hair on this GPU. It is on by default; set Universal=0 under [RtxHair] in RTXMFG.RtxHair.ini in the MFG-Unlocker folder beside the game to turn it off."
+msgstr "I capelli universali eseguono i capelli RTX 50 del gioco su questa GPU. Sono attivi per impostazione predefinita; imposta Universal=0 sotto [RtxHair] in RTXMFG.RtxHair.ini, nella cartella MFG-Unlocker accanto al gioco, per disattivarli."
 
 msgid "%s updates"
 msgstr "%s aggiornamenti"
@@ -1224,6 +1252,18 @@ msgstr "Attiva la Frame Generation DLSS o XeSS nelle impostazioni del gioco."
 msgid "Game FG"
 msgstr "FG del gioco"
 
+msgid "XeMFG in its place"
+msgstr "XeMFG al suo posto"
+
+msgid "Off in the game"
+msgstr "Disattivata nel gioco"
+
+msgid "None"
+msgstr "Nessuna"
+
+msgid "XeMFG runs on the scene feed"
+msgstr "XeMFG funziona con il flusso di scena"
+
 msgid "GPU"
 msgstr "GPU"
 
@@ -1266,10 +1306,10 @@ msgid "This GPU is not an RTX 30 card; the game sees its real name."
 msgstr "Questa GPU non è una scheda RTX 30; il gioco vede il suo nome reale."
 
 msgid ""
-"Writes the MFG Unlocker log beside the game. Bug reports need it.\n"
+"Writes the MFG Unlocker log to the MFG-Unlocker folder beside the game. Bug reports need it.\n"
 "Turn it off to stop writing the log. Applies after a game restart."
 msgstr ""
-"Scrive il log di MFG Unlocker accanto al gioco. Serve per le segnalazioni di bug.\n"
+"Scrive il log di MFG Unlocker nella cartella MFG-Unlocker accanto al gioco. Serve per le segnalazioni di bug.\n"
 "Disattivalo per non scrivere più il log. Riavvia il gioco per applicare la modifica."
 
 msgid "The log setting could not be saved."
@@ -1297,6 +1337,9 @@ msgstr ""
 "MFG Unlocker esegue da sé la Multi Frame Generation XeSS, senza OptiScaler, usando gli input della Frame Generation DLSS del gioco o del suo upscaling DLSS, XeSS o FSR 3.1. Sostituisce la Frame Generation del gioco.\n"
 "L'attivazione o la disattivazione si applica subito: MFG Unlocker ridimensiona brevemente la finestra del gioco perché il gioco ceda la sua swap chain. Se il gioco lo ignora, si applica al prossimo cambio di risoluzione o di modalità finestra del gioco, o dopo un riavvio."
 
+msgid "Dynamic (unavailable)"
+msgstr "Dinamica (non disponibile)"
+
 msgid "Dynamic"
 msgstr "Dinamica"
 
@@ -1305,6 +1348,9 @@ msgstr "Modalità MFG"
 
 msgid "Dynamic changes how many frames XeMFG generates every game frame, so its frame rate follows the target, up to the frames set. The target is not a limit."
 msgstr "Dinamica cambia a ogni frame del gioco quanti frame genera XeMFG, così il suo frame rate segue il target, fino al numero impostato. Il target non è un limite."
+
+msgid "Off: no frame generation. Upscaling keeps running."
+msgstr "Disattivato: nessuna Frame Generation. L'upscaling resta attivo."
 
 msgid "Up to"
 msgstr "Fino a"
@@ -1347,6 +1393,18 @@ msgstr "Usa il target come limite"
 
 msgid "Holds XeMFG's frame rate at the target with the FPS limit and uses the fewest frames that reach it, never 1X."
 msgstr "Mantiene il frame rate di XeMFG al target con il limite FPS e usa il minor numero di frame che lo raggiunge, mai 1X."
+
+msgid "Use XeMFG's swap chain"
+msgstr "Usa la swap chain di XeMFG"
+
+msgid "After a restart, XeMFG takes over presentation so Dynamic MFG and the FPS limit can work in DirectX 12 games with DLSS Frame Generation. Use borderless or windowed mode."
+msgstr "Al riavvio, XeMFG gestisce la presentazione per consentire il MFG dinamico e il limite FPS nei giochi DirectX 12 con DLSS Frame Generation. Usa la modalità senza bordi o in finestra."
+
+msgid "Restart needed"
+msgstr "Riavvio necessario"
+
+msgid "XeMFG on DirectX 12 interpolates the whole picture, including the HUD. This can smooth menus but may distort text."
+msgstr "Con DirectX 12, XeMFG interpola tutta l’immagine, compresa l’interfaccia. I menu possono risultare più fluidi, ma il testo può deformarsi."
 
 msgid "The game's folder path is too long (260 characters or more) for XeMFG to search it."
 msgstr "Il percorso della cartella del gioco è troppo lungo (260 caratteri o più) perché XeMFG possa cercarvi."
@@ -1420,6 +1478,9 @@ msgstr "Impossibile avviare XeMFG: %s"
 msgid "Turn on DLSS frame generation in the game's settings. XeMFG replaces it."
 msgstr "Attiva la Frame Generation DLSS nelle impostazioni del gioco. XeMFG la sostituisce."
 
+msgid "Dynamic MFG does not apply while XeMFG runs in the scene feed's DLSS frame generation. The frame count above is used."
+msgstr "La modalità Dinamica non si applica mentre XeMFG funziona nella Frame Generation DLSS del flusso di scena. Viene usato il numero di frame indicato sopra."
+
 msgid "Dynamic MFG does not apply while XeMFG runs as the game's DLSS frame generation. The frame count above is used."
 msgstr "La modalità Dinamica non si applica mentre XeMFG funziona come Frame Generation DLSS del gioco. Viene usato il numero di frame indicato sopra."
 
@@ -1431,6 +1492,15 @@ msgstr "I motion vector del gioco sono alla risoluzione dello schermo. XeMFG non
 
 msgid "Waiting for the game's DLSS, XeSS or FSR 3.1 upscaling, or its DLSS frame generation."
 msgstr "In attesa dell'upscaling DLSS, XeSS o FSR 3.1 del gioco, o della sua Frame Generation DLSS."
+
+msgid "No generated frames"
+msgstr "Nessun fotogramma generato"
+
+msgid "Waiting"
+msgstr "In attesa"
+
+msgid "Not verified"
+msgstr "Non verificato"
 
 msgid "Dynamic, %ux"
 msgstr "Dinamica, %ux"
@@ -1444,14 +1514,14 @@ msgstr "Avvio"
 msgid "Waiting for a resize"
 msgstr "In attesa di un ridimensionamento"
 
-msgid "Waiting"
-msgstr "In attesa"
-
-msgid "Restart needed"
-msgstr "Riavvio necessario"
-
 msgid "Inputs"
 msgstr "Input"
+
+msgid "Scene feed"
+msgstr "Flusso di scena"
+
+msgid "through Streamline DLSS-G"
+msgstr "tramite Streamline DLSS-G"
 
 msgid ""
 "Shows the real and XeMFG frame rates in the top-left corner\n"
@@ -1475,6 +1545,12 @@ msgstr "XeMFG trattiene il gioco in Present finché lo schermo non ha spazio per
 msgid "The low-latency pacing setting could not be saved."
 msgstr "Non è stato possibile salvare l'impostazione del ritmo a bassa latenza."
 
+msgid "Not used"
+msgstr "Non usato"
+
+msgid "Streamline paces XeMFG's frames"
+msgstr "Streamline regola il ritmo dei fotogrammi di XeMFG"
+
 msgid "for XeMFG's frames"
 msgstr "dei fotogrammi di XeMFG"
 
@@ -1493,14 +1569,344 @@ msgstr "%.1f ms prima"
 msgid "of %.1f ms the game waited in Present"
 msgstr "su %.1f ms di attesa del gioco in Present"
 
+msgid "pick the resolution in the game's options"
+msgstr "scegli la risoluzione nelle opzioni del gioco"
+
+msgid "pick the %s quality in the game's options"
+msgstr "scegli la qualità %s nelle opzioni del gioco"
+
+msgid "DLSS quality"
+msgstr "Qualità DLSS"
+
+msgid "Set in the game"
+msgstr "Impostata nel gioco"
+
+msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
+msgstr "DLSS prende l'immagine che il gioco passa al proprio upscaler, quindi è il gioco a decidere la risoluzione da cui DLSS esegue l'upscaling: scegli la sua qualità (Qualità, Bilanciato, Prestazioni) nelle opzioni grafiche del gioco. Questa impostazione torna quando l'upscaler del gioco è disattivato."
+
+msgid "Game's resolution"
+msgstr "Risoluzione del gioco"
+
+msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
+msgstr "La risoluzione da cui DLSS esegue l'upscaling, per un gioco senza impostazioni DLSS proprie. Un gioco Unity a schermo intero sul percorso DirectX 11 viene impostato dalla mod e la mantiene anche dopo la rimozione della mod: scegli DLAA per tornare alla dimensione della finestra. Gli altri giochi scelgono la propria risoluzione: imposta quella mostrata qui nelle opzioni del gioco. «Risoluzione del gioco» lascia il gioco com'è. Un gioco DirectX 12 a schermo intero con una risoluzione inferiore a quella del suo schermo viene scalato alla risoluzione dello schermo."
+
+msgid "Set the game's resolution to %s"
+msgstr "Imposta la risoluzione del gioco a %s"
+
+msgid "this game picks its own resolution"
+msgstr "questo gioco sceglie la propria risoluzione"
+
+msgid "Set the game's screen percentage to %s"
+msgstr "Imposta la percentuale dello schermo del gioco a %s"
+
+msgid "Unreal Engine: r.ScreenPercentage in its Engine.ini, with r.TemporalAA.Upsampling=1"
+msgstr "Unreal Engine: r.ScreenPercentage nel suo Engine.ini, con r.TemporalAA.Upsampling=1"
+
+msgid "Applied"
+msgstr "Applicato"
+
+msgid "Asking the game for %s"
+msgstr "Richiesta di %s al gioco"
+
+msgid "The game kept its resolution"
+msgstr "Il gioco ha mantenuto la sua risoluzione"
+
+msgid "set the game to full screen first"
+msgstr "prima imposta il gioco a schermo intero"
+
+msgid "DLAA only in DirectX 12 games"
+msgstr "Solo DLAA nei giochi DirectX 12"
+
+msgid "Needs DLSS"
+msgstr "Richiede DLSS"
+
+msgid "Sharp"
+msgstr "Nitido"
+
+msgid "Texture mip bias"
+msgstr "Bias mip delle texture"
+
+msgid "Sharpens textures while DLSS upscales, so they keep the detail they have at the output size. Auto matches the output size. Sharp goes one mip level further, as NVIDIA's DLSS guide suggests, and can shimmer on fine patterns. Not used at DLAA, or in games that set their own (Unreal Engine games, and games whose own upscaler DLSS replaces)."
+msgstr "Rende più nitide le texture mentre DLSS esegue l'upscaling, così mantengono il dettaglio che hanno alla risoluzione di uscita. Auto corrisponde alla risoluzione di uscita. Nitido va un livello di mip oltre, come suggerisce la guida DLSS di NVIDIA, e può sfarfallare sui motivi fini. Non usato con DLAA né nei giochi che impostano il proprio (giochi Unreal Engine e giochi in cui DLSS sostituisce l'upscaler del gioco)."
+
+msgid "Runs DLSS on the frame the game finished: DLAA at the game's own size, or upscaling when a DirectX 11 game is set to a lower resolution than its window. It needs the game's depth and proven motion vectors; in a game that draws none, it runs on the camera's motion worked out from the picture, and things that move on their own may smear. Turn the game's own anti-aliasing off for the sharpest picture."
+msgstr "Esegue DLSS sul fotogramma completato dal gioco: DLAA alla risoluzione del gioco, oppure upscaling quando un gioco DirectX 11 è impostato a una risoluzione inferiore a quella della sua finestra. Richiede la profondità del gioco e motion vector confermati; in un gioco che non ne disegna, usa il movimento della telecamera ricavato dall'immagine, e ciò che si muove da solo può lasciare scie. Disattiva l'anti-aliasing del gioco per l'immagine più nitida."
+
+msgid "Sub-pixel jitter"
+msgstr "Jitter sub-pixel"
+
+msgid "Moves the game's view by a fraction of a pixel each frame while DLSS runs, so DLSS can resolve fine detail. Turn it off if the picture shakes."
+msgstr "Sposta la vista del gioco di una frazione di pixel a ogni fotogramma mentre DLSS è in funzione, così DLSS può ricostruire i dettagli fini. Disattivalo se l'immagine trema."
+
+msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
+msgstr "DirectX 12: le texture che il gioco ha preparato prima che DLSS iniziasse l'upscaling mantengono il proprio bias mip finché il gioco non le prepara di nuovo, ad esempio dopo il caricamento di un salvataggio."
+
+msgid "DLSS and DLAA need sl.dlss.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder as well. Add them and restart the game."
+msgstr "DLSS e DLAA richiedono anche sl.dlss.dll e nvngx_dlss.dll nella cartella RTXMFG-Streamline. Aggiungili e riavvia il gioco."
+
+msgid "NVIDIA's driver is downloading the files DLSS needs. Restart the game in a minute or two."
+msgstr "Il driver NVIDIA sta scaricando i file di cui DLSS ha bisogno. Riavvia il gioco tra un paio di minuti."
+
+msgid "NVIDIA's driver downloaded the files DLSS needs. Restart the game to use them."
+msgstr "Il driver NVIDIA ha scaricato i file di cui DLSS ha bisogno. Riavvia il gioco per usarli."
+
+msgid "DLSS uses files that NVIDIA's driver downloads, and this PC could not get them. Update the NVIDIA driver, check the internet connection, then restart the game."
+msgstr "DLSS usa file che il driver NVIDIA scarica, e questo PC non è riuscito a ottenerli. Aggiorna il driver NVIDIA, controlla la connessione a Internet, poi riavvia il gioco."
+
+msgid "works with DLSS Frame Generation only"
+msgstr "funziona solo con DLSS Frame Generation"
+
+msgid "on the camera's motion"
+msgstr "sul movimento della telecamera"
+
+msgid "Upscaling"
+msgstr "Upscaling"
+
+msgid "Waiting for the game's depth"
+msgstr "In attesa della profondità del gioco"
+
+msgid "Waiting for proven motion vectors"
+msgstr "In attesa di motion vector confermati"
+
+msgid "Fixed"
+msgstr "Fisso"
+
+msgid "the game's samplers could not be reached"
+msgstr "i sampler del gioco non sono raggiungibili"
+
+msgid "Set by the game"
+msgstr "Impostato dal gioco"
+
+msgid "only while DLSS upscales"
+msgstr "solo mentre DLSS esegue l'upscaling"
+
+msgid "the game draws frames ahead"
+msgstr "il gioco disegna i fotogrammi in anticipo"
+
+msgid "Engine"
+msgstr "Motore"
+
+msgid "tested with scene feed"
+msgstr "testato con il flusso di scena"
+
+msgid "new to scene feed: please send your log"
+msgstr "nuovo per il flusso di scena: invia il tuo log"
+
+msgid "DirectX 11 on DirectX 12"
+msgstr "DirectX 11 su DirectX 12"
+
+msgid "DirectX 11 game on a DirectX 12 presentation chain"
+msgstr "Gioco DirectX 11 su una catena di presentazione DirectX 12"
+
+msgid "Waiting for a frame generator"
+msgstr "In attesa di un generatore di frame"
+
+msgid "Feeding DLSS Frame Generation"
+msgstr "Alimenta DLSS Frame Generation"
+
+msgid "Feeding XeMFG"
+msgstr "Alimenta XeMFG"
+
+msgid "Depth"
+msgstr "Profondità"
+
+msgid "Found"
+msgstr "Trovata"
+
+msgid "reversed"
+msgstr "invertita"
+
+msgid "Not found"
+msgstr "Non trovata"
+
+msgid "generation runs on the picture alone"
+msgstr "la generazione funziona con la sola immagine"
+
+msgid "Motion vectors"
+msgstr "Motion vector"
+
+msgid "generation runs without scene motion"
+msgstr "la generazione funziona senza il movimento della scena"
+
+msgid "camera motion only"
+msgstr "solo movimento della telecamera"
+
+msgid "Proven"
+msgstr "Confermati"
+
+msgid "Rejected"
+msgstr "Scartati"
+
+msgid "frame pairs compared: %u"
+msgstr "coppie di frame confrontate: %u"
+
+msgid "Learning"
+msgstr "Apprendimento"
+
+msgid "From the picture"
+msgstr "Dall'immagine"
+
+msgid "Zero vectors"
+msgstr "Vettori nulli"
+
+msgid "%s, DLSS in its place"
+msgstr "%s, DLSS al suo posto"
+
+msgid "The game's own"
+msgstr "Quelli del gioco"
+
+msgid "Game frame generation"
+msgstr "Generazione di fotogrammi del gioco"
+
+msgid "DLSS Frame Generation in its place"
+msgstr "DLSS Frame Generation al suo posto"
+
+msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
+msgstr "Il driver NVIDIA sta scaricando i file di cui DLSS Frame Generation ha bisogno. Riavvia il gioco tra un paio di minuti."
+
+msgid "NVIDIA's driver downloaded the files DLSS Frame Generation needs. Restart the game to use them."
+msgstr "Il driver NVIDIA ha scaricato i file di cui DLSS Frame Generation ha bisogno. Riavvia il gioco per usarli."
+
+msgid "DLSS Frame Generation uses files that NVIDIA's driver downloads, and this PC does not have them yet. Play any game with DLSS Frame Generation once, then restart this game."
+msgstr "DLSS Frame Generation usa file che il driver NVIDIA scarica, e questo PC non li ha ancora. Gioca una volta a un qualsiasi gioco con DLSS Frame Generation, poi riavvia questo gioco."
+
+msgid "The RTXMFG-Streamline folder that comes with MFG Unlocker is missing. Put it back beside MFG Unlocker and restart the game."
+msgstr "Manca la cartella RTXMFG-Streamline fornita con MFG Unlocker. Rimettila accanto a MFG Unlocker e riavvia il gioco."
+
+msgid "Or turn on XeMFG standalone."
+msgstr "Oppure attiva XeMFG autonomo."
+
+msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game. Or turn on XeMFG standalone."
+msgstr "Il flusso di scena richiede un generatore di frame. Per DLSS Frame Generation, metti i file di Streamline in una cartella RTXMFG-Streamline accanto a MFG Unlocker e riavvia il gioco. Oppure attiva XeMFG autonomo."
+
+msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game."
+msgstr "Il flusso di scena richiede un generatore di frame. Per DLSS Frame Generation, metti i file di Streamline in una cartella RTXMFG-Streamline accanto a MFG Unlocker e riavvia il gioco."
+
+msgid "Save report to the log"
+msgstr "Salva il rapporto nel log"
+
+msgid "Saved. Attach the RTXMFG log to your report."
+msgstr "Salvato. Allega il log RTXMFG alla tua segnalazione."
+
+msgid "Vector check"
+msgstr "Verifica dei motion vector"
+
+msgid "All four"
+msgstr "Tutte e quattro"
+
+msgid "Layer view"
+msgstr "Vista dei livelli"
+
+msgid "Draws what frame generation is given over the game: the scene's depth, its motion vectors, or a check of the vectors against how the picture moved. Use it to find why generated frames smear, ghost or tear, and include a screenshot of it in a report. Turn it off to play."
+msgstr "Mostra sopra il gioco ciò che riceve la Frame Generation: la profondità della scena, i suoi motion vector o una verifica dei vettori rispetto al movimento dell'immagine. Usala per capire perché i frame generati sbavano, lasciano scie o si strappano, e allegane uno screenshot a una segnalazione. Disattivala per giocare."
+
+msgid "Opacity"
+msgstr "Opacità"
+
+msgid "The layer view cannot be drawn here: %s"
+msgstr "La vista dei livelli non può essere mostrata qui: %s"
+
+msgid "Red is near, then yellow, green and blue, violet is far away. Black is the sky or nothing drawn. Grey stripes: no depth was found."
+msgstr "Rosso è vicino, poi giallo, verde e blu, viola è lontano. Nero è il cielo o nulla di disegnato. Strisce grigie: nessuna profondità trovata."
+
+msgid "The colour is the way things move (red right, cyan left, yellow-green up, violet down) and its brightness how fast; black is still. Each needle runs from where a point is now (the dot) back to where it was a frame before."
+msgstr "Il colore indica la direzione del movimento (rosso a destra, ciano a sinistra, giallo-verde in alto, viola in basso) e la luminosità la velocità; nero è fermo. Ogni ago va da dove si trova ora un punto (il puntino) a dove si trovava un frame prima."
+
+msgid "Green: the motion vectors explain how the picture moved. Red: the picture moved differently from the vectors. Grey: nothing changed. The game's interface shows red where the scene moves under it."
+msgstr "Verde: i motion vector spiegano come si è mossa l'immagine. Rosso: l'immagine si è mossa diversamente dai vettori. Grigio: non è cambiato nulla. L'interfaccia del gioco appare rossa dove la scena si muove sotto di essa."
+
+msgid "Top left the picture, top right the depth, bottom left the motion vectors, bottom right the vector check."
+msgstr "In alto a sinistra l'immagine, in alto a destra la profondità, in basso a sinistra i motion vector, in basso a destra la verifica dei vettori."
+
+msgid "XeMFG generates the view with the rest of the frame, so it moves between real frames."
+msgstr "XeMFG genera la vista insieme al resto del frame, quindi si muove tra i frame reali."
+
+msgid "Upscaler"
+msgstr "Upscaler"
+
+msgid "Runs OptiScaler's upscaler (FSR or XeSS) on the frame the game finished, at the quality picked below. It needs the game's depth and motion vectors; in a game that draws none, it runs on the camera's motion worked out from the picture. Turn the game's own anti-aliasing off for the sharpest picture."
+msgstr "Esegue l'upscaler di OptiScaler (FSR o XeSS) sul fotogramma completato dal gioco, alla qualità scelta qui sotto. Richiede la profondità e i motion vector del gioco; in un gioco che non ne disegna, usa il movimento della telecamera ricavato dall'immagine. Disattiva l'anti-aliasing del gioco per l'immagine più nitida."
+
+msgid "Upscaling quality"
+msgstr "Qualità dell'upscaling"
+
+msgid "Auto follows OptiScaler's ratio. Fixed modes request a render size. Some games keep it after exit. Pick DLAA to restore native size."
+msgstr "Auto usa il rapporto di OptiScaler. Le modalità fisse richiedono una risoluzione di rendering. Alcuni giochi la mantengono dopo la chiusura. Scegli DLAA per ripristinare la risoluzione nativa."
+
+msgid "Upscaling only (restart required)"
+msgstr "Solo upscaling (riavvio necessario)"
+
+msgid "For games without upscaling inputs. Set FG Input and FG Output to None, then restart. Choose the upscaler in OptiScaler."
+msgstr "Per i giochi senza input di upscaling. Imposta FG Input e FG Output su None, poi riavvia. Scegli l'upscaler in OptiScaler."
+
+msgid "Restart the game to apply this change."
+msgstr "Riavvia il gioco per applicare questa modifica."
+
+msgid "The selected Plugin FG input takes priority."
+msgstr "L'input FG Plugin selezionato ha la precedenza."
+
+msgid "The selection could not be applied or saved."
+msgstr "Impossibile applicare o salvare la selezione."
+
+msgid "Select Plugin (MFGUnlocker) for frame generation or enable Upscaling only and restart."
+msgstr "Seleziona Plugin (MFGUnlocker) per la Frame Generation, oppure attiva Solo upscaling e riavvia."
+
+msgid "For upscaling without frame generation, enable Upscaling only and restart."
+msgstr "Per l'upscaling senza Frame Generation, attiva Solo upscaling e riavvia."
+
+msgid "Set FG Input and FG Output to None in OptiScaler, then restart the game."
+msgstr "Imposta FG Input e FG Output su None in OptiScaler, poi riavvia il gioco."
+
+msgid "OptiScaler's NGX input is unavailable or already in use."
+msgstr "L'input NGX di OptiScaler non è disponibile o è già in uso."
+
+msgid "Upscaling only is enabled. Waiting for a supported game swap chain."
+msgstr "Solo upscaling è attivo. In attesa di una swap chain del gioco supportata."
+
+msgid "Feeding OptiScaler's frame generation"
+msgstr "Alimenta la generazione dei frame di OptiScaler"
+
+msgid "Using OptiScaler's NGX input. Select the upscaler in the Upscaling tab."
+msgstr "In uso l'input NGX di OptiScaler. Scegli l'upscaler nella scheda Upscaling."
+
+msgid "OptiScaler's FG output is none: frames are presented without frame generation."
+msgstr "L'uscita FG di OptiScaler è impostata su nessuna: i frame vengono presentati senza generazione dei frame."
+
+msgid "This game has its own upscaler inputs. For its frame generation, set FG Input in OptiScaler to the game's own (such as DLSSG via Streamline or XeFG). Plugin is for games without them."
+msgstr "Questo gioco ha i propri input di upscaling. Per la sua generazione di fotogrammi, imposta FG Input in OptiScaler su quelli del gioco (ad esempio DLSSG via Streamline o XeFG). Plugin è per i giochi che non li hanno."
+
+msgid "the game's own upscaler runs through OptiScaler"
+msgstr "l'upscaler del gioco passa per OptiScaler"
+
+msgid "Native size"
+msgstr "Risoluzione nativa"
+
+msgid "The window's size is presented; DLSS upscales the game's smaller frame to it."
+msgstr "Viene presentata la dimensione della finestra; DLSS ingrandisce il frame più piccolo del gioco fino ad essa."
+
+msgid "Field of view"
+msgstr "Campo visivo"
+
+msgid "This OptiScaler build lacks this control. Use the OptiScaler.dll from the MFG Unlocker download."
+msgstr "Questa versione di OptiScaler non ha questo controllo. Usa l'OptiScaler.dll incluso nel download di MFG Unlocker."
+
+msgid "Auto runs at native size here: OptiScaler's ratio is 1.0. Pick a quality to upscale."
+msgstr "Qui Auto funziona alla risoluzione nativa: il rapporto di OptiScaler è 1,0. Scegli una qualità per l'upscaling."
+
+msgid "Frame generation"
+msgstr "Frame Generation"
+
+msgid "DLSS Super Resolution"
+msgstr "DLSS Super Resolution"
+
+msgid "Game and GPU"
+msgstr "Gioco e GPU"
+
 msgid "MFG Unlocker multi-frame port"
 msgstr "Porting multi-frame di MFG Unlocker"
 
 msgid "Intel 2x model"
 msgstr "Modello Intel 2x"
-
-msgid "Frame generation"
-msgstr "Frame Generation"
 
 msgid "XeSS frame generation support is unavailable in this build."
 msgstr "Il supporto alla Frame Generation XeSS non è disponibile in questa build."
@@ -1517,6 +1923,9 @@ msgstr "La Multi Frame Generation DLSS richiede una GPU NVIDIA RTX."
 msgid "DLSS multi-frame generation is unavailable on this GPU."
 msgstr "La Multi Frame Generation DLSS non è disponibile su questa GPU."
 
+msgid "DLSS Ray Reconstruction"
+msgstr "DLSS Ray Reconstruction"
+
 msgid "Latency and display"
 msgstr "Latenza e schermo"
 
@@ -1529,20 +1938,14 @@ msgstr "Disattivato: i frame del gioco vengono inviati senza V-Sync."
 msgid "The V-Sync setting could not be saved."
 msgstr "Impossibile salvare l'impostazione V-Sync."
 
-msgid "DLSS Ray Reconstruction"
-msgstr "DLSS Ray Reconstruction"
+msgid "Frame rate and latency"
+msgstr "Frame rate e latenza"
 
-msgid "DLSS Super Resolution"
-msgstr "DLSS Super Resolution"
+msgid "XeFG"
+msgstr "XeFG"
 
 msgid "%u generated frames capacity"
 msgstr "capacità di %u frame generati"
-
-msgid "Applied"
-msgstr "Applicato"
-
-msgid "Not verified"
-msgstr "Non verificato"
 
 msgid "Model"
 msgstr "Modello"
@@ -1568,8 +1971,8 @@ msgstr "Diagnostica XeSS"
 msgid "DLSS presets"
 msgstr "Preset DLSS"
 
-msgid "Frame generation is set in OptiScaler's menu. This menu offers the DLSS presets and DLSS 5."
-msgstr "La Frame Generation si imposta nel menu di OptiScaler. Questo menu offre i preset DLSS e DLSS 5."
+msgid "Frame generation is set in OptiScaler's menu."
+msgstr "La Frame Generation si imposta nel menu di OptiScaler."
 
 msgid "DLSS 5"
 msgstr "DLSS 5"
@@ -1579,9 +1982,6 @@ msgstr "Maschera personaggi"
 
 msgid "Present does not run from OptiScaler's menu. Choose Auto, Before upscaling or After upscaling."
 msgstr "Presentazione non funziona dal menu di OptiScaler. Scegli Auto, Prima dell'upscaling o Dopo l'upscaling."
-
-msgid "XeFG"
-msgstr "XeFG"
 
 msgid "CUDA port"
 msgstr "Porting CUDA"
@@ -1594,9 +1994,6 @@ msgstr "Porting XMX"
 
 msgid "on the shader cores"
 msgstr "sugli shader core"
-
-msgid "No generated frames"
-msgstr "Nessun fotogramma generato"
 
 msgid "the provider is failing; see the RTXMFG log"
 msgstr "il provider non funziona; vedi il log RTXMFG"
@@ -1764,8 +2161,23 @@ msgstr ""
 "Segui il gioco: usa l'impostazione di Frame Generation del gioco stesso.\n"
 "Dinamica: regola la Frame Generation in base a un frame rate target; non è un limite FPS rigido."
 
+msgid "The most frames Dynamic may generate, like the NVIDIA app's Dynamic MFG limit on RTX 50. Changes apply at once."
+msgstr "Il numero massimo di frame che Dinamica può generare, come il limite Dynamic MFG della NVIDIA App sulle RTX 50. Le modifiche si applicano subito."
+
+msgid "DLSS-G did not load its plug-in during device setup. Frame generation is off for this session."
+msgstr "Il plug-in DLSS-G non è stato caricato durante la configurazione del dispositivo. La generazione dei fotogrammi è disattivata per questa sessione."
+
+msgid "DLSS-G buffer capacity could not be verified. Frame generation is off for this session."
+msgstr "Non è stato possibile verificare la capacità dei buffer DLSS-G. La generazione dei fotogrammi è disattivata per questa sessione."
+
+msgid "No DLSS-G provider was ready at startup. Frame generation is off for this session."
+msgstr "Nessun provider DLSS-G era pronto all’avvio. La generazione dei fotogrammi è disattivata per questa sessione."
+
 msgid "DLSS frame generation could not start on this GPU, so it stays off for this session. Restart the game to try again."
 msgstr "Impossibile avviare la Frame Generation DLSS su questa GPU: resta disattivata per questa sessione. Riavvia il gioco per riprovare."
+
+msgid "The active DLSS-G provider lacks verified multi-frame support. Frame generation is limited to 2x."
+msgstr "Il supporto per la generazione di più fotogrammi del provider DLSS-G attivo non è verificato. La generazione è limitata a 2x."
 
 msgid "Frame generation stays under the game's control. This wrapper has no verified MFG override support."
 msgstr "La Frame Generation resta sotto il controllo del gioco. Questo wrapper non ha un supporto verificato per l'override MFG."
@@ -1791,11 +2203,20 @@ msgstr "La modalità Dinamica è salvata; in attesa del supporto del runtime."
 msgid "Saved MFG request: %dx (unavailable in this session)"
 msgstr "Richiesta MFG salvata: %dx (non disponibile in questa sessione)"
 
+msgid "The new Dynamic limit could not be applied while the game runs. Restart the game to apply it; until then Dynamic stays up to %ux."
+msgstr "Il nuovo limite di Dinamica non è stato applicato a gioco avviato. Riavvia il gioco per applicarlo; fino ad allora Dinamica resta fino a %ux."
+
 msgid "Request accepted, but the configuration was not saved."
 msgstr "Richiesta accettata, ma la configurazione non è stata salvata."
 
-msgid "The selection could not be applied or saved."
-msgstr "Impossibile applicare o salvare la selezione."
+msgid "%.1f real, %.1f DLSS"
+msgstr "%.1f reali, %.1f DLSS"
+
+msgid "%.1f real, DLSS unavailable"
+msgstr "%.1f reali, DLSS non disponibile"
+
+msgid "DLSS FG off"
+msgstr "FG DLSS disattivata"
 
 msgid "game intent: unknown"
 msgstr "impostazione del gioco: sconosciuta"
@@ -1811,6 +2232,9 @@ msgstr "Stato FG"
 
 msgid "Requested"
 msgstr "Richiesto"
+
+msgid "up to %ux"
+msgstr "fino a %ux"
 
 msgid "NVIDIA list unavailable"
 msgstr "Elenco NVIDIA non disponibile"
@@ -1858,15 +2282,6 @@ msgstr "applicato: frequenza dello schermo"
 msgid "applied: %.2f FPS"
 msgstr "applicato: %.2f FPS"
 
-msgid "%.1f real, %.1f DLSS"
-msgstr "%.1f reali, %.1f DLSS"
-
-msgid "%.1f real, DLSS unavailable"
-msgstr "%.1f reali, DLSS non disponibile"
-
-msgid "DLSS FG off"
-msgstr "FG DLSS disattivata"
-
 msgid "Latency unavailable"
 msgstr "Latenza non disponibile"
 
@@ -1896,9 +2311,6 @@ msgstr "Reali %.0f | DLSS %.0f"
 
 msgid "Real %.0f | DLSS --"
 msgstr "Reali %.0f | DLSS --"
-
-msgid "Dynamic (unavailable)"
-msgstr "Dinamica (non disponibile)"
 
 msgid "Dynamic (checking...)"
 msgstr "Dinamica (verifica...)"

@@ -1,4 +1,5 @@
 #pragma once
+#include "xess/host_activity.h"
 #include <Windows.h>
 #include <cstdint>
 #include <cstdio>
@@ -20,8 +21,17 @@ struct State
     std::string tensorCoreReason;
     std::string runtimeFailure, status, adapter;
     std::string activeFrameGeneration = "none";
+    uint32_t hostState{}, hostFrames{}, hostPresentId{};
+    uint64_t hostGeneration{}, hostInit{}, hostSampleTick{};
+    BOOL hostEnabled{}, hostStatusKnown{}, hostProviderEnabled{}, hostIdKnown{};
+    int32_t hostResult{}, hostFgResult{};
+    std::string hostFailure;
     // XeMFG standalone, RTXMFG as the XeFG host without OptiScaler (the saved switch and frame count, and
     // the host of the game's API: state off/optiscaler/waiting/active/restart/unavailable, why, input source).
+    BOOL xemfgBlockHudless = FALSE;
+    // Policy on disk vs the one read before swap-chain creation. Source and
+    // dynamicActive describe the actual route. Older backends omit both keys.
+    uint32_t xemfgStreamline = UINT32_MAX, xemfgStreamlineAtStartup = UINT32_MAX;
     BOOL xemfgStandalone = FALSE, xemfgGenerating = FALSE, xemfgGameFg = FALSE, xemfgFsrFg = FALSE;
     uint32_t xemfgSavedFrames = 0, xemfgFrames = 0;
     std::string xemfgState, xemfgReason, xemfgSource, xemfgApi;
@@ -83,6 +93,28 @@ inline bool XemfgRuns(const State& state) noexcept
 {
     return state.xemfgStandalone && !state.optiScaler && (state.xemfgState == "active" || state.xemfgState == "waiting");
 }
+inline bool XemfgRouteChoice(const State& state) noexcept
+{
+    return !state.optiScaler && state.xemfgApi == "d3d12" && state.xemfgStreamline <= 2 && state.xemfgStreamlineAtStartup <= 2;
+}
+
+inline bool XemfgRoutePending(const State& state) noexcept
+{
+    return XemfgRouteChoice(state) && ((state.xemfgStreamline == 2) != (state.xemfgStreamlineAtStartup == 2));
+}
+
+// xemfgstatus.1: XeMFG standalone in DLSS frame generation's place behind Streamline (genswap.1, source "dlssg": the
+// game's own DLSS-G, or the scene feed's DLSS-G seat). Streamline presents and paces XeMFG's frames there, so XeLL's
+// low-latency pacing and FPS limit do not run (Elden Ring 6 Dec: latency pacing frames=0 all run).
+inline bool XemfgBehindStreamline(const State& state) noexcept
+{
+    return XemfgRuns(state) && state.xemfgSource == "dlssg";
+}
+// ... and generating there: the DLSS frame generation the backend sees on (activeFrameGeneration "dlss") is XeMFG.
+inline bool XemfgInDlssgPlace(const State& state) noexcept
+{
+    return XemfgBehindStreamline(state) && state.xemfgState == "active";
+}
 
 // Use the frontend's existing scalar readers. Absent fields stay false or zero,
 // so an older native snapshot cannot imply an applied count.
@@ -94,6 +126,9 @@ State Read(const std::string& text, BoolReader boolean, IntegerReader integer, S
     string(text, "activeFrameGeneration", next.activeFrameGeneration);
     boolean(text, "optiScalerDetected", next.optiScaler);
     boolean(text, "xemfgStandalone", next.xemfgStandalone);
+    boolean(text, "xemfgBlockHudless", next.xemfgBlockHudless);
+    integer(text, "xemfgStreamline", next.xemfgStreamline);
+    integer(text, "xemfgStreamlineAtStartup", next.xemfgStreamlineAtStartup);
     boolean(text, "xemfgGenerating", next.xemfgGenerating);
     boolean(text, "xemfgGameFg", next.xemfgGameFg);
     boolean(text, "xemfgFsrFg", next.xemfgFsrFg);
@@ -134,6 +169,19 @@ State Read(const std::string& text, BoolReader boolean, IntegerReader integer, S
     integer(text, "xessCapacity", next.capacity);
     integer(text, "xessFramesPresented", next.framesPresented);
     integer(text, "xessAdapterVendor", next.adapterVendor);
+    integer(text, "xessHostState", next.hostState);
+    integer(text, "xessHostGeneration", next.hostGeneration);
+    integer(text, "xessHostInit", next.hostInit);
+    boolean(text, "xessHostEnabled", next.hostEnabled);
+    boolean(text, "xessHostPresentIdKnown", next.hostIdKnown);
+    integer(text, "xessHostPresentId", next.hostPresentId);
+    integer(text, "xessHostSampleTick", next.hostSampleTick);
+    integer(text, "xessHostLastFrames", next.hostFrames);
+    boolean(text, "xessHostStatusKnown", next.hostStatusKnown);
+    boolean(text, "xessHostProviderEnabled", next.hostProviderEnabled);
+    integer(text, "xessHostFrameGenResult", next.hostFgResult);
+    integer(text, "xessHostResult", next.hostResult);
+    string(text, "xessHostFailure", next.hostFailure);
     integer(text, "xessModelActive", next.modelActive);
     boolean(text, "xessProviderFailing", next.providerFailing);
     integer(text, "xessTensorCores", next.tensorCores);
@@ -144,6 +192,25 @@ State Read(const std::string& text, BoolReader boolean, IntegerReader integer, S
     string(text, "xessStatus", next.status);
     string(text, "xessAdapter", next.adapter);
     return next;
+}
+
+// Cached snapshots age even if a status file stops changing. An old or
+// partial snapshot cannot turn a model, a port or a count into active FG.
+inline xess_host::Phase HostPhase(const State& state, uint64_t now) noexcept
+{
+    using xess_host::Phase;
+    if (!state.available || !state.optiScaler || state.hostState > uint32_t(Phase::eAmbiguous)) return Phase::eUnknown;
+    const auto phase = Phase(state.hostState);
+    if (phase == Phase::eAmbiguous) return phase;
+    if (!state.hostGeneration || !state.hostInit) return Phase::eUnknown;
+    if (phase == Phase::eActive || phase == Phase::eNoFrames)
+    {
+        if (!state.hostEnabled || !state.hostIdKnown || !state.hostStatusKnown || state.hostFgResult
+            || state.hostResult || !state.hostSampleTick || state.hostFrames > 6) return Phase::eUnknown;
+        if (now < state.hostSampleTick || now - state.hostSampleTick > xess_host::kFreshMs) return Phase::eStale;
+        if (phase == Phase::eActive && (!state.hostProviderEnabled || state.hostFrames < 2)) return Phase::eUnknown;
+    }
+    return phase;
 }
 
 inline uint32_t Vendor(const State& state) noexcept

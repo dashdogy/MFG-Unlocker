@@ -3,6 +3,8 @@
 #include "overlay_hook.h"
 #include "optiscaler_host.h"
 #include "optiscaler_menu_key.h"
+#include "scene_feed/live_opti.h"
+#include "scene_feed/opti_controls.h"
 #include "physical_key.h"
 #include "dlss_sr.h"
 #include "dlss5.h"
@@ -11,6 +13,7 @@
 #include "single_hotkey.h"
 #include "ui_host.h"
 #include "localization.h"
+#include "menu_input_gate.h"
 #include <backends/imgui_impl_win32.h>
 #include <imgui_internal.h>
 #include <Windowsx.h>
@@ -97,6 +100,9 @@ const char* PanelTitle()
 }
 // Older builds saved the panel as "DLSS MFG".
 constexpr const char* kLegacyPanelName = "DLSS MFG";
+// statuspanel.1: the panel's width at UI scale 1, enough for each tab's Status beside its controls (the menu's
+// StatusBeside: the controls' labels, a control and its marker, then a Status column of 20 font sizes or more).
+constexpr float kPanelWidth = 820.0f;
 
 // Menu language: one process-wide choice in RTX40MFG-UI.ini [Overlay] Language
 // (auto, en or a catalog code). Render-thread state, protected by gUiMutex.
@@ -418,9 +424,9 @@ void PollCursor(HWND window, ImGuiIO& io) noexcept
 // WH_MOUSE_LL hook on our own thread takes the mouse: the cursor follows each
 // event and buttons and wheel are queued for the menu. Consuming the event does
 // not stop raw input, and DirectInput reads its packets before dispatching
-// them, so the game still receives the mouse while the menu is open. The hook
-// exists only while the menu is open; other processes keep the window-message
-// path unchanged.
+// them; menu_input_gate (menuinput.1) keeps them from the game at its
+// DirectInput and raw input reads instead. The hook exists only while the menu
+// is open; other processes keep the window-message path unchanged.
 //
 // The same hook serves a menu window whose procedure gets no mouse messages at
 // all (raw input aimed at another window, a pump that handles the mouse itself,
@@ -444,6 +450,11 @@ std::atomic<DWORD> gThread{0};
 std::atomic<uint32_t> gMoves{0};
 std::atomic<uint32_t> gButtons{0};
 std::atomic<uint32_t> gWheel{0};
+// menucursor.1: what held the pointer while the hook served the menu, logged at closing.
+std::atomic<uint32_t> gParked{0};       // openings whose first event started from the client's centre
+std::atomic<uint32_t> gTaken{0};        // events that found the pointer moved by someone else since the last one
+std::atomic<uint32_t> gUnclipped{0};    // events that found a clip holding the pointer, and cleared it
+POINT gLastTarget{LONG_MIN, LONG_MIN};  // hook thread only
 std::atomic<uint32_t> gLogLines{0};
 // Watch's state for the open menu, render threads only. Two renderers on one
 // window must not share it at once.
@@ -491,10 +502,36 @@ LRESULT CALLBACK HookProc(int code, WPARAM message, LPARAM parameter)
     if (!GetClientRect(window, &client) || !ClientToScreen(window, &origin)
         || client.right <= 0 || client.bottom <= 0 || client.right > 0xFFFF || client.bottom > 0xFFFF)
         return CallNextHookEx(nullptr, code, message, parameter);
-    const POINT target{std::clamp<LONG>(event.pt.x, origin.x, origin.x + client.right - 1),
-        std::clamp<LONG>(event.pt.y, origin.y, origin.y + client.bottom - 1)};
+    // The menu's own pointer moves and clip releases pass menu_input_gate's hold on SetCursorPos and ClipCursor.
+    InternalScope internal;
+    const RECT area{origin.x, origin.y, origin.x + client.right, origin.y + client.bottom};
     POINT cursor{};
-    if (GetCursorPos(&cursor) && (cursor.x != target.x || cursor.y != target.y))
+    const bool known = GetCursorPos(&cursor) != FALSE;
+    POINT wanted = event.pt;
+    // menucursor.1: DirectInput's exclusive mouse (Sekiro) and games park the hidden pointer, often at a corner
+    // where the menu's arrow is off screen, and clip it to one pixel so it never moves: every event then reports the
+    // same point. The first event of an opening starts from the client's centre when the pointer sits outside the
+    // client or on its edge, and a clip that holds the pointer is cleared so the next event moves it.
+    if (!gCursor.load(std::memory_order_acquire))
+    {
+        gLastTarget = POINT{LONG_MIN, LONG_MIN};
+        if (known && menu_input_gate::Parked(cursor, area, 2))
+        {
+            wanted = menu_input_gate::Centre(area);
+            gParked.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    else if (known && gLastTarget.x != LONG_MIN && (cursor.x != gLastTarget.x || cursor.y != gLastTarget.y))
+        gTaken.fetch_add(1, std::memory_order_relaxed); // someone else moved the pointer since the last event
+    RECT clip{};
+    if (GetClipCursor(&clip) && menu_input_gate::ClipHolds(clip, area))
+    {
+        ClipCursor(nullptr);
+        gUnclipped.fetch_add(1, std::memory_order_relaxed);
+    }
+    const POINT target{std::clamp<LONG>(wanted.x, area.left, area.right - 1),
+        std::clamp<LONG>(wanted.y, area.top, area.bottom - 1)};
+    if (known && (cursor.x != target.x || cursor.y != target.y))
     {
         SetCursorPos(target.x, target.y);
         // A clip left by the game or DirectInput would hold the cursor.
@@ -504,6 +541,7 @@ LRESULT CALLBACK HookProc(int code, WPARAM message, LPARAM parameter)
             SetCursorPos(target.x, target.y);
         }
     }
+    gLastTarget = target;
     const uint64_t packed = uint64_t(uint16_t(target.x - origin.x))
         | uint64_t(uint16_t(target.y - origin.y)) << 16
         | uint64_t(uint16_t(client.right)) << 32 | uint64_t(uint16_t(client.bottom)) << 48;
@@ -568,9 +606,13 @@ DWORD WINAPI Thread(void*)
         {
             UnhookWindowsHookEx(hook);
             hook = nullptr;
-            wchar_t line[160]{};
-            swprintf_s(line, L"MFG_PROXY_UI mouse-route closed moves=%u buttons=%u wheel=%u",
-                gMoves.exchange(0), gButtons.exchange(0), gWheel.exchange(0));
+            wchar_t line[256]{};
+            const uint64_t last = gCursor.load(std::memory_order_acquire);
+            swprintf_s(line, L"MFG_PROXY_UI mouse-route closed moves=%u buttons=%u wheel=%u centred=%u taken=%u "
+                L"unclipped=%u last=%u,%u of %ux%u",
+                gMoves.exchange(0), gButtons.exchange(0), gWheel.exchange(0), gParked.exchange(0),
+                gTaken.exchange(0), gUnclipped.exchange(0), unsigned(uint16_t(last)), unsigned(uint16_t(last >> 16)),
+                unsigned(uint16_t(last >> 32)), unsigned(uint16_t(last >> 48)));
             Log(line);
         }
         // Low-level hook callbacks are dispatched inside GetMessageW; a posted
@@ -809,8 +851,8 @@ bool Starved(HWND window) noexcept
 }
 
 // Beside OptiScaler's menu (OptiScaler's shared UI mode) this menu offers the
-// DLSS presets and DLSS 5. It opens and closes on OptiScaler's menu key, shows
-// only while a feature it controls runs, and stays usable while OptiScaler's
+// scene feed, DLSS presets and DLSS 5. It opens and closes on
+// OptiScaler's menu key and stays usable while OptiScaler's
 // menu is open. OptiScaler's input layer then consumes every mouse and key
 // message in PeekMessage/GetMessage and answers GetAsyncKeyState and
 // GetCursorPos with blocked values for every caller, so this menu reads the
@@ -897,8 +939,8 @@ void RefreshKey() noexcept
     StoreKey(ReadKey());
 }
 
-// Render thread: whether DLSS Super Resolution, DLAA, Ray Reconstruction or
-// DLSS 5 runs, checked four times a second.
+// A registered input has controls before the first upscale. No device work or
+// provider calls on the menu thread. Check published state four times a second.
 bool RefreshReady() noexcept
 {
     if (!Active()) return true;
@@ -907,14 +949,15 @@ bool RefreshReady() noexcept
     gNextReadyCheck = now + 250;
     const auto dlss = dlss_sr::Read();
     const bool neural = dlss5::Running();
-    const bool ready = dlss.running || dlss.rayReconstructionRunning || neural;
+    const bool input = scene_feed::live_opti::Registered();
+    const bool ready = scene_feed::opti_controls::SharedReady(dlss.running || dlss.rayReconstructionRunning || neural, input);
     if (ready != gReady.exchange(ready, std::memory_order_acq_rel))
     {
         if (ready) gReadySince.store(now, std::memory_order_release);
         wchar_t line[160]{};
-        swprintf_s(line, L"MFG_PROXY_UI shared menu %ls (DLSS SR=%d RR=%d DLSS 5=%d)",
-            ready ? L"available" : L"hidden while no DLSS feature runs",
-            dlss.running ? 1 : 0, dlss.rayReconstructionRunning ? 1 : 0, neural ? 1 : 0);
+        swprintf_s(line, L"MFG_PROXY_UI shared menu %ls (DLSS SR=%d RR=%d DLSS 5=%d input=%d)",
+            ready ? L"available" : L"hidden while no feature is available",
+            dlss.running ? 1 : 0, dlss.rayReconstructionRunning ? 1 : 0, neural ? 1 : 0, input);
         Log(line);
     }
     return ready;
@@ -1377,19 +1420,13 @@ void DetachWindow(HWND window, bool releaseClient)
 
 std::string IniFilename()
 {
-    wchar_t executable[32768]{};
-    if (!GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)))) return {};
-    std::wstring path(executable);
-    const auto slash = path.find_last_of(L"\\/");
-    if (slash == std::wstring::npos) return {};
-    path.resize(slash+1);
-    path += L"RTX40MFG-UI.ini";
-    const UINT key = GetPrivateProfileIntW(L"Overlay", L"ToggleKey", kDefaultMenuKey, path.c_str());
+    const std::wstring settings = standalone_ui::SettingsPath("RTX40MFG-UI.ini");
+    if (settings.empty()) return {};
+    const UINT key = GetPrivateProfileIntW(L"Overlay", L"ToggleKey", kDefaultMenuKey, settings.c_str());
     gMenuKey.Load(static_cast<int>(key));
     // Dear ImGui rewrites its entire INI. Keep layout separate from the
     // panel's preferences so saving window positions cannot discard them.
-    path.resize(slash+1);
-    path += L"RTX40MFG-UI-layout.ini";
+    const std::wstring path = standalone_ui::SettingsPath("RTX40MFG-UI-layout.ini");
     const int bytes = WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(path.size()),
         nullptr, 0, nullptr, nullptr);
     std::string utf8(bytes, '\0');
@@ -1438,6 +1475,58 @@ struct ClipTag
         return original(nullptr);
     }
 };
+
+// menuinput.1: [Overlay] MenuHoldsGameInput=0 in RTX40MFG-UI.ini backs the gate out: the game then reads DirectInput
+// and raw input with the menu open, as before. Read by the render thread at the first opening; the input threads
+// only load the result.
+std::atomic<bool> gHoldGameInput{false};
+// menucursor.1: menu openings, and when the last one happened, for the menu cursor line.
+std::atomic<uint32_t> gMenuOpenings{0};
+std::atomic<uint64_t> gMenuOpenedAt{0};
+
+void ArmMenuInputGate() noexcept
+{
+    static const bool on = [] {
+        bool setting = true;
+        try
+        {
+            const auto preferences = standalone_ui::SettingsPath("RTX40MFG-UI.ini");
+            setting = preferences.empty()
+                || GetPrivateProfileIntW(L"Overlay", L"MenuHoldsGameInput", 1, preferences.c_str()) != 0;
+        }
+        catch (...) {}
+        if (!setting)
+            single_module::Log(L"MFG_PROXY_UI menu input gate: off ([Overlay] MenuHoldsGameInput=0); "
+                L"the game keeps DirectInput and raw input while the menu is open");
+        return setting;
+    }();
+    if (!on) return;
+    gHoldGameInput.store(true, std::memory_order_release);
+    menu_input_gate::Arm();
+}
+}
+
+// menuinput.1: what the menu holds from the game's DirectInput and raw input reads, on the game's input threads.
+// The window procedure and the key-state imports above hold the same devices on the same conditions.
+menu_input_gate::Holding MenuInputHolding() noexcept
+{
+    // Nearly every read comes with the menu closed: one load.
+    if (!gVisible.load(std::memory_order_acquire) || !gHoldGameInput.load(std::memory_order_acquire)
+        || !CaptureInput()) return {};
+    // OptiScaler's menu key still reaches OptiScaler beside its menu (the window procedure's passKey). The key as
+    // last read: reading OptiScaler.ini belongs to the render thread.
+    const int sharedKey = shared_menu::Active() ? shared_menu::gKey.load(std::memory_order_acquire) : 0;
+    return menu_input_gate::Decide(true, gWantMouse.load(std::memory_order_acquire),
+        gWantKeyboard.load(std::memory_order_acquire), sharedKey);
+}
+
+// menucursor.1: a clip another module asked for while the menu holds the mouse; SetVisible puts it back at closing,
+// as ClipTag does for the executable's own.
+void MenuRecordClip(const RECT& clip) noexcept
+{
+    std::lock_guard clipLock(gClipMutex);
+    gPreviousClip = clip;
+    gHavePreviousClip = true;
 }
 
 bool PlatformState::Initialize(HWND hwnd)
@@ -1700,6 +1789,21 @@ bool PlatformState::WantsFrame() const noexcept
     }
     PollKeybindKeys(window, foreground, shared || sharedKey != 0, sharedKey, d3d11); // keybinds.1
     if (context && inputAttached) mouse_route::Refresh(window, foreground);
+    // menuinput.1: the gate holds whenever the open menu holds input; its hooks go on at the first opening.
+    {
+        static std::atomic<bool> gateSeenOpen{false};
+        const bool open = gVisible.load(std::memory_order_acquire);
+        if (gateSeenOpen.exchange(open, std::memory_order_acq_rel) != open)
+        {
+            if (open)
+            {
+                gMenuOpenedAt.store(GetTickCount64(), std::memory_order_release);
+                gMenuOpenings.fetch_add(1, std::memory_order_acq_rel);
+                ArmMenuInputGate();
+            }
+            else if (gHoldGameInput.load(std::memory_order_acquire)) menu_input_gate::ReportClosed();
+        }
+    }
     if (!ready) return false;
     // Beside OptiScaler's menu the startup hint follows the first DLSS feature.
     const uint64_t hintStart = shared ? shared_menu::gReadySince.load(std::memory_order_acquire) : firstFrame;
@@ -1901,7 +2005,8 @@ void PlatformState::Draw()
             ImVec2(std::min(360.0f*uiScale, maximum.x), std::min(180.0f*uiScale, maximum.y)), maximum);
         if (rescaleLayout)
         {
-            ImVec2 size(570.0f*uiScale, 610.0f*uiScale), position(24.0f*uiScale, 24.0f*uiScale);
+            // statuspanel.1: wide enough for Status beside the controls (was 570).
+            ImVec2 size(kPanelWidth*uiScale, 610.0f*uiScale), position(24.0f*uiScale, 24.0f*uiScale);
             // OptiScaler's menu opens at the top left; beside it this panel starts at the top right.
             const bool shared = shared_menu::Active();
             if (shared) position.x = display.x - size.x - 24.0f*uiScale;
@@ -1917,6 +2022,19 @@ void PlatformState::Draw()
             {
                 size = ImVec2(float(saved->Size.x)*ratio, float(saved->Size.y)*ratio);
                 position = ImVec2(float(saved->Pos.x)*ratio, float(saved->Pos.y)*ratio);
+            }
+            // statuspanel.1: a panel an earlier version saved narrower is widened once, so Status fits beside the
+            // controls; the mark is saved, so a panel the player narrows again stays as they leave it.
+            const auto preferences = standalone_ui::SettingsPath("RTX40MFG-UI.ini");
+            if (!preferences.empty()
+                && !GetPrivateProfileIntW(L"Overlay", L"StatusBesideWidth", 0, preferences.c_str()))
+            {
+                if (size.x < kPanelWidth*uiScale)
+                {
+                    if (shared) position.x -= kPanelWidth*uiScale - size.x; // keep its right edge beside OptiScaler's menu
+                    size.x = kPanelWidth*uiScale;
+                }
+                WritePrivateProfileStringW(L"Overlay", L"StatusBesideWidth", L"1", preferences.c_str());
             }
             size.x = std::clamp(size.x, std::min(360.0f*uiScale, maximum.x), maximum.x);
             size.y = std::clamp(size.y, std::min(180.0f*uiScale, maximum.y), maximum.y);
@@ -2032,9 +2150,66 @@ void PlatformState::Draw()
         }
         ImGui::End();
     }
+    if (visible) DrawMenuCursor();
     ImGui::Render();
     gWantMouse.store(open, std::memory_order_release);
     gWantKeyboard.store(open, std::memory_order_release);
+}
+
+// menucursor.1: Dear ImGui draws its arrow from the font atlas; an atlas without one gets a plain arrow in its place.
+// Once per opening (the first eight), 1.5 s after it, a line says where the menu's cursor is and what drew it.
+void PlatformState::DrawMenuCursor()
+{
+    auto& io = ImGui::GetIO();
+    ImVec2 offset, size, uv[4];
+    const bool atlasArrow = ImFontAtlasGetMouseCursorTexData(io.Fonts, ImGuiMouseCursor_Arrow, &offset, &size, &uv[0], &uv[2]);
+    const bool valid = ImGui::IsMousePosValid();
+    const float scale = ImGui::GetStyle().MouseCursorScale * ImGui::GetMainViewport()->DpiScale;
+    if (io.MouseDrawCursor && valid && !atlasArrow)
+    {
+        constexpr ImVec2 kArrow[]{{0, 0}, {0, 17}, {4, 13}, {7, 20}, {10, 19}, {7, 12}, {12, 12}};
+        ImVec2 shape[std::size(kArrow)];
+        for (size_t index = 0; index < std::size(kArrow); ++index)
+            shape[index] = ImVec2(io.MousePos.x + kArrow[index].x*scale, io.MousePos.y + kArrow[index].y*scale);
+        auto* draw = ImGui::GetForegroundDrawList();
+        draw->AddConcavePolyFilled(shape, int(std::size(shape)), IM_COL32_WHITE);
+        draw->AddPolyline(shape, int(std::size(shape)), IM_COL32_BLACK, ImDrawFlags_Closed, std::max(1.0f, scale));
+    }
+    // Render threads under gUiMutex.
+    static uint32_t reported = 0;
+    static uint32_t reports = 0;
+    const uint32_t openings = gMenuOpenings.load(std::memory_order_acquire);
+    if (openings == reported || reports >= 8
+        || GetTickCount64() - gMenuOpenedAt.load(std::memory_order_acquire) < 1500) return;
+    reported = openings;
+    ++reports;
+    // Resolved by name, like SetThreadDpiAwarenessContext above (Windows 10 1607 and later).
+    using ThreadContext = HANDLE (WINAPI*)();
+    using ContextAwareness = int (WINAPI*)(HANDLE);
+    using WindowDpi = UINT (WINAPI*)(HWND);
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    const auto threadContext = reinterpret_cast<ThreadContext>(GetProcAddress(user32, "GetThreadDpiAwarenessContext"));
+    const auto awareness = reinterpret_cast<ContextAwareness>(GetProcAddress(user32, "GetAwarenessFromDpiAwarenessContext"));
+    const auto windowDpi = reinterpret_cast<WindowDpi>(GetProcAddress(user32, "GetDpiForWindow"));
+    const int threadAwareness = threadContext && awareness ? int(awareness(threadContext())) : -1;
+    const uint64_t hook = mouse_route::gCursor.load(std::memory_order_acquire);
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    RECT clip{};
+    GetClipCursor(&clip);
+    wchar_t line[480]{};
+    swprintf_s(line, L"MFG_PROXY_UI menu cursor: pos=%.0f,%.0f valid=%d display=%.0fx%.0f framebuffer=%.2f,%.2f "
+        L"arrow=%.2f drawn=%ls hovered=%d source=%ls hook=%u,%u of %ux%u pointer=%ld,%ld clip=(%ld,%ld)-(%ld,%ld) "
+        L"window-dpi=%u thread-awareness=%d",
+        valid ? io.MousePos.x : -1.0f, valid ? io.MousePos.y : -1.0f, valid ? 1 : 0, io.DisplaySize.x, io.DisplaySize.y,
+        io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y, scale,
+        !io.MouseDrawCursor ? L"none" : !valid ? L"no-position" : atlasArrow ? L"atlas" : L"fallback",
+        io.WantCaptureMouse ? 1 : 0,
+        mouse_route::Serving(window) ? L"hook" : mouse_route::Starved(window) ? L"poll" : L"cursor",
+        unsigned(uint16_t(hook)), unsigned(uint16_t(hook >> 16)), unsigned(uint16_t(hook >> 32)),
+        unsigned(uint16_t(hook >> 48)), cursor.x, cursor.y, clip.left, clip.top, clip.right, clip.bottom,
+        windowDpi ? windowDpi(window) : 0u, threadAwareness);
+    single_module::Log(line);
 }
 
 FARPROC ResolveBoundedInput(HMODULE module, LPCSTR name, FARPROC original) noexcept

@@ -12,6 +12,8 @@
 #include "proxy_generated/renamable_names.h"
 #include "xess/xess_mod.h"
 #include "xess/ngx_provider_registration.h"
+#include "scene_feed/live_opti.h"
+#include "scene_feed/live.h"
 #include "xess/cuda/cuda_route.h"
 #include "embedded_payload.h"
 
@@ -741,7 +743,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     optiscaler_host::ObserveProcessStart(instance);
     if (optiscaler_host::Detected())
     {
-        single_module::Log(L"OptiScaler detected at startup; its menu owns the frame-generation controls unless optiScalerUi is \"rtxmfg\" (without the key, RTXMFG's tab in OptiScaler's menu offers the DLSS presets and DLSS 5 once OptiScaler hands its plugin API, else RTXMFG's menu while one runs; \"shared\" keeps RTXMFG's menu, \"optiscaler\" only the tab).");
+        single_module::Log(L"OptiScaler detected at startup; its menu owns the frame-generation controls unless optiScalerUi is \"rtxmfg\" (without the key, RTXMFG's tab in OptiScaler's menu offers Scene feed, the DLSS presets and DLSS 5 once OptiScaler hands its plugin API, else RTXMFG's shared menu when available; \"shared\" keeps RTXMFG's menu, \"optiscaler\" only the tab).");
         if (optiscaler_host::DefaultUiMode() == optiscaler_host::UiMode::Hidden)
             single_module::Log(L"ForzaTech executable: RTXMFG's menu stays hidden beside OptiScaler (no factory, swapchain or input wrapping) unless optiScalerUi is \"shared\".");
     }
@@ -793,6 +795,18 @@ extern "C" __declspec(dllexport) __declspec(noinline) bool OptiPluginInit(const 
     {
         ngx_provider_registration::NoteRegistered();
         single_module::Log(L"OptiScaler plugin API: XeMFG registered as the FG Nvngx provider (no shim file needed).");
+    }
+    // optiinput.1: SceneFeed as OptiScaler's plugin FG input. Only stored here; the feed runs only when OptiScaler.ini
+    // selects it ([FrameGen] FGInput=Plugin). An OptiScaler without the FG input kind refuses it.
+    if (accepted)
+    {
+        const bool registered = optiscaler_menu_tab::RegisterProvider(scene_feed::live_opti::kName, OptiProvider_FgInput,
+            &scene_feed::live_opti::GetProc, nullptr);
+        if (registered) scene_feed::live_opti::NoteRegistered();
+        single_module::Log(registered
+            ? L"OptiScaler plugin API: SceneFeed registered as the plugin FG input."
+            : L"OptiScaler plugin API: no plugin FG input. SceneFeed can use OptiScaler NGX for upscaling only.");
+        scene_feed::live::OptiPluginReady();
     }
     return accepted;
 }

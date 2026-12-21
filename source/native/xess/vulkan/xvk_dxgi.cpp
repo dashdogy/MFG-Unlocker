@@ -2,6 +2,7 @@
 // reaches through IDXGISwapChain::GetParent (it recreates its own chain on the same window there).
 #include "xvk_internal.h"
 #include "xvk_output_frame.h"
+#include "../standalone_policy.h"
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <intrin.h>
@@ -301,12 +302,13 @@ private:
         VkCommandBuffer command = VK_NULL_HANDLE;
         VkSemaphore acquire = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
+        bool pending = false;  // only a successful submit arms a wait
     };
     HRESULT CreateSwapchain(VkSwapchainKHR old);
     HRESULT CreateFirstSwapchain();
     HRESULT CreateBackbuffers();
     void DestroySwapchain();
-    void WaitIdle();
+    bool WaitIdle();
 
     std::atomic<ULONG> refs_{1};
     PrivateData private_;
@@ -357,16 +359,23 @@ private:
     uint64_t presentTimelineValue_ = 0;
     uint64_t dropped_ = 0;
     void PresentThread();
-    void WaitThreadIdle();
+    bool WaitThreadIdle();
+    void BreakSurface()
+    {
+        broken_ = true;
+        std::lock_guard lock(gSurfaceMutex);
+        if (surface_ && surface_->current == owned_) surface_->broken = true;
+    }
     void DrainPresents();
     std::thread presenter_;
     std::mutex queueMutex_;
     std::condition_variable queueChanged_;
     std::deque<QueuedPresent> queued_;
     bool presenting_ = false;
-    bool stopPresenter_ = false;
+    std::atomic<bool> stopPresenter_{false};
+    std::atomic<bool> draining_{false};
     std::atomic<bool> outOfDate_{false};
-    bool broken_ = false;                      // present thread: the first VkSwapchainKHR failed; frames are dropped
+    std::atomic<bool> broken_{false};          // no ring reuse after a failed recording or submission
     VkSwapchainKHR owned_ = VK_NULL_HANDLE;   // swapchain_ as published to the surface (gSurfaceMutex): the present
                                               // thread can recreate swapchain_ while Present1 checks for retirement
     // swapchain_ has low latency mode (Reflex), and the last present id it was given (ids only increase);
@@ -495,7 +504,10 @@ SwapChain::~SwapChain()
         }
     if (pool_) vk.vkDestroyCommandPool(device, pool_, nullptr);
     if (threadPool_) vk.vkDestroyCommandPool(device, threadPool_, nullptr);
-    if (timeline_) vk.vkDestroySemaphore(device, timeline_, nullptr);
+    if (timeline_) {
+        device_->RetireWaits(timeline_);
+        vk.vkDestroySemaphore(device, timeline_, nullptr);
+    }
     if (presentTimeline_) vk.vkDestroySemaphore(device, presentTimeline_, nullptr);
     if (latency_) CloseHandle(latency_);
     surface_.reset();
@@ -573,7 +585,7 @@ void SwapChain::PresentThread()
         {
             std::unique_lock lock(queueMutex_);
             queueChanged_.wait(lock, [&] { return stopPresenter_ || !queued_.empty(); });
-            if (queued_.empty()) return;
+            if (stopPresenter_ || queued_.empty()) return;
             if (queued_.front().sync) {
                 item = queued_.front();   // V-Sync: every frame, in order
                 queued_.pop_front();
@@ -600,22 +612,8 @@ void SwapChain::PresentThread()
         }
         Frame& frame = threadFrames_[frameIndex++ % threadFrames_.size()];
         bool stalled = false;
-        BoundedWait("copy fence", window_, [&](uint64_t ns) { return vk.vkWaitForFences(device, 1, &frame.fence, VK_TRUE, ns); }, stalled);
-        uint32_t image = 0;
-        auto acquire = [&](uint64_t ns) { return vk.vkAcquireNextImageKHR(device, swapchain_, ns, frame.acquire, VK_NULL_HANDLE, &image); };
-        VkResult result = stalled ? VK_TIMEOUT : BoundedWait("vkAcquireNextImageKHR", window_, acquire, stalled);
-        if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-            WaitThreadIdle();
-            if (SUCCEEDED(CreateSwapchain(swapchain_)))
-                result = BoundedWait("vkAcquireNextImageKHR", window_, acquire, stalled);
-        }
-        if (stalled) {
-            // The frame is dropped and so is every later one (broken_), as when no swap chain could be made.
-            broken_ = true;
-            {
-                std::lock_guard lock(gSurfaceMutex);
-                surface_->broken = true;
-            }
+        auto drop = [&] {
+            BreakSurface();
             {
                 std::lock_guard lock(queueMutex_);
                 stagedBusy_[item.staged] = false;
@@ -623,15 +621,40 @@ void SwapChain::PresentThread()
                 presenting_ = false;
             }
             queueChanged_.notify_all();
+        };
+        if (frame.pending && BoundedWait("copy fence", window_, [&](uint64_t ns) {
+                return vk.vkWaitForFences(device, 1, &frame.fence, VK_TRUE, ns);
+            }, stalled) != VK_SUCCESS) {
+            drop();
+            continue;
+        }
+        frame.pending = false;
+        uint32_t image = 0;
+        auto acquire = [&](uint64_t ns) {
+            if (stopPresenter_ || (draining_ && IsIconic(window_))) return VK_ERROR_SURFACE_LOST_KHR;
+            return vk.vkAcquireNextImageKHR(device, swapchain_, ns, frame.acquire, VK_NULL_HANDLE, &image);
+        };
+        VkResult result = BoundedWait("vkAcquireNextImageKHR", window_, acquire, stalled);
+        if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+            if (!WaitThreadIdle() || FAILED(CreateSwapchain(swapchain_))) {
+                drop();
+                continue;
+            }
+            result = BoundedWait("vkAcquireNextImageKHR", window_, acquire, stalled);
+        }
+        if (stalled || image >= images_.size() || image >= renderDone_.size()) {
+            drop();
             continue;
         }
         uint64_t readValue = 0;
         LARGE_INTEGER start{}, end{};
         QueryPerformanceCounter(&start);
         if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
-            vk.vkResetFences(device, 1, &frame.fence);
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-            vk.vkBeginCommandBuffer(frame.command, &begin);
+            if (vk.vkBeginCommandBuffer(frame.command, &begin) != VK_SUCCESS) {
+                drop();
+                continue;
+            }
             VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
             barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
@@ -664,7 +687,10 @@ void SwapChain::PresentThread()
             barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
             vk.vkCmdPipelineBarrier2(frame.command, &dependency);
-            vk.vkEndCommandBuffer(frame.command);
+            if (vk.vkEndCommandBuffer(frame.command) != VK_SUCCESS || vk.vkResetFences(device, 1, &frame.fence) != VK_SUCCESS) {
+                drop();
+                continue;
+            }
 
             VkSemaphore init = VK_NULL_HANDLE;
             uint64_t initValue = 0;
@@ -673,12 +699,12 @@ void SwapChain::PresentThread()
                 {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, frame.acquire, 0, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT},
                 {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, timeline_, item.value, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT},
                 {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, init, initValue, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
-            readValue = ++presentTimelineValue_;
+            const uint64_t nextRead = presentTimelineValue_ + 1;
             VkCommandBufferSubmitInfo command{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, frame.command};
             std::lock_guard queueLock(slot->mutex);
             const VkSemaphoreSubmitInfo signals[3] = {
                 {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, renderDone_[image], 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
-                {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, presentTimeline_, readValue, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
+                {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, presentTimeline_, nextRead, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
                 device_->Progress(*slot)};
             VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
             submit.waitSemaphoreInfoCount = initValue ? 3 : 2;
@@ -689,7 +715,12 @@ void SwapChain::PresentThread()
             submit.pSignalSemaphoreInfos = signals;
             if (vk.vkQueueSubmit2(slot->queue, 1, &submit, frame.fence) != VK_SUCCESS) {
                 device_->Fault("present thread submit");
+                drop();
+                continue;
             } else {
+                slot->submitted = signals[2].value;
+                frame.pending = true;
+                readValue = presentTimelineValue_ = nextRead;
                 VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
                 present.waitSemaphoreCount = 1;
                 present.pWaitSemaphores = &renderDone_[image];
@@ -716,22 +747,25 @@ void SwapChain::PresentThread()
                 }
                 if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) ++gPresents;
                 else if (result == VK_ERROR_OUT_OF_DATE_KHR) outOfDate_ = true;
-                else Log("vkQueuePresentKHR %d", int(result));
+                else {
+                    Log("vkQueuePresentKHR %d", int(result));
+                    BreakSurface();
+                }
             }
         } else {
             Log("vkAcquireNextImageKHR %d (frame dropped)", int(result));
+            drop();
+            continue;
         }
-        if (outOfDate_.exchange(false)) {
+        if (!broken_ && outOfDate_.exchange(false)) {
             // Recreate before clearing presenting_, so ResizeBuffers (which drains first) never races it.
-            WaitThreadIdle();
-            CreateSwapchain(swapchain_);
-        } else if (swapchain_ && !latencyMode_ && !latencyUpgraded_ && gReflexOn.load(std::memory_order_relaxed) &&
+            if (!WaitThreadIdle() || FAILED(CreateSwapchain(swapchain_))) BreakSurface();
+        } else if (!broken_ && swapchain_ && !latencyMode_ && !latencyUpgraded_ && gReflexOn.load(std::memory_order_relaxed) &&
                    device_->lowLatency2() && item.value >= kLatencyAfterPresents) {
             // A chain made before Reflex was on, or in its first presents, takes low latency mode now (once).
             latencyUpgraded_ = true;
             Log("Reflex: the swap chain takes low latency mode after %llu presents", item.value);
-            WaitThreadIdle();
-            CreateSwapchain(swapchain_);
+            if (!WaitThreadIdle() || FAILED(CreateSwapchain(swapchain_))) BreakSurface();
         }
         QueryPerformanceCounter(&end);
         {
@@ -748,7 +782,9 @@ void SwapChain::PresentThread()
 void SwapChain::DrainPresents()
 {
     std::unique_lock lock(queueMutex_);
+    draining_ = true;
     queueChanged_.wait(lock, [&] { return queued_.empty() && !presenting_; });
+    draining_ = false;
 }
 
 HRESULT SwapChain::CreateSwapchain(VkSwapchainKHR old)
@@ -757,11 +793,14 @@ HRESULT SwapChain::CreateSwapchain(VkSwapchainKHR old)
     const VkDevice device = device_->vkDevice();
     const VkPhysicalDevice physical = device_->physical();
     VkSurfaceCapabilitiesKHR caps{};
-    vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface_->surface, &caps);
+    if (vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface_->surface, &caps) != VK_SUCCESS ||
+        !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        !(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)) return DXGI_ERROR_UNSUPPORTED;
     uint32_t count = 0;
-    vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface_->surface, &count, nullptr);
+    if (vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface_->surface, &count, nullptr) != VK_SUCCESS || !count) return E_FAIL;
     std::vector<VkSurfaceFormatKHR> formats(count);
-    vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface_->surface, &count, formats.data());
+    if (vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface_->surface, &count, formats.data()) != VK_SUCCESS || !count) return E_FAIL;
+    formats.resize(count);
     VkSurfaceFormatKHR chosen{VK_FORMAT_UNDEFINED};
     for (const auto& c : Candidates(desc_.Format, colorSpace_)) {
         for (const auto& f : formats)
@@ -769,9 +808,10 @@ HRESULT SwapChain::CreateSwapchain(VkSwapchainKHR old)
         if (chosen.format != VK_FORMAT_UNDEFINED) break;
     }
     if (chosen.format == VK_FORMAT_UNDEFINED) { Log("no surface format for DXGI format %d", int(desc_.Format)); return DXGI_ERROR_UNSUPPORTED; }
-    vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface_->surface, &count, nullptr);
+    if (vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface_->surface, &count, nullptr) != VK_SUCCESS || !count) return E_FAIL;
     std::vector<VkPresentModeKHR> modes(count);
-    vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface_->surface, &count, modes.data());
+    if (vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface_->surface, &count, modes.data()) != VK_SUCCESS || !count) return E_FAIL;
+    modes.resize(count);
     auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
     // XeFG presents with sync interval 0 and ALLOW_TEARING; tearing-capable chains take IMMEDIATE. A game
     // that asked for MAILBOX (no tearing, no V-Sync wait: RDR2) keeps it.
@@ -782,6 +822,8 @@ HRESULT SwapChain::CreateSwapchain(VkSwapchainKHR old)
              : (has(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR);
     extent_ = {desc_.Width, desc_.Height};
     if (caps.currentExtent.width != UINT32_MAX) extent_ = caps.currentExtent;
+    if (!extent_.width || !extent_.height || extent_.width < caps.minImageExtent.width || extent_.height < caps.minImageExtent.height ||
+        extent_.width > caps.maxImageExtent.width || extent_.height > caps.maxImageExtent.height) return E_FAIL;
     // Two images beyond the DXGI buffer count: XeFG waits on the frame-latency waitable before every present,
     // and we release it when the present copy completes, which waits for a free image. With only the DXGI count,
     // the presentation engine holding images starves the waitable into XeFG's 1 s timeout.
@@ -818,7 +860,18 @@ HRESULT SwapChain::CreateSwapchain(VkSwapchainKHR old)
     VkSwapchainKHR created = VK_NULL_HANDLE;
     const VkResult result = vk.vkCreateSwapchainKHR(device, &info, nullptr, &created);
     if (result != VK_SUCCESS) { Log("vkCreateSwapchainKHR %d", int(result)); return E_FAIL; }
-    if (old == swapchain_) DestroySwapchain();
+    if (old && old == swapchain_) {
+        // Copy fences do not by themselves retire presentation's wait on renderDone_.
+        QueueSlot* slot = device_->PresentSlot();
+        {
+            std::lock_guard queueLock(slot->mutex);
+            if (vk.vkQueueWaitIdle(slot->queue) != VK_SUCCESS) {
+                vk.vkDestroySwapchainKHR(device, created, nullptr);
+                return E_FAIL;
+            }
+        }
+        DestroySwapchain();
+    }
     swapchain_ = created;
     latencyMode_ = lowLatency;
     lastPresentId_ = 0;
@@ -834,20 +887,23 @@ HRESULT SwapChain::CreateSwapchain(VkSwapchainKHR old)
         surface_->latencyChain = latencyMode_ ? swapchain_ : VK_NULL_HANDLE;
         if (latencyMode_) ApplySleepMode(device_, swapchain_, gReflex);
     }
-    vk.vkGetSwapchainImagesKHR(device, swapchain_, &count, nullptr);
+    if (vk.vkGetSwapchainImagesKHR(device, swapchain_, &count, nullptr) != VK_SUCCESS || !count) return E_FAIL;
+    images_.assign(count, VK_NULL_HANDLE);
+    if (vk.vkGetSwapchainImagesKHR(device, swapchain_, &count, images_.data()) != VK_SUCCESS ||
+        !xemfg_standalone::ValidSwapchainImages(images_.data(), images_.size(), count)) return E_FAIL;
     images_.resize(count);
-    vk.vkGetSwapchainImagesKHR(device, swapchain_, &count, images_.data());
     VkSemaphoreCreateInfo binary{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     renderDone_.resize(count);
-    for (auto& s : renderDone_) vk.vkCreateSemaphore(device, &binary, nullptr, &s);
+    for (auto& s : renderDone_)
+        if (vk.vkCreateSemaphore(device, &binary, nullptr, &s) != VK_SUCCESS) return E_OUTOFMEMORY;
     if (threadFrames_.empty()) {
         threadFrames_.resize(count + 1);
         for (auto& f : threadFrames_) {
             VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, threadPool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-            vk.vkAllocateCommandBuffers(device, &allocate, &f.command);
-            vk.vkCreateSemaphore(device, &binary, nullptr, &f.acquire);
             VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
-            vk.vkCreateFence(device, &fence, nullptr, &f.fence);
+            if (vk.vkAllocateCommandBuffers(device, &allocate, &f.command) != VK_SUCCESS ||
+                vk.vkCreateSemaphore(device, &binary, nullptr, &f.acquire) != VK_SUCCESS ||
+                vk.vkCreateFence(device, &fence, nullptr, &f.fence) != VK_SUCCESS) return E_OUTOFMEMORY;
         }
     }
     Log("swap chain %ux%u: %u images, format %d, color space %d, present mode %d, low latency %d", extent_.width, extent_.height, count,
@@ -859,7 +915,7 @@ HRESULT SwapChain::CreateSwapchain(VkSwapchainKHR old)
 void SwapChain::DestroySwapchain()
 {
     const auto& vk = device_->vk();
-    for (auto& s : renderDone_) vk.vkDestroySemaphore(device_->vkDevice(), s, nullptr);
+    for (auto& s : renderDone_) if (s) vk.vkDestroySemaphore(device_->vkDevice(), s, nullptr);
     renderDone_.clear();
     if (swapchain_) {
         {
@@ -896,19 +952,24 @@ HRESULT SwapChain::CreateBackbuffers()
     return S_OK;
 }
 
-void SwapChain::WaitIdle()
+bool SwapChain::WaitIdle()
 {
     const auto& vk = device_->vk();
-    for (auto& f : frames_)
-        if (f.fence) vk.vkWaitForFences(device_->vkDevice(), 1, &f.fence, VK_TRUE, UINT64_MAX);
-    WaitThreadIdle();
+    for (auto& f : frames_) {
+        if (f.pending && vk.vkWaitForFences(device_->vkDevice(), 1, &f.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
+        f.pending = false;
+    }
+    return WaitThreadIdle();
 }
 
-void SwapChain::WaitThreadIdle()
+bool SwapChain::WaitThreadIdle()
 {
     const auto& vk = device_->vk();
-    for (auto& f : threadFrames_)
-        if (f.fence) vk.vkWaitForFences(device_->vkDevice(), 1, &f.fence, VK_TRUE, UINT64_MAX);
+    for (auto& f : threadFrames_) {
+        if (f.pending && vk.vkWaitForFences(device_->vkDevice(), 1, &f.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
+        f.pending = false;
+    }
+    return true;
 }
 
 HRESULT STDMETHODCALLTYPE SwapChain::GetParent(REFIID riid, void** parent) { return factory_->QueryInterface(riid, parent); }
@@ -938,7 +999,7 @@ HRESULT STDMETHODCALLTYPE SwapChain::ResizeBuffers(UINT count, UINT width, UINT 
 {
     std::lock_guard lock(presentMutex_);
     DrainPresents();
-    WaitIdle();
+    if (broken_ || !WaitIdle()) return DXGI_ERROR_DEVICE_REMOVED;
     if (count) desc_.BufferCount = count;
     if (format != DXGI_FORMAT_UNKNOWN) desc_.Format = format;
     desc_.Flags = flags;
@@ -948,8 +1009,9 @@ HRESULT STDMETHODCALLTYPE SwapChain::ResizeBuffers(UINT count, UINT width, UINT 
     desc_.Height = height ? height : UINT(std::max<LONG>(1, rect.bottom - rect.top));
     // Before the first present the new size waits for CreateFirstSwapchain.
     HRESULT hr = swapchain_ ? CreateSwapchain(swapchain_) : S_OK;
-    if (FAILED(hr)) return hr;
-    return CreateBackbuffers();
+    if (SUCCEEDED(hr)) hr = CreateBackbuffers();
+    if (FAILED(hr)) BreakSurface();
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE SwapChain::SetMaximumFrameLatency(UINT latency)
@@ -965,9 +1027,10 @@ HANDLE STDMETHODCALLTYPE SwapChain::GetFrameLatencyWaitableObject()
 {
     if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) return nullptr;
     if (!latency_) latency_ = CreateSemaphoreW(nullptr, LONG(maxLatency_), DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+    if (!latency_) return nullptr;
     Log("GetFrameLatencyWaitableObject (initial count %u) from %p", maxLatency_, _ReturnAddress());
     HANDLE copy = nullptr;
-    DuplicateHandle(GetCurrentProcess(), latency_, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (!DuplicateHandle(GetCurrentProcess(), latency_, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return nullptr;
     Log("GetFrameLatencyWaitableObject returns %p (semaphore %p)", copy, latency_);
     return copy;
 }
@@ -978,9 +1041,10 @@ HRESULT STDMETHODCALLTYPE SwapChain::CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYP
     *support = 0;
     uint32_t count = 0;
     const auto& vk = device_->vk();
-    vk.vkGetPhysicalDeviceSurfaceFormatsKHR(device_->physical(), surface_->surface, &count, nullptr);
+    if (vk.vkGetPhysicalDeviceSurfaceFormatsKHR(device_->physical(), surface_->surface, &count, nullptr) != VK_SUCCESS || !count) return E_FAIL;
     std::vector<VkSurfaceFormatKHR> formats(count);
-    vk.vkGetPhysicalDeviceSurfaceFormatsKHR(device_->physical(), surface_->surface, &count, formats.data());
+    if (vk.vkGetPhysicalDeviceSurfaceFormatsKHR(device_->physical(), surface_->surface, &count, formats.data()) != VK_SUCCESS || !count) return E_FAIL;
+    formats.resize(count);
     for (const auto& c : Candidates(desc_.Format, space))
         for (const auto& f : formats)
             if (f.format == c.format && f.colorSpace == c.colorSpace) *support = DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT;
@@ -995,9 +1059,11 @@ HRESULT STDMETHODCALLTYPE SwapChain::SetColorSpace1(DXGI_COLOR_SPACE_TYPE space)
     if (space == colorSpace_) return S_OK;
     std::lock_guard lock(presentMutex_);
     DrainPresents();
-    WaitIdle();
+    if (broken_ || !WaitIdle()) return DXGI_ERROR_DEVICE_REMOVED;
     colorSpace_ = space;
-    return swapchain_ ? CreateSwapchain(swapchain_) : S_OK;
+    const HRESULT hr = swapchain_ ? CreateSwapchain(swapchain_) : S_OK;
+    if (FAILED(hr)) BreakSurface();
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE SwapChain::SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* data)
@@ -1035,9 +1101,16 @@ HRESULT STDMETHODCALLTYPE SwapChain::Present1(UINT sync, UINT flags, const DXGI_
     LARGE_INTEGER t0{}, t1{}, t2{}, t3{}, t4{};
     QueryPerformanceCounter(&t0);
     Frame& frame = frames_[presentCount_ % frames_.size()];
-    // Present1's waits are logged once when they pass kStallStepNs (they still wait).
-    for (bool logged = false; vk.vkWaitForFences(device, 1, &frame.fence, VK_TRUE, kStallStepNs) == VK_TIMEOUT;)
-        if (!std::exchange(logged, true)) Log("Present1: staging copy fence of present %llu still pending after 1 s", presentCount_ + 1);
+    auto fail = [&]() -> HRESULT {
+        BreakSurface();
+        return DXGI_ERROR_DEVICE_REMOVED;
+    };
+    if (broken_ || FAILED(device_->GetDeviceRemovedReason())) return fail();
+    bool stalled = false;
+    if (frame.pending && BoundedWait("staging copy", window_, [&](uint64_t ns) {
+            return vk.vkWaitForFences(device, 1, &frame.fence, VK_TRUE, ns);
+        }, stalled) != VK_SUCCESS) return fail();
+    frame.pending = false;
     QueryPerformanceCounter(&t1);
     const uint64_t presentValue = presentCount_ + 1;
     const uint32_t slot = uint32_t(presentCount_ % kStaged);
@@ -1064,14 +1137,15 @@ HRESULT STDMETHODCALLTYPE SwapChain::Present1(UINT sync, UINT flags, const DXGI_
     }
     if (readValue) {
         VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &presentTimeline_, &readValue};
-        for (bool logged = false; vk.vkWaitSemaphores(device, &wait, kStallStepNs) == VK_TIMEOUT;)
-            if (!std::exchange(logged, true)) Log("Present1: present copy %llu of slot %u still pending after 1 s", readValue, slot);
+        if (BoundedWait("staged read", window_, [&](uint64_t ns) {
+                return vk.vkWaitSemaphores(device, &wait, ns);
+            }, stalled) != VK_SUCCESS) return fail();
     }
-    vk.vkResetFences(device, 1, &frame.fence);
+    if (broken_) return DXGI_ERROR_DEVICE_REMOVED;
     QueryPerformanceCounter(&t2);
 
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vk.vkBeginCommandBuffer(frame.command, &begin);
+    if (vk.vkBeginCommandBuffer(frame.command, &begin) != VK_SUCCESS) return fail();
     // Earlier submissions on this queue wrote the backbuffer: make those writes visible to the copy.
     VkMemoryBarrier2 written{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     written.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -1086,11 +1160,12 @@ HRESULT STDMETHODCALLTYPE SwapChain::Present1(UINT sync, UINT flags, const DXGI_
     const VkImageSubresourceLayers layers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     VkImageCopy region{layers, {}, layers, {}, {desc_.Width, desc_.Height, 1}};
     vk.vkCmdCopyImage(frame.command, source->image(), VK_IMAGE_LAYOUT_GENERAL, staged_[slot]->image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-    vk.vkEndCommandBuffer(frame.command);
+    if (vk.vkEndCommandBuffer(frame.command) != VK_SUCCESS || vk.vkResetFences(device, 1, &frame.fence) != VK_SUCCESS) return fail();
 
     const VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, timeline_, presentValue, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     HRESULT hr = queue_->SubmitStageCopy(frame.command, &signal, 1, frame.fence, nullptr);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) { BreakSurface(); return hr; }
+    frame.pending = true;
     QueryPerformanceCounter(&t3);
     // The host's frame id: XeFG's own frame number (low 32 bits, from 0 per context) on the chain's base.
     const uint64_t frameId = tOutputFrame ? frameBase_ + (tOutputFrame & 0xFFFFFFFFull) : 0;

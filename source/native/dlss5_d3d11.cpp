@@ -1,4 +1,5 @@
 #include "dlss5_d3d11.h"
+#include "d3d12_fence.h"
 #include "dlss5_d3d11_policy.h"
 #include "dlss5_auto.h"
 #if !defined(MFG_DLSS5_TESTING)
@@ -134,6 +135,7 @@ void Retire(Shared& texture,uint64_t after) noexcept {
 void CollectRetired() noexcept {
     if(gRetired.empty() || !gCore.fence)return;
     const uint64_t completed=gCore.fence->GetCompletedValue();
+    if(completed==UINT64_MAX)return;
     std::erase_if(gRetired,[completed](const Retired& entry){return entry.after<=completed;});
 }
 bool Holds(const Set& set) noexcept {
@@ -441,11 +443,7 @@ bool Ensure(Set& set,Shared& texture,uint32_t width,uint32_t height,DXGI_FORMAT 
 // The bridge queue's next recording, open: its previous work completed (waited for up to kListWaitMs).
 List* NextList() noexcept {
     List& entry=gCore.lists[gCore.next];
-    if(gCore.fence->GetCompletedValue()<entry.done){
-        if(SUCCEEDED(gCore.fence->SetEventOnCompletion(entry.done,gCore.event)))WaitForSingleObject(gCore.event,kListWaitMs);
-        // An earlier timed-out wait can leave the event set: the fence itself decides.
-        if(gCore.fence->GetCompletedValue()<entry.done)return nullptr;
-    }
+    if(!d3d12_fence::Wait(gCore.fence.Get(),entry.done,gCore.event,kListWaitMs))return nullptr;
     if(FAILED(entry.allocator->Reset()) || FAILED(entry.list->Reset(entry.allocator.Get(),nullptr)))return nullptr;
     gCore.next=(gCore.next+1)%kLists;
     return &entry;
@@ -591,14 +589,15 @@ void Process(const Api& api,ID3D11DeviceContext* passed,const NVSDK_NGX_Handle* 
     gCore.queue->ExecuteCommandLists(1,lists);
     const uint64_t done=ready+1;
     if(FAILED(gCore.queue->Signal(gCore.fence.Get(),done))){
+        // Execution already took the textures. The preceding D3D11 signal cannot retire them.
+        list->done=set.last=UINT64_MAX;
         gCore.ready=false;Refuse(Refusal::eDevice,L"the bridge queue could not signal the shared fence");return;
     }
     gCore.value=done;list->done=done;set.last=done;
     // D3D11: nothing reads or writes the shared set before the bridge queue finished with it.
     if(FAILED(context4->Wait(gDevice.fence.Get(),done))){
         // Without the GPU wait the next copies could race the bridge queue: wait on the CPU instead, or stop.
-        const bool waited=SUCCEEDED(gCore.fence->SetEventOnCompletion(done,gCore.event))
-            && WaitForSingleObject(gCore.event,1000)==WAIT_OBJECT_0 && gCore.fence->GetCompletedValue()>=done;
+        const bool waited=d3d12_fence::Wait(gCore.fence.Get(),done,gCore.event,1000);
         if(!waited){gCore.ready=false;Refuse(Refusal::eSharing,L"the game's immediate context could not wait for the shared fence");return;}
     }
     Accept();

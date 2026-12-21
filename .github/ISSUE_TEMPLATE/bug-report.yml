@@ -10,7 +10,7 @@ body:
         > [!IMPORTANT]
         > **Log files are required. Reports without them are closed without investigation.**
         > Attach the actual `RTXMFG-*.log` and `RTXMFG-Universal.status.json` files from a run that shows the problem. Screenshots and video are very welcome too, but they go alongside the logs, not instead of them. Copied lines or "n/a" do not count.
-        > If no `RTXMFG-*.log` was written beside the game's executable or in `%TEMP%`, the mod is not loading: fix the filename using the compatibility page before you report.
+        > If no `RTXMFG-*.log` was written in the `MFG-Unlocker` folder beside the game's executable or in `%TEMP%`, the mod is not loading: fix the filename using the compatibility page before you report.
 
         If the mod does not work in a game at all (no menu, no Frame Generation, stuck waiting), use the [game compatibility report](https://github.com/dashdogy/MFG-Unlocker/issues/new?template=game-compatibility.yml) instead. Check [Troubleshooting](https://github.com/dashdogy/MFG-Unlocker/blob/main/docs/troubleshooting.md) first. Do not upload NVIDIA or game DLL files.
 
@@ -19,7 +19,7 @@ body:
     attributes:
       label: Mod version
       description: State the release version or commit used.
-      placeholder: v1.7.3
+      placeholder: v1.8.0
     validations:
       required: true
 
@@ -102,7 +102,7 @@ body:
         Drag the files themselves into this box, or zip them first. Reports without the files are
         closed, and pasted excerpts do not replace them.
         Attach `RTXMFG-<game>-<path-hash>.log`, `RTXMFG-<game>-<path-hash>.previous.log` and
-        `RTXMFG-Universal.status.json` from the game folder, beside the game's executable, plus
+        `RTXMFG-Universal.status.json` from the `MFG-Unlocker` folder beside the game's executable, plus
         `RTXMFG-<game>-<path-hash>-intervals.csv` if there is one. If the game folder cannot be written,
         the logs are in `%TEMP%` instead. With OptiScaler, also attach `OptiScaler.log`.
         Keep **Write log file** ticked under **Diagnostics** in the menu, and attach the logs from

@@ -1,6 +1,6 @@
-# Universal MFG Unlocker V1.7.3
+# Universal MFG Unlocker V1.8.0
 
-**README** · [Install](docs/install.md) · [Using the menu](docs/menu.md) · [Game compatibility](docs/compatibility.md) · [OptiScaler](docs/optiscaler.md) · [XeMFG](docs/xemfg.md) · [Troubleshooting](docs/troubleshooting.md)
+**README** · [Install](docs/install.md) · [Using the menu](docs/menu.md) · [Game compatibility](docs/compatibility.md) · [Games without DLSS](docs/scene-feed.md) · [OptiScaler](docs/optiscaler.md) · [XeMFG](docs/xemfg.md) · [Troubleshooting](docs/troubleshooting.md)
 
 Multi Frame Generation for Windows x64 games, in one DLL. It brings **DLSS
 Multi Frame Generation** controls to RTX 50, RTX 40, RTX 30 and RTX 20 series
@@ -9,58 +9,71 @@ own or through [OptiScaler](docs/optiscaler.md). RTX 50
 cards run DLSS MFG natively, so MFG Unlocker changes nothing in NVIDIA's code
 there and only adds its menu controls.
 
+New in V1.8.0, it also brings **DLSS, DLAA and DLSS Frame Generation to DirectX
+11 and DirectX 12 games that never had them**. It isn't limited to a list of
+games. See [Games without DLSS](docs/scene-feed.md).
+
 It also runs **XeSS Multi Frame Generation (XeMFG)** on NVIDIA, AMD and Intel
 GPUs, on its own ([XeMFG standalone](docs/xemfg.md#xemfg-standalone),
 experimental) or through OptiScaler, and **DLSS 5** in games that run DLSS
 Super Resolution, DLAA or Ray Reconstruction, with an NVIDIA DLSS 5 dll that
 supports your GPU ([details](docs/menu.md#dlss-5)).
 
-For DLSS MFG the game must already have a Streamline DLSS Frame Generation
-integration. Available modes depend on the GPU, the active runtime and NVIDIA's
-per game MFG override maximum. A listed maximum does not guarantee that the
-active Frame Generation pipeline can apply it.
+In games with DLSS Frame Generation, the available modes depend on the GPU, the
+active runtime and NVIDIA's per game MFG override maximum. A listed maximum does
+not guarantee that the active Frame Generation pipeline can apply it.
 
 If this mod helps you, [help me get through university on Ko-fi](https://ko-fi.com/dashdogy).
 
 ## Quick start
 
-1. Download `MFGUnlocker-v1.7.3.zip` from
+1. Download `MFGUnlocker-v1.8.0.zip` from
    [Releases](https://github.com/dashdogy/MFG-Unlocker/releases) and extract it.
 2. Rename `MFGUnlocker.dll` to a filename the game loads early, usually
    `version.dll` or `winmm.dll`. [Game compatibility](docs/compatibility.md)
    lists the name for each game.
 3. Place it beside the **actual game executable**, not the launcher.
-4. Launch the game, enable Frame Generation, and press **Backspace** to open
-   the menu.
+4. Launch the game, enable Frame Generation if it has the option, and press
+   **Backspace** to open the menu.
+
+`MFGUnlocker.dll` is the only file you need in games that have DLSS Frame
+Generation. The ZIP's other folder, **Only for games without DLSS**, is for RTX
+cards in [games that never had it](docs/scene-feed.md). Ignore it otherwise.
 
 The [install guide](docs/install.md) has the full steps, every supported
 filename, upgrading and uninstalling. To use OptiScaler, see
 [OptiScaler](docs/optiscaler.md). MFG Unlocker is not supported in games with
 [anti-cheat](docs/compatibility.md#games-with-anti-cheat).
 
-## What's new in V1.7.3
+## What's new in V1.8.0
 
-- **[XeMFG standalone](docs/xemfg.md#xemfg-standalone) in DLSS Frame
-  Generation games** generates the frame count you pick again, instead of
-  staying at 2x (Where Winds Meet, Wuthering Waves, MechWarrior 5: Clans).
-- **The Witcher 3:** path-traced hair works again on patch 5.02, and the crash
-  after turning frame generation off and on is fixed.
-- **RTX 30 and RTX 20:** frame generation can start in games missing from
-  NVIDIA's list that bring no usable DLSS Frame Generation files, such as
-  Horizon Zero Dawn Remastered, and in X4: Foundations on Vulkan. In Vulkan
-  games one repeated frame no longer drops a session to 2x.
-- **XeMFG as OptiScaler's DLSS Frame Generation** keeps the tensor core port
-  with ReShade loaded (Dragon's Dogma 2, Wuthering Waves).
-- **Arknights: Endfield:** XeMFG standalone no longer holds the game's own
-  frame generation off, and the menu says why XeMFG can't run there.
-- **Settings** save again in GTA V Enhanced, the menu has a **Russian**
-  translation, and the GPU name override covers RTX A-series, Quadro RTX and
-  TITAN RTX cards.
-- **OptiScaler:** our OptiScaler build is optional now, and in Vulkan games
-  XeMFG runs as
-  [OptiScaler's DLSS Frame Generation](docs/xemfg.md#xemfg-as-optiscalers-dlss-frame-generation).
-- **Logs** now show more about the menu, crashes at exit and Vulkan device
-  loss, so reports can be settled sooner.
+- **[Games without DLSS](docs/scene-feed.md):** DLSS, DLAA and DLSS Frame
+  Generation up to 6x in DirectX 11 and DirectX 12 games that never had them,
+  across Unity, Unreal Engine and many other engines. The mod finds the game's
+  depth, motion vectors and camera by itself, so it needs no profile for each
+  game. XeMFG works there too, on any GPU.
+- **Games with only FSR or XeSS** can run DLSS and DLSS Frame Generation from
+  the game's own upscaler.
+- **[OptiScaler](docs/optiscaler.md#scene-feed)** can take these games' frames
+  for its own upscalers and frame generation, so FSR and XeSS upscaling reach
+  them on AMD and Intel cards.
+- **Off** joins the multipliers for DLSS Frame Generation and XeMFG, for DLSS
+  without generated frames, and **Up to** caps the multiplier NVIDIA's Dynamic
+  MFG may use. Both apply while the game runs.
+- **RTX 30:** generated frames reach the screen in games where they were made
+  but not shown, and The First Descendant keeps its full multiplier.
+- **XeMFG standalone** can block the game's HUD-less image, go back to its own
+  swap chain for Dynamic (Phantom Blade Zero), and no longer shows stale frames
+  when a Vulkan game's HUD changes.
+- **The Witcher 3:** path-traced hair no longer fills video memory when wolves
+  appear, and it works beside mods that hook DirectX 12 first.
+- **Menu:** Status sits beside the controls with FPS and latency on top, the
+  mouse and keyboard stay in the menu while it is open, and DLSS 5 looks from
+  RenoDX and OptiScaler carry over as presets.
+- **One folder:** settings and logs now live in `MFG-Unlocker` beside the game's
+  executable. Your existing files move there on the first launch.
+- **Spanish** translation by [daviddaco1](https://github.com/daviddaco1) and
+  **Korean** translation by [tyfa-sys](https://github.com/tyfa-sys).
 
 The full list, and every earlier release, is in the [changelog](CHANGELOG.md).
 
@@ -78,7 +91,8 @@ closed. Feature requests and translations have their own
 
 Thanks to Shi (@ shinsir on Discord) for editing the whole Vietnamese
 translation, to Slideulidou (@ slideulidou on Discord) for editing the
-French translation, and to KAPTOHKA for the Russian translation.
+French translation, to KAPTOHKA for the Russian translation, to daviddaco1 for
+the Spanish translation, and to tyfa-sys for the Korean translation.
 
 ## Links and licence
 
@@ -91,4 +105,6 @@ For source builds, see [BUILD.md](BUILD.md).
 Third party components retain their respective licences and notices.
 `MFGUnlocker.dll` also embeds XeSS Frame Generation program data derived from
 Intel's XeSS SDK. That data is Intel's work, is not covered by the MIT License,
-and remains subject to Intel's licence terms. See [NOTICE.md](NOTICE.md).
+and remains subject to Intel's licence terms. The ZIP's folder for games
+without DLSS holds NVIDIA's `sl.interposer.dll`, unmodified, under its own MIT
+License. See [NOTICE.md](NOTICE.md).

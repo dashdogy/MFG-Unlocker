@@ -3,6 +3,86 @@
 What changed in each release. Downloads and the full release notes are on
 [GitHub Releases](https://github.com/dashdogy/MFG-Unlocker/releases).
 
+## [V1.8.0](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.8.0) - 22 Dec 2026
+
+DLSS Super Resolution, DLAA and DLSS Frame Generation up to 6x now run in
+DirectX 11 and DirectX 12 games that never had them. The mod finds the scene's
+depth, motion vectors and camera while the game draws, leaves out the game's own
+anti-aliasing and motion blur, and hands the result to DLSS. XeMFG can use the
+same inputs on any GPU. Unity games keep a sharp interface at the output size
+while DLSS upscales, HDR games keep their HDR output, and textures keep the
+detail they have at the output size. NVIDIA's driver supplies everything except
+`sl.interposer.dll`, which is in the download's **Only for games without DLSS**
+folder. No other game needs it. See
+[Games without DLSS](docs/scene-feed.md).
+
+Games that ship FSR or XeSS but no DLSS Frame Generation can run DLSS from the
+inputs of the game's own upscaler, and DLSS Frame Generation in place of the
+game's FSR or XeSS frame generation.
+
+With [our OptiScaler build](docs/optiscaler.md#which-optiscaler-build), MFG
+Unlocker feeds these games to OptiScaler's upscalers and frame generation, with
+the quality set in its **MFG Unlocker** tab. **Upscaling only** does the
+upscaling part with a stock OptiScaler.
+
+DLSS Frame Generation and XeMFG standalone have an **Off** multiplier. NVIDIA's
+Dynamic MFG has an **Up to** limit that applies while the game runs and starts
+from the one set in the NVIDIA app
+([#216](https://github.com/dashdogy/MFG-Unlocker/issues/216),
+[#81](https://github.com/dashdogy/MFG-Unlocker/issues/81)), and the menu shows
+the multiplier Dynamic is running.
+
+On RTX 30, generated frames were made but not shown in some games. Repeated
+outputs are now matched to the same queue and Present, so they reach the screen
+([#225](https://github.com/dashdogy/MFG-Unlocker/issues/225)). Games that connect
+to Streamline by hand, such as The First Descendant, keep their full multiplier.
+
+XeMFG standalone has a **Block Hudless** option for games whose menus or cursor
+move at the base frame rate
+([#237](https://github.com/dashdogy/MFG-Unlocker/issues/237)), and **Use
+XeMFG's swap chain** brings back the presentation path that Dynamic runs best
+on in Phantom Blade Zero
+([#229](https://github.com/dashdogy/MFG-Unlocker/issues/229)). It can be on from
+the moment a game starts, and turning it off hands back to DLSS Frame Generation
+with its full multiplier. In Vulkan games a change in the HUD image no longer
+resets the whole generator, and an old output is never shown again after a pause
+([#232](https://github.com/dashdogy/MFG-Unlocker/issues/232)), and under Wine
+the frame's markers are accepted in either order
+([#244](https://github.com/dashdogy/MFG-Unlocker/issues/244)). A brief loss of
+depth no longer makes XeFG stutter.
+
+The Witcher 3: the path-traced hair buffers are released once the GPU is done
+with them, which ends the memory growth and freezes around wolves
+([#226](https://github.com/dashdogy/MFG-Unlocker/issues/226)), and the hair
+starts when another mod hooks DirectX 12 first
+([#247](https://github.com/dashdogy/MFG-Unlocker/issues/247)).
+
+The menu is wider, with **Status** in its own column in titled groups. The game
+no longer reacts to the mouse and keyboard while the menu is open. **Layer
+view**, under Advanced, draws the depth and motion vectors that frame generation
+gets. **From mods** on the DLSS 5 tab adds the looks saved by RenoDX and
+OptiScaler as presets, and DLSS 5 stands aside while one of those mods runs it.
+Spanish comes from daviddaco1
+([#241](https://github.com/dashdogy/MFG-Unlocker/pull/241)) and Korean from
+tyfa-sys ([#246](https://github.com/dashdogy/MFG-Unlocker/issues/246)).
+
+Settings, logs and status files moved to an `MFG-Unlocker` folder beside the
+game's executable. The first launch moves the files of earlier versions there.
+
+Elden Ring and Sekiro run without their 60 FPS limit, with Sekiro's game speed
+kept right.
+
+On Intel Arc, XeMFG can run as OptiScaler's DLSS Frame Generation in Vulkan
+games (experimental).
+
+A game with a long executable or DLL name could be closed by the mod's own
+diagnostics when it handled an error at startup. That is fixed, thanks to Likanuu
+([#228](https://github.com/dashdogy/MFG-Unlocker/pull/228)).
+
+NVIDIA's per game list was refreshed: 420 titles, up from 414. Anno 117: Pax
+Romana, Guns of Eschaton and Rayman Legends Retold are new at 6x, and Assetto
+Corsa EVO, Edge of Memories and HUNGER at 4x.
+
 ## [V1.7.3](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.7.3) - 3 Dec 2026
 
 XeMFG standalone behind a game's DLSS Frame Generation generates the frame

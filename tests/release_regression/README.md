@@ -88,6 +88,25 @@ after a non-manual `slInit`, with no import slot or `GetProcAddress` call.
 Executable calls must return exactly one menu factory proxy, including after
 a second `slInit`. A foreign DLL calling the same exported entry must stay
 native. The swapchain must then present, open and close the menu.
+`unaligned-graphics-nosl-menu` reproduces Elden Ring: unaligned `dxgi.dll`
+factory imports and no Streamline, so no `slInit` ever comes (the case is
+staged without `sl.interposer.dll`). The executable's first `GetProcAddress`
+call, or the worker's start before it, must arm the factory imports that
+`DllMain` deferred, and the log must name that decision once. The three other
+unaligned-graphics cases keep `sl.interposer.dll` beside the executable, as
+MSFS 2024 does, and must log that the deferred imports stay with `slInit`.
+`unaligned-graphics-late-overlay-menu` and `unaligned-graphics-steam-overlay-menu`
+repeat the no-Streamline case with an overlay that hooks the factory entries
+after the candidate armed them, as the Steam overlay does when the game starts
+Steam. The first patches the entry itself. The second uses the shape of Steam's
+detour engine, which follows the jumps already at the entry and detours the first
+code past them (the candidate's relay). In both, the executable's factory calls
+through the overlay's hook must return the candidate's proxy and pass through the
+hook exactly once. The overlay module's own call must stay native, and the log
+must name both verdicts. In all three no-Streamline cases, an adapter that the
+menu factory gives the executable must arm the adapter-parent route, because no
+device gateway sees Elden Ring's ordinal `D3D12CreateDevice`. The adapter's
+`GetParent` must then return the menu's factory proxy.
 `rwx-aligned-menu` reproduces the Microsoft Store MSFS 2024 executable: its
 eight-byte-aligned `USER32` import slots sit in a data page that becomes
 executable after startup. The menu must open with game-only input suppression
@@ -145,7 +164,7 @@ Run them alone with
 `python tests/release_regression/run.py --dll <MFGUnlocker.dll> --harness-dir build/release-tests/Release --output <folder> --only d3d11-menu d3d11-mt-menu d3d11-adapter-menu d3d11-chain-menu d3d11-after-d3d12 d3d12-with-d3d11-menu`,
 or directly as `D3D11PresentHarness.exe <case> <folder>\winmm.dll` (or
 `WarpPresentHarness.exe d3d12-with-d3d11-menu ...`) from a folder holding
-`RTX40MFG-UI.ini` with `[Overlay] FirstLaunchMenuShown=1` (and, for
+`MFG-Unlocker\RTX40MFG-UI.ini` with `[Overlay] FirstLaunchMenuShown=1` (and, for
 `d3d11-menu`, `PinnedFps=1`).
 Run `FactoryRevisionTests.exe` directly from the Release harness directory for
 the source-level supported/unsupported revision, lazy-query and concurrent

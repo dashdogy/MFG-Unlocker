@@ -267,7 +267,7 @@ std::string ReadStatusText(const std::filesystem::path& status)
     return std::string{std::istreambuf_iterator<char>(input), {}};
 }
 
-int RunPresentation(const wchar_t* dll, bool menuMode, uint32_t expectedTargets, bool raceStartup = false, bool coexist = false,bool dynamicFactory=false,bool streamlineStartup=false,bool wrapped=false,bool layered=false,bool reshadeWrapped=false,bool firstLaunch=false,bool unaligned=false,bool executableInputPages=false,unsigned hdrStartup=0,bool engineFactory=false,bool unalignedGraphics=false,bool adapterParent=false,bool legacyFactory=false,bool alignedInput=false)
+int RunPresentation(const wchar_t* dll, bool menuMode, uint32_t expectedTargets, bool raceStartup = false, bool coexist = false,bool dynamicFactory=false,bool streamlineStartup=false,bool wrapped=false,bool layered=false,bool reshadeWrapped=false,bool firstLaunch=false,bool unaligned=false,bool executableInputPages=false,unsigned hdrStartup=0,bool engineFactory=false,bool unalignedGraphics=false,bool adapterParent=false,bool legacyFactory=false,bool alignedInput=false,unsigned lateOverlay=0)
 {
     HMODULE foreign=nullptr;
     using ForeignLookup=FARPROC(WINAPI*)(HMODULE,LPCSTR);
@@ -339,7 +339,7 @@ int RunPresentation(const wchar_t* dll, bool menuMode, uint32_t expectedTargets,
     }
     if (raceStartup && !Check(module != nullptr, "candidate loaded before the first factory/device")) return 1;
     if(unaligned&&!unalignedGraphics){
-        const auto status=std::filesystem::current_path()/L"RTXMFG-Universal.status.json";
+        const auto status=std::filesystem::current_path()/L"MFG-Unlocker"/L"RTXMFG-Universal.status.json";
         bool ready=false;
         for(unsigned i=0;i<320&&!ready;++i){
             ready=ReadStatusText(status).find("\"mainResolverDiscoveryInstalled\":true")!=std::string::npos;
@@ -377,6 +377,28 @@ int RunPresentation(const wchar_t* dll, bool menuMode, uint32_t expectedTargets,
         if(!Check(Status(module).factoryWrappersCreated==0&&Status(module).swapchainWrappersCreated==0&&(!coexist||existing.count(4)==0),"slInit creates no graphics objects or swapchain hooks"))return 1;
         if(coexist)Check(overlayIntact(),"slInit startup preserved pre-existing overlay method hooks");
     }
+    unsigned(WINAPI* lateCount)(unsigned)=nullptr;
+    if(unalignedGraphics&&!streamlineStartup){
+        // noslfactory.1 (Elden Ring): no Streamline loaded or beside the executable, so no slInit boundary. The
+        // executable's own resolver call arms the deferred factory imports outside the loader, or waits for the worker
+        // that is arming them; either way it returns with the routes armed and nothing created.
+        const auto before=Status(module);
+        const auto tick=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"GetTickCount64");
+        const auto after=Status(module);
+        if(!Check(tick!=nullptr&&!GetModuleHandleW(L"sl.interposer.dll")
+                &&after.factoryWrappersCreated==before.factoryWrappersCreated
+                &&after.swapchainWrappersCreated==before.swapchainWrappersCreated,
+                "executable resolver call without Streamline arms the deferred factory imports and creates nothing"))return 1;
+        if(lateOverlay){
+            // noslfactory.2: an overlay hooks the factory entries after the candidate armed them, as the Steam overlay
+            // does at SteamAPI_Init. 2 is Steam's own shape (it follows the entry's jumps and detours the relay).
+            const auto install=reinterpret_cast<BOOL(WINAPI*)(BOOL)>(GetProcAddress(foreign,"LateFactoryHooksInstall"));
+            lateCount=reinterpret_cast<unsigned(WINAPI*)(unsigned)>(GetProcAddress(foreign,"LateFactoryCount"));
+            if(!Check(install&&lateCount&&install(lateOverlay==2?TRUE:FALSE),lateOverlay==2
+                    ?"late overlay follows the factory entries' jumps and detours the candidate's relays, as Steam's engine does"
+                    :"late overlay detours the factory entries above the candidate's relays"))return 1;
+        }
+    }
     if(unalignedGraphics){
         using ForeignFactory=HRESULT(WINAPI*)(unsigned,UINT,REFIID,void**);
         auto foreignFactory=reinterpret_cast<ForeignFactory>(foreignLookup(foreign,"ForeignFactory"));
@@ -389,14 +411,29 @@ int RunPresentation(const wchar_t* dll, bool menuMode, uint32_t expectedTargets,
                 "foreign factory call bypasses the application-only gateway"))return 1;
             object.Reset();
             const auto prior=coexist?existing.count(api):0;
+            const auto priorLate=lateCount?lateCount(api):0;
             const auto hr=api==0?CreateDXGIFactory(IID_PPV_ARGS(&object)):
                 api==1?CreateDXGIFactory1(IID_PPV_ARGS(&object)):CreateDXGIFactory2(0,IID_PPV_ARGS(&object));
             if(!Check(SUCCEEDED(hr)&&object&&Status(module).factoryWrappersCreated==before.factoryWrappersCreated+1,
-                "direct unaligned graphics import returns a proxy before startup continues"))return 1;
+                lateCount?"the executable's factory call through the late overlay's detour returns a proxy"
+                    :"direct unaligned graphics import returns a proxy before startup continues"))return 1;
             if(coexist)Check(existing.count(api)==prior+1,"pre-existing public factory hook is forwarded exactly once");
+            if(lateCount)Check(lateCount(api)==priorLate+1,"late overlay passes the executable's factory call on exactly once");
         }
         Check(unaligned_fixture::Unchanged(),"direct graphics startup preserves unaligned IAT bytes and protection");
         if(executableInputPages)Check(unaligned_fixture::MakeInputPagesExecutable(),"input pages become executable before first swapchain");
+    }
+    if(unalignedGraphics&&!streamlineStartup){
+        // noslfactory.3 (Elden Ring): no device gateway sees its D3D12CreateDevice (an ordinal import), and the game
+        // may take its swap chain's factory from an adapter's GetParent. An adapter the menu factory gives the
+        // executable arms the adapter-parent route, so that parent is the menu's proxy as well.
+        ComPtr<IDXGIFactory1> menuFactory;ComPtr<IDXGIAdapter1> adapter;ComPtr<IDXGIFactory1> parent;
+        const auto before=Status(module).factoryWrappersCreated;
+        if(!Check(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&menuFactory)))&&menuFactory
+                &&SUCCEEDED(menuFactory->EnumAdapters1(0,&adapter))&&adapter
+                &&SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&parent)))&&parent
+                &&Status(module).factoryWrappersCreated==before+2,
+                "an adapter from the menu factory gives the executable the menu factory as its parent"))return 1;
     }
     if(dynamicFactory){
         using Factory=HRESULT(WINAPI*)(REFIID,void**);
@@ -546,7 +583,7 @@ int RunPresentation(const wchar_t* dll, bool menuMode, uint32_t expectedTargets,
         float pixel[4]{};
         Check(ReadCenter(fixture,chain,pixel)&&!PixelMatches(pixel,teal), "automatic menu changes presented center pixels");
         wchar_t exe[32768]{}; GetModuleFileNameW(nullptr,exe,32768);
-        const auto ini=std::filesystem::path(exe).parent_path()/L"RTX40MFG-UI.ini";
+        const auto ini=std::filesystem::path(exe).parent_path()/L"MFG-Unlocker"/L"RTX40MFG-UI.ini";
         Check(GetPrivateProfileIntW(L"Overlay",L"FirstLaunchMenuShown",0,ini.c_str())==1,"first-launch marker persisted after drawing menu");
         PostMessageW(window.window,WM_KEYDOWN,VK_BACK,0x000E0001);
         PostMessageW(window.window,WM_KEYUP,VK_BACK,0xC0E0001);
@@ -960,7 +997,9 @@ int RunVsyncOverride(const wchar_t* dll)
 {
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const auto directory = std::filesystem::path(exe).parent_path();
+    const auto directory = std::filesystem::path(exe).parent_path() / L"MFG-Unlocker";
+    std::error_code folderError;
+    std::filesystem::create_directories(directory, folderError);
     const auto writeConfig = [&](unsigned vsyncMode) {
         std::ofstream config(directory / L"RTXMFG-Universal.json", std::ios::binary | std::ios::trunc);
         config << "{\"followGame\":true,\"mode\":\"follow\",\"multiplier\":2,"
@@ -1138,7 +1177,7 @@ bool InjectMouse(POINT screen, DWORD flags)
 
 struct PanelLayout { int x = 0, y = 0, width = 0, height = 0; };
 
-// The menu panel as Dear ImGui saved it to RTX40MFG-UI-layout.ini.
+// The menu panel as Dear ImGui saved it to MFG-Unlocker\RTX40MFG-UI-layout.ini.
 // The panel is "RTXMFG <version>###RTXMFG"; ImGui saves it under its ### ID.
 std::optional<PanelLayout> ReadPanel(const std::filesystem::path& path)
 {
@@ -1170,7 +1209,7 @@ int RunPinnedFps(const wchar_t* dll)
 {
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const auto ini = std::filesystem::path(exe).parent_path() / L"RTX40MFG-UI.ini";
+    const auto ini = std::filesystem::path(exe).parent_path() / L"MFG-Unlocker" / L"RTX40MFG-UI.ini";
     if (!Check(GetPrivateProfileIntW(L"Overlay", L"PinnedFps", 0, ini.c_str()) == 1,
             "pinned FPS saved before startup")) return 1;
     WarpFixture fixture;
@@ -1243,7 +1282,7 @@ int RunKeybindsMenu(const wchar_t* dll)
 {
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const auto folder = std::filesystem::path(exe).parent_path();
+    const auto folder = std::filesystem::path(exe).parent_path() / L"MFG-Unlocker";
     const auto ini = folder / L"RTX40MFG-UI.ini";
     const auto control = folder / L"RTXMFG-Universal.json";
     const auto status = folder / L"RTXMFG-Universal.status.json";
@@ -1377,7 +1416,8 @@ int RunKeybindsMenu(const wchar_t* dll)
 
 // This case acquires a real exclusive DirectInput mouse, then drags the menu
 // panel by its title bar with injected input: the cursor and the panel must
-// follow, and DirectInput must still read the mouse once the menu closes. The
+// follow, the game's DirectInput reads must not see the press (menuinput.1),
+// and DirectInput must read the mouse again once the menu closes. The
 // cursor is parked inside the test window first, so an injected click that
 // escapes the menu lands there.
 int RunDirectInputMenu(const wchar_t* dll)
@@ -1388,7 +1428,7 @@ int RunDirectInputMenu(const wchar_t* dll)
             "process is per-monitor DPI aware")) return 1;
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const auto layout = std::filesystem::path(exe).parent_path() / L"RTX40MFG-UI-layout.ini";
+    const auto layout = std::filesystem::path(exe).parent_path() / L"MFG-Unlocker" / L"RTX40MFG-UI-layout.ini";
     WarpFixture fixture;
     if (!Check(fixture.Initialize(true), "WARP device, queue and factory created")) return 1;
     RestoreForeground previousForeground;
@@ -1518,10 +1558,13 @@ int RunDirectInputMenu(const wchar_t* dll)
     injected &= InjectMouse(drop, MOUSEEVENTF_LEFTUP);
     Sleep(30); frames(3);
     Check(injected, "open menu: title-bar drag injected");
-    // DirectInput reads raw input before the low-level hook's decision applies,
-    // so the game still sees the menu's clicks (known limitation, recorded).
+    // DirectInput reads raw input before the low-level hook's decision applies;
+    // menuinput.1 holds the press at the game's DirectInput read, and the
+    // release still reaches the game (keyrelease.1's rule).
     directInputButtons = DirectInputButtonsWithin(mouse.Get(), 2, readable);
     std::printf("NOTE open menu: DirectInput buttons=%u readable=%d\n", directInputButtons, readable ? 1 : 0);
+    Check(readable && directInputButtons == 1,
+        "open menu: DirectInput gives the game the drag's release but not its press (menuinput.1)");
     Check(receivedMouseButtons == windowButtons, "open menu: the game window receives no button messages");
     // Dear ImGui saves a moved window after io.IniSavingRate (5 s).
     std::optional<PanelLayout> after;
@@ -1599,12 +1642,13 @@ int RunSlowPumpMenu(const wchar_t* dll)
             "process is per-monitor DPI aware")) return 1;
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const auto layout = std::filesystem::path(exe).parent_path() / L"RTX40MFG-UI-layout.ini";
+    const auto layout = std::filesystem::path(exe).parent_path() / L"MFG-Unlocker" / L"RTX40MFG-UI-layout.ini";
     WarpFixture fixture;
     if (!Check(fixture.Initialize(true), "WARP device, queue and factory created")) return 1;
     RestoreForeground previousForeground;
-    // Wide enough for clear background beside the default panel (570x610 at 24,24).
-    TestWindow window(L"SlowPumpMenu", 1280, 900, GameWindowProc);
+    // Wide enough for clear background beside the default panel (820x610 at 24,24 since statuspanel.1), also at
+    // 200% DPI (1640 wide).
+    TestWindow window(L"SlowPumpMenu", 1920, 900, GameWindowProc);
     if (!Check(window.window != nullptr, "test window created")) return 1;
     window.Show();
     // Backbuffer = client area: frame pixels and client coordinates match.
@@ -1806,7 +1850,7 @@ int RunUnroutedMenu(const wchar_t* dll, bool rawSink)
             "process is per-monitor DPI aware")) return 1;
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const auto layout = std::filesystem::path(exe).parent_path() / L"RTX40MFG-UI-layout.ini";
+    const auto layout = std::filesystem::path(exe).parent_path() / L"MFG-Unlocker" / L"RTX40MFG-UI-layout.ini";
     WarpFixture fixture;
     if (!Check(fixture.Initialize(true), "WARP device, queue and factory created")) return 1;
     RestoreForeground previousForeground;
@@ -1964,8 +2008,13 @@ int RunUnroutedMenu(const wchar_t* dll, bool rawSink)
     procedureButtons = receivedMouseButtons;
     Check(drag(grab, shift), "open menu: title-bar drag injected, the cursor follows the mouse");
     if (rawSink)
-        std::printf("NOTE open menu: raw mouse thread buttons=%u (raw input still reaches the game, as with DirectInput)\n",
-            gameButtons() - game);
+    {
+        // menuinput.1: the game's raw input read gets the release but not the press while the menu holds the mouse.
+        for (const ULONGLONG start = GetTickCount64(); GetTickCount64() - start < 300 && gameButtons() == game;)
+            pump(2);
+        std::printf("NOTE open menu: raw mouse thread buttons=%u\n", gameButtons() - game);
+        Check(gameButtons() - game == 1, "open menu: the game's raw mouse thread reads the release but not the press");
+    }
     else
         Check(gameButtons() == game, "open menu: the game's pump gets no click");
     Check(receivedMouseButtons == procedureButtons, "open menu: the window procedure gets no click");
@@ -2073,7 +2122,7 @@ int RunManualUpgrade(const wchar_t* dll, bool upgradeSwapchain, bool immediate =
             "interposer exports read from its export table"))
         return 1;
 
-    const auto status = std::filesystem::current_path() / L"RTXMFG-Universal.status.json";
+    const auto status = std::filesystem::current_path() / L"MFG-Unlocker" / L"RTXMFG-Universal.status.json";
     const auto waitForStatus = [&](const char* expected) {
         for (unsigned attempt = 0; attempt < 320; ++attempt)
         {
@@ -2216,7 +2265,7 @@ int RunInterposerEntry(const wchar_t* dll)
             : reinterpret_cast<Factory2>(entries[2])(0, iid, output);
     };
 
-    const auto status = std::filesystem::current_path() / L"RTXMFG-Universal.status.json";
+    const auto status = std::filesystem::current_path() / L"MFG-Unlocker" / L"RTXMFG-Universal.status.json";
     const auto waitForStatus = [&](const char* expected) {
         for (unsigned attempt = 0; attempt < 320; ++attempt)
         {
@@ -2313,7 +2362,7 @@ int RunInterposerHost(const wchar_t* dll, bool staticHost)
     HMODULE interposer = LoadLibraryExW(path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!Check(interposer != nullptr, "local Streamline ABI fixture loaded")) return 1;
-    const auto status = std::filesystem::current_path() / L"RTXMFG-Universal.status.json";
+    const auto status = std::filesystem::current_path() / L"MFG-Unlocker" / L"RTXMFG-Universal.status.json";
     bool detourCurrent = false;
     for (unsigned attempt = 0; attempt < 320 && !detourCurrent; ++attempt)
     {
@@ -2670,6 +2719,12 @@ int wmain(int argc, wchar_t** argv)
     if (mode == L"unaligned-graphics-menu") return RunPresentation(dll,true,18,true,false,false,true,false,false,false,false,true,false,0,false,true);
     if (mode == L"rwx-unaligned-graphics-menu") return RunPresentation(dll,true,18,true,false,false,true,false,false,false,false,true,true,0,false,true);
     if (mode == L"unaligned-graphics-coexist-menu") return RunPresentation(dll,true,18,true,true,false,true,false,false,false,false,true,false,0,false,true);
+    // noslfactory.1: Elden Ring's shape, unaligned factory imports and no Streamline (run.py stages no interposer).
+    if (mode == L"unaligned-graphics-nosl-menu") return RunPresentation(dll,true,18,true,false,false,false,false,false,false,false,true,false,0,false,true);
+    // noslfactory.2: the same, with an overlay hooking the factory entries after the candidate (1: on the entry,
+    // 2: Steam's engine, which detours the candidate's relay past the entry's jumps).
+    if (mode == L"unaligned-graphics-late-overlay-menu") return RunPresentation(dll,true,18,true,false,false,false,false,false,false,false,true,false,0,false,true,false,false,false,1);
+    if (mode == L"unaligned-graphics-steam-overlay-menu") return RunPresentation(dll,true,18,true,false,false,false,false,false,false,false,true,false,0,false,true,false,false,false,2);
     if (mode == L"unaligned-menu") return RunPresentation(dll,true,18,true,false,true,false,false,false,false,false,true);
     if (mode == L"rwx-unaligned-menu") return RunPresentation(dll,true,18,true,false,true,false,false,false,false,false,true,true);
     if (mode == L"rwx-aligned-menu") return RunPresentation(dll,true,18,true,false,true,false,false,false,false,false,true,true,0,false,false,false,false,true);

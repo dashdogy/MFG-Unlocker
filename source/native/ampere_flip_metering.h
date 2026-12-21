@@ -22,8 +22,9 @@
 // this is the mode RTX 40 uses (sl.dlss_g 2.14.1 on the 4080: every index of a
 // batch shares one output). The wrapper passes nFramesPerBatch > 0 only while
 // its flip-metering flag is set (setFlipConfig, 2.14.1/2.14.16), so a repeated
-// output inside one batch is admitted only while the last observed call says
-// so. Anything else keeps the distinct-output rule.
+// output inside one batch also requires a current observation on the exact
+// D3D12 presentation queue and a successful, ordered Present of the preceding
+// index (ampere_presentation.h). Other paths retain distinct outputs.
 namespace ampere_flip_metering
 {
 inline constexpr uint32_t kSetFlipConfig = 0xF3148C42u;
@@ -105,7 +106,7 @@ bool Observe(uint32_t version, uint32_t framesPerBatch, int32_t status) noexcept
 // SetFlipConfig is forwarded through the observer (flip-metering path only).
 void MarkObserving() noexcept;
 bool Observing() noexcept;
-// The last classified call was metered, while the flip-metering path is on.
+// Telemetry only. This raw mode flag never authorizes an output reuse.
 bool Active() noexcept;
 
 struct Counters

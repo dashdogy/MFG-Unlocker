@@ -3,6 +3,7 @@
 #include "ngx_provider_policy.h"
 #include "d3d12_provider.h"
 #include "xess_mod.h"
+#include "runtime_search.h"
 #include "xemfg_host_common.h"
 #include "vulkan/vk_provider.h"
 #include "vulkan/xefg_internal.h"
@@ -21,6 +22,7 @@ using xemfg_host::Escape, xemfg_host::Log;
 // Written once, before gRefused publishes it.
 constexpr size_t kReasonSize = 96;
 char gReason[kReasonSize]{};
+ExportProbe gExportsOffered, gExportsRefused;
 std::atomic<bool> gWriting{false}, gRefused{false}, gMaxLogged{false}, gOffered{false};
 
 void CopyOut(const char* text, char* reason, uint32_t capacity) noexcept
@@ -45,7 +47,8 @@ bool PairRefused(char* reason, uint32_t capacity) noexcept
         CopyOut(text.c_str(), reason, capacity);
         return true;
     } catch (...) {
-        return false;
+        CopyOut("xefg_profile_check_failed", reason, capacity);
+        return true;
     }
 }
 
@@ -93,6 +96,25 @@ uint32_t Refused(char* reason, uint32_t capacity) noexcept
     if (PairRefused(reason, capacity)) return 1;
     CopyOut("", reason, capacity);
     return 0;
+}
+
+void NoteExportProbe(const char* refusal) noexcept
+{
+    (refusal ? gExportsRefused : gExportsOffered).Record(refusal);
+}
+
+void FlushExportProbes() noexcept
+{
+    try {
+        if (gExportsOffered.Take()) Log("ngx_provider_exports", "\"offered\":true");
+        if (const char* reason = gExportsRefused.Take()) {
+            HMODULE fg{}, ll{};
+            const bool active = xess_mod::ActiveSdkPair(fg, ll);
+            Log("ngx_provider_exports", "\"offered\":false,\"reason\":\"" + Escape(reason) +
+                "\",\"active_fg\":\"" + (active ? xess_runtime_search::ModuleVersion(fg) : std::string()) +
+                "\",\"active_ll\":\"" + (active ? xess_runtime_search::ModuleVersion(ll) : std::string()) + "\"");
+        }
+    } catch (...) {}
 }
 
 uint32_t MaxGeneratedFrames() noexcept

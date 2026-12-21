@@ -3,10 +3,16 @@
 #include "xess/ngx_provider_policy.h"
 #include "xess/streamline_provider_policy.h"
 #include "xess/live_move_policy.h"
+#include "xess/present_outcome.h"
 #include "xess/xemfg_dynamic.h"
 #include "xess/module_list.h"
 #include "host_process_policy.h"
+#include "ngx_capability_policy.h"
 #include "xess/host_port_policy.h"
+#include "xess/host_activity.h"
+#include "xess_ui_state.h"
+#include "ui_status_json.h"
+#include <charconv>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +36,30 @@ void Check(bool condition, const char* what, int line)
 #define CHECK(x) Check((x), #x, __LINE__)
 
 bool Near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
+
+void PresentFailuresByChain()
+{
+    const PresentTicket ticket{4, 17, 42, 9, true};
+    CHECK(ticket.Current(4, 17, 42) && !ticket.Current(5, 17, 42) && !ticket.Current(4, 18, 42)
+        && !ticket.Current(4, 17, 0));
+    PresentFailures failure;
+    CHECK(ClassifyPresent(S_OK) == PresentOutcome::eAccepted);
+    CHECK(!failure.Begin(ticket, DXGI_STATUS_OCCLUDED) && ClassifyPresent(DXGI_STATUS_OCCLUDED) == PresentOutcome::eOccluded);
+    CHECK(!failure.Begin(ticket, DXGI_ERROR_WAS_STILL_DRAWING)
+        && ClassifyPresent(DXGI_ERROR_WAS_STILL_DRAWING) == PresentOutcome::eRetry);
+    CHECK(failure.Begin(ticket, E_FAIL) && !failure.Confirm(E_FAIL, S_OK, true));
+    CHECK(failure.first == E_FAIL && failure.frame == 42 && failure.removed == S_OK);
+    CHECK(!failure.Begin(ticket, DXGI_ERROR_DEVICE_REMOVED)
+        && failure.Confirm(DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG, false));
+    CHECK(failure.first == E_FAIL && failure.removed == DXGI_ERROR_DEVICE_REMOVED);
+    CHECK(!failure.Confirm(DXGI_ERROR_DEVICE_RESET, S_OK, false));
+    PresentFailures fresh;
+    CHECK(fresh.removed == S_OK && fresh.Begin(ticket, E_FAIL) && fresh.Confirm(E_FAIL, DXGI_ERROR_DEVICE_RESET, true));
+    CHECK(fresh.firstRemovalReason == DXGI_ERROR_DEVICE_RESET && fresh.removed == E_FAIL);
+    CHECK(ClassifyPresent(DXGI_ERROR_DEVICE_REMOVED) == PresentOutcome::eRemoved);
+    CHECK(ClassifyPresent(DXGI_ERROR_DEVICE_RESET) == PresentOutcome::eRemoved);
+    CHECK(ClassifyPresent(E_INVALIDARG) == PresentOutcome::eFailed);
+}
 
 void Ids()
 {
@@ -143,6 +173,58 @@ void PresentAnchor()
         marker = late.FromPresentToken(t);
     }
     CHECK(wrong == 0 && late.Anchors() == 0);
+
+    // #244: DLSS filled three presents. Now each PresentStart precedes that token's tags.
+    FrameIds early;
+    CHECK(early.FromPresentToken(500) == 1);
+    early.Presented(4);
+    CHECK(early.FromPresentToken(501) == 0);
+    CHECK(tag(early, 501) == 0);
+    CHECK(early.FromPresentToken(501) == 0); // duplicate marker, no replay of rejected inputs
+    early.Presented(5);
+    for (uint32_t token = 502; token < 602; ++token) {
+        const uint32_t id = early.FromPresentToken(token);
+        CHECK(id == early.Next() && tag(early, token) == id);
+        early.Presented(id);
+    }
+    CHECK(early.Anchors() == 1 && early.Last() == 105);
+    CHECK(early.FromPresentToken(601) == 0 && early.FromPresentToken(600) == 0);
+
+    // No anchor from a gap, a late tag, a marker with no intervening present, or another token epoch.
+    const auto missed = [] {
+        FrameIds ids;
+        ids.FromPresentToken(500);
+        ids.Presented(4);
+        ids.FromPresentToken(501);
+        return ids;
+    };
+    FrameIds gap = missed();
+    CHECK(tag(gap, 501) == 0);
+    gap.Presented(5);
+    CHECK(gap.FromPresentToken(503) == 0 && gap.Anchors() == 0);
+    FrameIds tooLate = missed();
+    tooLate.Presented(5);
+    CHECK(tag(tooLate, 501) == 0);
+    CHECK(tooLate.FromPresentToken(502) == 0 && tooLate.Anchors() == 0);
+    FrameIds noPresent = missed();
+    CHECK(tag(noPresent, 501) == 0);
+    CHECK(noPresent.FromPresentToken(502) == 0 && noPresent.Anchors() == 0);
+    FrameIds other = missed();
+    CHECK(tag(other, 501) == 0);
+    other.Presented(5);
+    other.LeaveTokens();
+    CHECK(other.FromToken(505) == 6);
+    CHECK(other.FromPresentToken(502) == 0 && other.Anchors() == 0);
+    FrameIds failed = missed();
+    CHECK(tag(failed, 501) == 0);
+    failed.Discarded(5);
+    CHECK(!failed.Tokens() && failed.Last() == 5);
+    CHECK(failed.FromPresentToken(502) == 6 && failed.Anchors() == 0);
+    FrameIds zero;
+    CHECK(zero.FromPresentToken(0) == 1);
+    zero.Presented(1);
+    CHECK(tag(zero, 0) == 0);
+    CHECK(zero.FromPresentToken(0) == 0 && zero.Anchors() == 0);
 }
 
 void Sources()
@@ -168,6 +250,98 @@ void Sources()
     CHECK(Claim(record, Source::eStreamline) && record.source == Source::eStreamline);
     CHECK(!Claim(record, Source::eDlss) && record.source == Source::eStreamline);
     CHECK(std::strcmp(SourceName(Source::eStreamline), "streamline") == 0);
+    // An SR-only title can submit Streamline constants and unrelated tags. Its
+    // fallback vectors keep their own scale until an actual Streamline FG input.
+    FrameRecord fallback, constants;
+    fallback.id = constants.id = 42;
+    constants.viewport = 5;
+    constants.motionNormalized = true;
+    constants.motionScaleX = 0.001f;
+    CHECK(Claim(fallback, Source::eScene));
+    fallback.depth = fallback.motion = true;
+    SetStreamlineConstants(fallback, constants);
+    CHECK(fallback.source == Source::eScene && !fallback.motionNormalized && fallback.motionScaleX == 1);
+    CHECK(AcceptsView(&fallback, 5) && Claim(fallback, Source::eStreamline));
+    CHECK(!fallback.depth && !fallback.motion && fallback.id == 42);
+    fallback.viewport = 5;
+    fallback.depth = true;
+    CHECK(!AcceptsView(&fallback, 6));
+    CHECK(Claim(fallback, Source::eStreamline) && fallback.depth && !fallback.motion);
+    constants.viewport = 6;
+    SetStreamlineConstants(fallback, constants);
+    CHECK(!fallback.motionNormalized);
+    constants.viewport = 5;
+    constants.id++;
+    SetStreamlineConstants(fallback, constants);
+    CHECK(!fallback.motionNormalized);
+    constants.id--;
+    SetStreamlineConstants(fallback, constants);
+    CHECK(fallback.motionNormalized && fallback.motionScaleX == constants.motionScaleX && fallback.depth);
+
+    // An early UI tag must not claim a viewport. Only the actual frame's
+    // view can supply it. Withdrawing either layer holds this frame until
+    // that same layer has actually been replaced.
+    CHECK(!AcceptsView(nullptr, UINT32_MAX));
+    CHECK(!OverlayView(nullptr, UINT32_MAX, 6));
+    CHECK(OverlayView(nullptr, 6, 6));
+    CHECK(OverlayView(&fallback, UINT32_MAX, 5));
+    CHECK(!OverlayView(&fallback, UINT32_MAX, 6));
+    CHECK(!OverlayView(&fallback, 6, 5));
+    WithdrawTag(&fallback, 5, SlInput::eHudless);
+    CHECK(OverlaysCurrent(fallback, false));
+    OverlayResult(fallback, 5, SlInput::eHudless, true);
+    CHECK(OverlaysCurrent(fallback, false) && !OverlaysCurrent(fallback, true));
+    WithdrawTag(&fallback, 6, SlInput::eHudless);
+    CHECK(OverlaysCurrent(fallback, false));
+    WithdrawTag(&fallback, 5, SlInput::eHudless);
+    OverlayResult(fallback, 5, SlInput::eUi, true);
+    CHECK(!OverlaysCurrent(fallback, false));
+    OverlayResult(fallback, 5, SlInput::eHudless, true);
+    CHECK(OverlaysCurrent(fallback, false));
+    fallback.motion = true;
+    WithdrawTag(&fallback, 6, SlInput::eMotion);
+    CHECK(fallback.motion);
+    WithdrawTag(&fallback, 5, SlInput::eMotion);
+    CHECK(!fallback.motion && fallback.depth);
+    WithdrawTag(&fallback, 5, SlInput::eDepth);
+    CHECK(!fallback.depth);
+    FrameRecord srOnly;
+    CHECK(Claim(srOnly, Source::eDlss));
+    srOnly.depth = srOnly.motion = true;
+    WithdrawTag(&srOnly, 5, SlInput::eMotion);
+    CHECK(srOnly.depth && srOnly.motion && !OverlayView(&srOnly, UINT32_MAX, 5));
+    OverlayResult(srOnly, 5, SlInput::eUi, true);
+    WithdrawTag(&srOnly, 5, SlInput::eUi);
+    CHECK(!AcceptsView(&srOnly, 6));
+    CHECK(Claim(srOnly, Source::eStreamline) && !OverlaysCurrent(srOnly, false));
+
+    FrameRing<4> mixed;
+    CHECK(Claim(mixed.At(7), Source::eStreamline));
+    CHECK(Claim(mixed.At(8), Source::eDlss));
+    CHECK(!mixed.ViewDrained(7, 999, 1000));
+    CHECK(!mixed.ViewDrained(7, 1999, 1000));
+    CHECK(!mixed.ViewDrained(6, 2000, 1000)); // incomplete first view still in flight
+    CHECK(mixed.ViewDrained(7, 2000, 1000)); // an untagged fallback doesn't own the view
+    mixed.ForgetStreamline();
+    CHECK(!mixed.Find(7) && mixed.Find(8) && mixed.Find(8)->source == Source::eDlss);
+    CHECK(std::strcmp(SourceName(Source::eScene), "scene") == 0);
+    auto& scene = mixed.At(9);
+    CHECK(Claim(scene, Source::eScene));
+    scene.sceneSubmission = 12;
+    mixed.CancelScene(11);
+    CHECK(mixed.Find(9));
+    mixed.CancelScene(12);
+    CHECK(!mixed.Find(9) && mixed.Find(8));
+    auto& replacement = mixed.At(9);
+    CHECK(Claim(replacement, Source::eScene));
+    replacement.sceneSubmission = 13;
+    CHECK(Claim(replacement, Source::eStreamline));
+    mixed.CancelScene(13);
+    CHECK(mixed.Find(9) && mixed.Find(9)->source == Source::eStreamline);
+    CHECK(BlockHudless(true, false, true));
+    CHECK(!BlockHudless(false, false, true));
+    CHECK(!BlockHudless(true, true, true));
+    CHECK(!BlockHudless(true, false, false));
     // Streamline lifecycles: valid only now (or until evaluate) needs the command list XeFG copies on.
     CHECK(StreamlineValidity(0, true) == Validity::eOnlyNow);
     CHECK(StreamlineValidity(0, false) == Validity::eSkip);
@@ -175,10 +349,17 @@ void Sources()
     CHECK(StreamlineValidity(2, true) == Validity::eOnlyNow);
     CHECK(StreamlineValidity(2, false) == Validity::eSkip);
     CHECK(StreamlineValidity(9, true) == Validity::eSkip);
-    // Tag extents: empty = whole resource, clamped inside it.
+    // Only all-zero means the whole resource. Invalid rectangles must
+    // never look like a matching pair after clipping.
     auto area = TagArea(0, 0, 0, 0, 1920, 1080);
     CHECK(area.x == 0 && area.width == 1920 && area.height == 1080);
     area = TagArea(100, 50, 3000, 2000, 1920, 1080);
+    CHECK(!area.width && !area.height);
+    CHECK(!TagArea(0, 0, 1920, 0, 1920, 1080).width);
+    CHECK(!TagArea(1, 0, 0, 0, 1920, 1080).width);
+    CHECK(!TagArea(UINT32_MAX, 0, 2, 1, 1920, 1080).width);
+    CHECK(!TagArea(99, 0, UINT32_MAX, 1, 1920, 1080).width);
+    area = TagArea(100, 50, 1820, 1030, 1920, 1080);
     CHECK(area.x == 100 && area.y == 50 && area.width == 1820 && area.height == 1030);
 }
 
@@ -241,6 +422,12 @@ void Generation()
     CHECK(std::strcmp(WhyNotGenerating(in), "no_inputs") == 0);
     in.depth = in.motion = true;
     CHECK(WhyNotGenerating(in) == nullptr);
+    in.queueReassigned = true;
+    CHECK(std::strcmp(WhyNotGenerating(in), "resize_queues") == 0);
+    in.queueReassigned = false;
+    in.partial = true;
+    CHECK(std::strcmp(WhyNotGenerating(in), "partial_present") == 0);
+    in.partial = false;
     // The game's DLSS-G switch gates XeMFG once the game drives DLSS-G.
     in.dlssgSeen = true;
     CHECK(std::strcmp(WhyNotGenerating(in), "game_frame_generation_off") == 0);
@@ -251,6 +438,110 @@ void Generation()
     in.sizesMatch = true;
     in.fsrFrameGeneration = true;
     CHECK(std::strcmp(WhyNotGenerating(in), "game_fsr_frame_generation") == 0);
+
+    HostAcquisition image;
+    const uint32_t indices[] = {2, 1};
+    CHECK(!image.Release(1, indices) && image.CanTake(2));
+    image.Take(2);
+    CHECK(!image.CanTake(2) && !image.CanTake(1));
+    CHECK(!image.Release(1, nullptr) && !image.Release(2, indices) && !image.Release(1, indices + 1));
+    CHECK(image.acquired == 2 && image.Release(1, indices));
+    CHECK(image.released == 2 && !image.Release(1, indices) && image.CanTake(2) && !image.CanTake(1));
+    image.Take(2);
+    CHECK(image.acquired == 2 && image.released == HostAcquisition::none);
+    BridgeTimeline<unsigned> timeline;
+    CHECK(timeline.WaitBefore(3) == 0 && timeline.Reserve() == 1);
+    timeline.Submitted(3);
+    CHECK(timeline.WaitBefore(3) == 0 && timeline.WaitBefore(4) == 1);
+    CHECK(timeline.Reserve() == 2);  // queue 4 rejected this submission
+    CHECK(timeline.WaitBefore(4) == 1 && timeline.WaitBefore(3) == 0 && timeline.Reserve() == 3);
+    timeline.Submitted(4);
+    CHECK(timeline.WaitBefore(4) == 0 && timeline.WaitBefore(3) == 3);
+
+    CHECK(StandalonePresentMetadata("VK_KHR_present_id"));
+    CHECK(!StandalonePresentMetadata("VK_KHR_present_wait") && !StandalonePresentMetadata("VK_KHR_present_wait2"));
+    CHECK(!StandalonePresentMetadata("VK_KHR_present_id2") && !StandalonePresentMetadata("VK_NV_low_latency2"));
+    CHECK(!StandalonePresentMetadata("VK_GOOGLE_display_timing") && !StandalonePresentMetadata(nullptr));
+    CHECK(ValidPresentId(1, 1, 0, 42) && ValidPresentId(1, 1, 43, 42));
+    CHECK(!ValidPresentId(1, 1, 42, 42) && !ValidPresentId(1, 1, 41, 42));
+    CHECK(!ValidPresentId(0, 1, 0, 42) && !ValidPresentId(2, 1, 43, 42));
+    const uint64_t images[] = {1, 2, 0};
+    CHECK(ValidSwapchainImages(images, 3, 2));
+    CHECK(!ValidSwapchainImages(images, 3, 3) && !ValidSwapchainImages(images, 2, 3));
+    CHECK(!ValidSwapchainImages(images, 3, 0) && !ValidSwapchainImages<uint64_t>(nullptr, 1, 1));
+    CHECK(AfterPresentWait(true, false, 0) == PresentWait::eDelivered);
+    CHECK(AfterPresentWait(false, false, 0) == PresentWait::eTimeout);
+    CHECK(AfterPresentWait(false, false, kPresentationWaitNs) == PresentWait::eTimeout);
+    CHECK(AfterPresentWait(false, false, kPresentationWaitNs + 1) == PresentWait::eRecreate);
+    CHECK(AfterPresentWait(false, false, UINT64_MAX) == PresentWait::eRecreate);
+    CHECK(AfterPresentWait(true, true, UINT64_MAX) == PresentWait::eRecreate);
+    CHECK(AfterPresentWait(true, false, UINT64_MAX) == PresentWait::eDelivered);
+    CHECK(!LatencyWaitMs(0) && LatencyWaitMs(1) == 1 && LatencyWaitMs(1'000'001) == 2);
+    CHECK(LatencyWaitMs(kPresentationWaitNs) == 2000 && LatencyWaitMs(UINT64_MAX) == 2000);
+
+    // A rejected call must not leave generation reported on or suppress the next retry.
+    struct Calls
+    {
+        int count = 0, enable = 0, disable = 0, id = 0;
+        unsigned counts = 0, ons = 0, offs = 0, identifiers = 0;
+        uint32_t interpolated = 0;
+        int xefgSwapChainSetNumInterpolatedFrames(int, uint32_t n) { ++counts; interpolated = n; return count; }
+        int xefgSwapChainSetEnabled(int, uint32_t on) { if (on) { ++ons; return enable; } ++offs; return disable; }
+        int xefgSwapChainSetPresentId(int, uint32_t) { ++identifiers; return id; }
+    } api;
+    GenerationControl state;
+    constexpr int success = 0, invalid = -4;
+    const auto apply = [&](uint32_t frames, bool on, uint32_t id, bool init = false) {
+        return state.Apply(api, 1, frames, on, id, success, invalid, init);
+    };
+    const auto reason = [](const char* actual, const char* expected) { return actual && !std::strcmp(actual, expected); };
+    CHECK(!apply(4, false, 0, true) && state.confirmed && !state.Generating() && state.frames == 4);
+    CHECK(api.counts == 1 && api.interpolated == 3 && api.offs == 1 && !api.identifiers);
+    CHECK(!apply(4, true, 10) && state.Generating() && api.ons == 1 && api.counts == 1);
+    CHECK(!apply(0, false, 11) && !state.Generating() && state.frames == 4 && api.counts == 1);
+    api.enable = -1;
+    CHECK(reason(apply(4, true, 12), "xefg_enable") && !state.Generating() && state.confirmed);
+    api.enable = 0;
+    CHECK(!apply(4, true, 13) && state.Generating() && api.ons == 3);
+    api.id = 4;   // a warning still leaves the pairing unconfirmed
+    CHECK(reason(apply(4, true, 14), "xefg_present_id") && !state.Generating());
+    api.id = 0;
+    CHECK(reason(apply(4, true, 0), "xefg_present_id") && !state.Generating());
+    CHECK(!apply(4, true, 15) && state.Generating());
+    api.count = invalid;
+    CHECK(reason(apply(6, true, 16), "xefg_frame_count") && state.frames == 4 && !state.Generating());
+    CHECK(reason(apply(6, true, 17), "xefg_frame_count") && api.counts == 2);
+    CHECK(!apply(4, true, 18) && state.Generating() && api.counts == 2);
+    api.count = -1;
+    CHECK(reason(apply(3, true, 19), "xefg_reinitialize") && !state.Generating() && state.restart);
+    api.count = 0;
+    CHECK(reason(apply(4, true, 20), "xefg_reinitialize") && !state.Generating() && api.counts == 3);
+    state = {};
+    CHECK(!apply(2, false, 0, true) && !apply(2, true, 1));
+    api.disable = -1;
+    CHECK(reason(apply(0, false, 2), "xefg_disable") && !state.confirmed && !state.Generating());
+    api.disable = 0;
+    CHECK(reason(apply(2, true, 3), "xefg_reinitialize") && state.confirmed && !state.enabled);
+    state = {};
+    api.count = invalid;
+    CHECK(reason(apply(6, false, 0, true), "xefg_frame_count") && !state.frames && !state.Generating());
+    CHECK(state.confirmed && !state.enabled && !state.restart);
+    // The failed creation left an Off acknowledgement. Retrying with a valid count must
+    // confirm Off again before the host can publish the chain, without submitting an ID.
+    const unsigned offs = api.offs, ids = api.identifiers;
+    api.count = 0;
+    api.disable = -1;
+    CHECK(reason(apply(2, false, 0, true), "xefg_disable") && !state.confirmed);
+    CHECK(api.offs == offs + 1 && api.identifiers == ids && state.restart && !state.Generating());
+    api.disable = 0;
+    CHECK(reason(apply(2, false, 0, true), "xefg_reinitialize") && state.restart && !state.Generating());
+    state = {};
+    CHECK(!apply(2, false, 0, true));
+    CHECK(api.offs == offs + 3 && api.identifiers == ids && state.confirmed && !state.enabled);
+    CHECK(!apply(0, false, 2) && api.offs == offs + 3 && api.identifiers == ids + 1);
+    CHECK(reason(apply(0, true, 3), "xefg_frame_count") && !state.Generating());
+    CHECK(!apply(2, true, 4) && state.Generating());
+    CHECK(state.Stop(api, 1, success) && !state.Generating());
 }
 
 void Rates()
@@ -504,6 +795,60 @@ void Modules()
 void Provider()
 {
     using namespace ngx_provider;
+    constexpr ProviderAdapter prepared{0x100000007ULL, 1};
+    CHECK(prepared.Accepts(prepared, true));
+    CHECK(!prepared.Accepts(prepared, false));
+    CHECK(!prepared.Accepts({7, 1}, true));
+    CHECK(!prepared.Accepts({0x100000008ULL, 1}, true));
+    CHECK(!prepared.Accepts({prepared.luid, 0}, true));
+    CHECK(!prepared.Accepts({prepared.luid, 2}, true));
+    constexpr ProviderAdapter unknown{0, 1}, linked{prepared.luid, 2};
+    CHECK(!unknown.Accepts(unknown, true));
+    CHECK(!linked.Accepts(prepared, true));
+    // Only the verified, single-node OptiScaler recording route may use portable XeFG on Intel.
+    CHECK(RecordedIntel(true, true, true, 1, 0x8086, 0xe20b));
+    CHECK(!RecordedIntel(false, true, true, 1, 0x8086, 0xe20b));
+    CHECK(!RecordedIntel(true, false, true, 1, 0x8086, 0xe20b));
+    CHECK(!RecordedIntel(true, true, false, 1, 0x8086, 0xe20b));
+    CHECK(!RecordedIntel(true, true, true, 3, 0x8086, 0xe20b));
+    CHECK(!RecordedIntel(true, true, true, 1, 0x10de, 0xe20b));
+    CHECK(!RecordedIntel(true, true, true, 1, 0x8086, 0));
+    CHECK(!RecordedIntel(true, true, true, 1, 0x8086, 0xffff));
+    CHECK(SameIntelRecording(7, 100, 7, 100, true, true, true, true, true));
+    CHECK(!SameIntelRecording(7, 100, 8, 100, true, true, true, true, true));
+    CHECK(!SameIntelRecording(7, 100, 7, 101, true, true, true, true, true));
+    CHECK(!SameIntelRecording(7, 0, 7, 0, true, true, true, true, true));
+    for (unsigned bit = 1; bit < 32; bit <<= 1)
+        CHECK(!SameIntelRecording(7, 100, 7, 100, bit != 1, bit != 2, bit != 4, bit != 8, bit != 16));
+    CHECK(RuntimeReason("runtime_exports_missing") == "runtime_exports_missing");
+    CHECK(RuntimeReason("exception") == "runtime_exception");
+    CHECK(PreferDxil(L"milesMORALES.exe", 0x10de, 0x2208, false));
+    CHECK(!PreferDxil(L"MilesMorales.exe", 0x10de, 0x2208, true));
+    CHECK(!PreferDxil(L"MilesMorales.exe", 0x1002, 0x2208, false));
+    CHECK(!PreferDxil(L"MilesMorales.exe", 0x10de, 0x2b80, false));
+    CHECK(!PreferDxil(L"MilesMorales.exe.bak", 0x10de, 0x2208, false));
+    CHECK(!PreferDxil(L"Spider-Man2.exe", 0x10de, 0x2208, false));
+    CHECK(RuntimeReason("") == "runtime_not_ready");
+    ExportProbe granted, denied;
+    CHECK(!granted.Take() && !denied.Take());
+    granted.Record(nullptr);
+    denied.Record("xefg_build_not_profiled");
+    denied.Record("later");
+    const char* empty = granted.Take();
+    const char* first = denied.Take();
+    CHECK(empty && !*empty && first && std::string_view(first) == "xefg_build_not_profiled");
+    granted.Record(nullptr);
+    CHECK(!granted.Take() && !denied.Take());
+    ExportProbe bounded;
+    bounded.Record(std::string(200, 'x').c_str());
+    const char* truncated = bounded.Take();
+    CHECK(truncated && std::string_view(truncated) == std::string(95, 'x'));
+    RefusalLog refused;
+    CHECK(refused.Record("runtime_exports_missing"));
+    for (unsigned i = 2; i < 600; ++i) CHECK(!refused.Record("runtime_exports_missing"));
+    CHECK(refused.Record("runtime_exports_missing") && refused.calls == 600);
+    CHECK(refused.Record("second_device"));
+    CHECK(!refused.Record("second_device"));
     // Batches: index 1 starts one, the following indices continue it; a repeated or earlier index, a new count, or
     // no batch yet starts one. A skipped index still continues the batch.
     CHECK(NewBatch(1, 0, 3, 0, 0));
@@ -593,6 +938,49 @@ void Provider()
     CHECK(!SameColorGroup(DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN));
     CHECK(IsDepthStencilFormat(DXGI_FORMAT_D32_FLOAT) && IsDepthStencilFormat(DXGI_FORMAT_D24_UNORM_S8_UINT));
     CHECK(!IsDepthStencilFormat(DXGI_FORMAT_R32_TYPELESS) && !IsDepthStencilFormat(DXGI_FORMAT_R32_FLOAT));
+    // The Vulkan provider can see HUD-less/UI disappear, then return at the same format but a different size.
+    // Copies and XeFG's description must both cover the display. UI and color can have different formats.
+    {
+        int ids[5]{};
+        const ColorImage back{&ids[0], 2560, 1440, DXGI_FORMAT_R10G10B10A2_UNORM};
+        const ColorImage out{&ids[1], 2560, 1440, back.format};
+        const ColorImage real{&ids[2], 2560, 1440, back.format};
+        const ColorImage ui{&ids[3], 2560, 1440, DXGI_FORMAT_R8G8B8A8_UNORM};
+        const ColorImage undersizedImage{&ids[4], 1280, 720, back.format};
+        const ColorImage absent{};
+        CHECK(DisplaySized(ui, back.width, back.height));
+        CHECK(!DisplaySized(absent, back.width, back.height));
+        CHECK(!DisplaySized(undersizedImage, back.width, back.height));
+        CHECK(!DisplaySized(out, undersizedImage.width, undersizedImage.height));
+        CHECK(!DisplaySized(out, back.width, back.height + 1));
+        CHECK(!DisplaySized({&ids[1], 2560, 1440, DXGI_FORMAT_UNKNOWN}, back.width, back.height));
+        CHECK(FullColorCopy(ui, 2560, 1440, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+        CHECK(!FullColorCopy(ui, back.width, back.height, back.format));
+        CHECK(ValidOutputs(back, out, &real, true));
+        CHECK(ValidOutputs(back, out, &back, true));
+        CHECK(ValidOutputs(back, out, nullptr, true));
+        CHECK(!ValidOutputs(back, back, &real, true));
+        CHECK(!ValidOutputs(back, out, &out, true));
+        CHECK(!ValidOutputs(back, out, &absent, true));
+        CHECK(!ValidOutputs(back, undersizedImage, &real, true));
+        CHECK(!ValidOutputs(back, out, &undersizedImage, true));
+        CHECK(!ValidOutputs(back, ui, nullptr, true));
+        // Interpolation paused. An in-place back buffer is already real, but stale or incomplete targets must fail.
+        CHECK(ValidOutputs(back, back, &back, false));
+        CHECK(ValidOutputs(back, out, &out, false));
+        CHECK(ValidOutputs(back, out, &real, false));
+        CHECK(!ValidOutputs(absent, out, nullptr, false));
+        CHECK(!ValidOutputs(back, absent, nullptr, false));
+        CHECK(!ValidOutputs(back, undersizedImage, nullptr, false));
+        CHECK(!ValidOutputs(back, ui, nullptr, false));
+        CHECK(!ValidOutputs(back, out, &ui, false));
+        CHECK(FirstImageSlice(0, 1, 0, 1) && FirstImageSlice(0, UINT32_MAX, 0, UINT32_MAX));
+        CHECK(!FirstImageSlice(1, 1, 0, 1) && !FirstImageSlice(0, 1, 1, 1));
+        CHECK(!FirstImageSlice(0, 0, 0, 1) && !FirstImageSlice(0, 1, 0, 2));
+        CHECK(ValidOutputIndex(1, 1) && ValidOutputIndex(5, 5));
+        CHECK(!ValidOutputIndex(0, 1) && !ValidOutputIndex(1, 0));
+        CHECK(!ValidOutputIndex(3, 2) && !ValidOutputIndex(6, 6) && !ValidOutputIndex(1, UINT32_MAX));
+    }
     // The network on this route: the ini's XeFGModel first, then the control file's 2x, else the XMX port on every GPU.
     CHECK(ProviderUsesPort(1, false) && ProviderUsesPort(1, true));
     CHECK(!ProviderUsesPort(2, false) && !ProviderUsesPort(0, true));
@@ -678,6 +1066,36 @@ void GeneratorSwap()
         { RouteInputs in = translated; in.dlssgDriven = false; in.undrivenEvaluations = kUndrivenEvaluations; CHECK(!BehindStreamline(in)); }
     }
     CHECK(GeneratorRoute(true, false) && GeneratorRoute(false, true) && GeneratorRoute(true, true) && !GeneratorRoute(false, false));
+    // xemfgcold.1: before any device selected the GPU family, NVAPI's inventory stands in for the scene feed's seat:
+    // one RTX 40 or RTX 50, and nothing else.
+    CHECK(EarlyNativeProgram(true, 1, kAdaArchitecture) && EarlyNativeProgram(true, 1, kBlackwellArchitecture));
+    CHECK(kAdaArchitecture == 0x190 && kBlackwellArchitecture == 0x1B0);
+    CHECK(!EarlyNativeProgram(false, 1, kAdaArchitecture));   // NVAPI not asked, or no answer
+    CHECK(!EarlyNativeProgram(true, 0, 0));                    // no NVIDIA GPU
+    CHECK(!EarlyNativeProgram(true, 2, kAdaArchitecture));    // two GPUs: which renders is the device's to say
+    CHECK(!EarlyNativeProgram(true, 1, 0x170) && !EarlyNativeProgram(true, 1, 0x160));   // RTX 30/20: translated program
+    CHECK(!EarlyNativeProgram(true, 1, 0x1C0));                // a later GPU: its device decides
+    // xemfgcold.1: what NGX's capability parameters say about the DLSS-G plug-in's startup maximum.
+    {
+        using namespace ngx_capability_policy;
+        constexpr int32_t ok = 1, fail = static_cast<int32_t>(0xBAD00000u), missing = static_cast<int32_t>(0xBAD00007u);
+        CHECK(Succeeded(ok) && Succeeded(0) && !Succeeded(fail) && !Succeeded(missing)
+            && !Succeeded(static_cast<int32_t>(0xBADFFFFFu)) && Succeeded(static_cast<int32_t>(0xBAE00000u)));
+        CHECK(Classify(false, true, ok, 1, ok) == Verdict::eUnread);
+        CHECK(Classify(true, false, ok, 1, ok) == Verdict::eUnreadable);
+        CHECK(Classify(true, true, ok, 1, ok) == Verdict::ePublished);       // RTX 40: 1, lifted to 5 by the wrapper patch
+        CHECK(Classify(true, true, ok, 5, ok) == Verdict::ePublished);       // RTX 50
+        CHECK(Classify(true, true, ok, 0, ok) == Verdict::eZero);
+        CHECK(Classify(true, true, fail, 0, ok) == Verdict::eDeviceUnknown); // model written, maximum not: unknown device
+        CHECK(Classify(true, true, fail, 0, fail) == Verdict::eNoProviderFields);
+        CHECK(!LeavesPluginAtOne(Verdict::ePublished) && !LeavesPluginAtOne(Verdict::eUnread));
+        CHECK(LeavesPluginAtOne(Verdict::eZero) && LeavesPluginAtOne(Verdict::eDeviceUnknown)
+            && LeavesPluginAtOne(Verdict::eNoProviderFields) && LeavesPluginAtOne(Verdict::eUnreadable));
+        CHECK(std::strcmp(VerdictName(Verdict::eDeviceUnknown), "device_unknown_to_provider") == 0);
+        // The count sent never exceeds what the plug-in accepts; an unknown maximum (0) leaves it as asked.
+        CHECK(WithinPluginMaximum(5, 1) == 1 && WithinPluginMaximum(5, 5) == 5 && WithinPluginMaximum(3, 5) == 3);
+        CHECK(WithinPluginMaximum(5, 0) == 5 && WithinPluginMaximum(1, 1) == 1 && WithinPluginMaximum(0, 1) == 0);
+    }
     // What admits RTX 30/20's translated program: its startup complete, and a wrapper ring that holds 6x.
     {
         TranslatedProgram program;
@@ -746,11 +1164,35 @@ void GeneratorSwap()
     // Two features, one of each generator: wrong for either position of the switch.
     { SwapInputs in = on; in.liveTotal = 2; in.liveXefg = 1; CHECK(WrongGenerator(in)); in.wantedXefg = false; CHECK(WrongGenerator(in)); }
 
+    // A count-only edit while following the game (S.T.A.L.K.E.R. 2), without a new native multiplier.
+    {
+        SwapInputs live{};
+        live.wantedXefg = live.gameWantsOn = true;
+        live.liveTotal = live.liveXefg = 1;
+        const auto presented = [](uint32_t saved) {
+            const uint32_t frames = RequestedFrames(saved, true, 5);
+            return XemfgOff(frames) ? 1u : GeneratedFrames(frames, 5, 1) + 1;
+        };
+        CHECK(presented(0) == 2 && presented(3) == 3 && Recount(live, presented(0), presented(3)));
+        CHECK(!Recount(live, 3, presented(3)) && !Recount(live, 0, presented(3)));
+        CHECK(Recount(live, 3, presented(1)) && presented(1) == 1);
+        CHECK(RequestedFrames(0, false, 4) == 4 && RequestedFrames(0, false, 1) == 2);
+        CHECK(RequestedFrames(9, false, 2) == 6 && RequestedFrames(1, false, 2) == 1);
+        { auto in = live; in.liveTotal = in.liveXefg = 0; CHECK(Recount(in, 1, presented(6))); }
+        { auto in = live; in.liveTotal = 2; CHECK(!Recount(in, 2, 3)); }
+        { auto in = live; in.liveTotal = in.liveXefg = 2; CHECK(!Recount(in, 2, 3)); }
+        { auto in = live; in.createsInFlight = true; CHECK(!Recount(in, 2, 3)); }
+        { auto in = live; in.exact = false; CHECK(!Recount(in, 2, 3)); }
+        { auto in = live; in.gameWantsOn = false; CHECK(!Recount(in, 2, 3)); }
+        { auto in = live; in.wantedXefg = false; CHECK(!Recount(in, 2, 3)); }
+    }
     // The menu's XeMFG frame count as DLSS-G's count of generated frames.
     CHECK(GeneratedFrames(6, 5, 1) == 5 && GeneratedFrames(4, 5, 1) == 3 && GeneratedFrames(2, 5, 3) == 1);
     CHECK(GeneratedFrames(6, 3, 1) == 3);                                    // within what the wrapper takes
     CHECK(GeneratedFrames(6, 0, 2) == 2 && GeneratedFrames(6, 0, 0) == 1);   // a wrapper left as it was: the game's count
     CHECK(GeneratedFrames(1, 5, 4) == 1 && GeneratedFrames(0, 5, 4) == 1);
+    // fgoff.1: the menu's Off is the count 1; 0 (no count saved) and 2-6 are not Off.
+    CHECK(XemfgOff(1) && !XemfgOff(0) && !XemfgOff(2) && !XemfgOff(6));
 }
 
 // pluginprov.2: Chromium-family helpers (host_process_policy.h) get proxy forwarding only.
@@ -778,11 +1220,108 @@ void ChromiumHelper()
     CHECK(!HasChromiumHelperSwitch(L"game.exe --TYPE=renderer"));
 }
 
+// Only successful observations on one live and enabled context count as host activity.
+void HostActivity()
+{
+    using namespace xess_host;
+    Monitor host;
+    const Sample six{true, true, 6, 0}, four{true, true, 4, 0};
+    const auto observe = [&](Operation op, uint32_t argument, int32_t result, Sample sample, uint64_t now) {
+        const auto ticket = host.Begin(op, argument);
+        return host.Complete(ticket, argument, result, sample, now);
+    };
+    CHECK(!observe(Operation::eStatus, 0, 0, six, 1)); // a probe cannot show as active
+    CHECK(host.FinishInit(7, host.BeginInit(7), 0) && host.Read().phase == Phase::eIdle);
+    CHECK(observe(Operation::eEnable, 1, 0, {}, 10) && host.Read().phase == Phase::eEnabled);
+    CHECK(!observe(Operation::eStatus, 0, 0, six, 15)); // no accepted ID
+    CHECK(observe(Operation::ePresentId, 0, 0, {}, 20)); // zero is also a valid ID
+    CHECK(observe(Operation::eStatus, 0, 0, six, 30) && host.Read().At(31) == Phase::eActive);
+    CHECK(observe(Operation::eStatus, 0, 0, six, 2021) && host.Read().At(2021) == Phase::eStale);
+    CHECK(host.Read().At(19) == Phase::eStale);
+    CHECK(observe(Operation::ePresentId, 1, 0, {}, 2120));
+    CHECK(observe(Operation::eStatus, 0, 0, four, 2130) && host.Read().At(2140) == Phase::eActive);
+
+    // Round trip the real flat fields. A port and a hook alone (older status) are not activity.
+    const auto parse = [](std::string fields) {
+        const auto key = [](const std::string& text, const char* name) {
+            const auto token = std::string("\"") + name + "\":";
+            const auto pos = text.find(token);
+            return pos == std::string::npos ? pos : pos + token.size();
+        };
+        const std::string json = "{\"xessAvailable\":true,\"optiScalerDetected\":true,\"xessModelActive\":1" + fields + "}";
+        CHECK(ui_status_json::CompleteObject(json));
+        return xess_ui::Read(json,
+            [&](const std::string& text, const char* name, BOOL& value) {
+                const auto pos = key(text, name);
+                if (pos == std::string::npos) return false;
+                value = text.compare(pos, 4, "true") == 0;
+                return true;
+            },
+            [&](const std::string& text, const char* name, auto& value) {
+                const auto pos = key(text, name);
+                if (pos != std::string::npos) std::from_chars(text.data()+pos, text.data()+text.size(), value);
+            }, [](const auto&, const char*, auto&) {});
+    };
+    CHECK(xess_ui::HostPhase(parse(""), 2131) == Phase::eUnknown);
+    auto view = parse(StatusFields(host.Read(), host.Read().At(2130)));
+    CHECK(view.hostFrames == 4 && xess_ui::HostPhase(view, 2131) == Phase::eActive);
+    CHECK(xess_ui::HostPhase(view, 4121) == Phase::eStale && !xess_ui::AppliedKnown(view));
+    view.hostProviderEnabled = FALSE;
+    CHECK(xess_ui::HostPhase(view, 2131) == Phase::eUnknown);
+    const auto stale = host.Begin(Operation::eStatus, 0);
+    CHECK(observe(Operation::eEnable, 0, 0, {}, 2132));
+    CHECK(!host.Complete(stale, 0, 0, six, 2133) && host.Read().phase == Phase::eDisabled && !host.Read().last.available);
+    CHECK(observe(Operation::eEnable, 1, -2, {}, 2134) && !host.Read().enabled);
+    CHECK(observe(Operation::eEnable, 1, 0, {}, 2135));
+    CHECK(observe(Operation::ePresentId, 2, -1, {}, 2136) && host.Read().phase == Phase::eFailed);
+    CHECK(observe(Operation::ePresentId, 3, 0, {}, 2137));
+    CHECK(observe(Operation::eStatus, 0, -5, six, 2138) && !host.Read().last.available);
+    CHECK(observe(Operation::eStatus, 0, 0, {true, true, 1, 0}, 2139) && host.Read().phase == Phase::eNoFrames);
+    CHECK(observe(Operation::eStatus, 0, 0, {true, true, 4, -3}, 2140) && host.Read().phase == Phase::eFailed);
+    const auto late = host.Begin(Operation::eStatus, 0);
+    CHECK(host.FinishInit(7, host.BeginInit(7), -1) && !host.Complete(late, 0, 0, six, 2200));
+    CHECK(!host.Read().enabled && host.Read().phase == Phase::eFailed);
+    const auto pending = host.BeginInit(7);
+    const auto current = host.BeginInit(7);
+    CHECK(!host.FinishInit(7, pending, 0) && host.FinishInit(7, current, 0));
+    const auto old = host.Begin(Operation::eEnable, 1);
+    host.Retire(7);
+    host.DestroyFailed(-4);
+    CHECK(host.Read().phase == Phase::eUncertain && !host.Complete(old, 1, 0, {}, 2220));
+    CHECK(host.BeginInit(7) == 0);
+    host = {};
+    CHECK(host.FinishInit(8, host.BeginInit(8), 0) && !host.Complete(old, 1, 0, {}, 2250));
+    CHECK(observe(Operation::eEnable, 1, 0, {}, 2260));
+    CHECK(observe(Operation::ePresentId, 3, 0, {}, 2261));
+    CHECK(observe(Operation::eStatus, 0, 0, four, 2262) && host.Read().phase == Phase::eActive);
+    Activity selected;
+    AddCandidate(selected, {});
+    AddCandidate(selected, host.Read());
+    CHECK(selected.generation == 8 && selected.phase == Phase::eActive);
+    AddCandidate(selected, {9, 1, 0, Phase::eIdle});
+    CHECK(selected.phase == Phase::eAmbiguous && !selected.enabled);
+}
+
 // hostport.1: OptiScaler's own XeFG publishes the port, also after the game's own XeFG probe came and went.
 void HostPort()
 {
     using xess_host_port::MayPublishHostPort;
     using xess_host_port::PortState;
+    xess_host_port::IntelRecording owner, unknown;
+    CHECK(owner.BeginPublic() && owner.BeginPublic());
+    CHECK(!owner.Claim(false, false, false, false));
+    owner.FinishPublic(false);
+    CHECK(!owner.Claim(false, false, false, false));
+    owner.FinishPublic(false);
+    CHECK(!owner.Claim(true, false, false, false));
+    CHECK(!owner.Claim(false, true, false, false));
+    CHECK(!owner.Claim(false, false, true, false));
+    CHECK(!owner.Claim(false, false, false, true));
+    CHECK(!owner.Claimed() && owner.Claim(false, false, false, false));
+    CHECK(owner.Claimed() && !owner.BeginPublic() && !owner.Claim(false, false, false, false));
+    CHECK(unknown.BeginPublic());
+    unknown.FinishPublic(true);
+    CHECK(!unknown.Claim(false, false, false, false));
     // Nothing published yet: OptiScaler's context comes first.
     CHECK(MayPublishHostPort(PortState{}));
     // Dying Light: The Beast: the game probed XeFG (create, properties, destroy) first. Its port was restored with the
@@ -865,8 +1404,10 @@ int main(int argc, char** argv)
     if (which == "provider" || which == "all") Provider();
     if (which == "genswap" || which == "all") GeneratorSwap();
     if (which == "livemove" || which == "all") LiveMove();
+    if (which == "presentfailures" || which == "all") PresentFailuresByChain();
     if (which == "chromium" || which == "all") ChromiumHelper();
     if (which == "hostport" || which == "all") HostPort();
+    if (which == "hostactivity" || which == "all") HostActivity();
     std::printf("%s: %d checks, %d failures\n", which.c_str(), gChecks, gFailures);
     return gFailures ? 1 : 0;
 }

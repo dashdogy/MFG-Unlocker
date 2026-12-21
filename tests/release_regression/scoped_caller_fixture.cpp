@@ -2,6 +2,7 @@
 #include "caller_scoped_import.h"
 #include "overlay_slots.h"
 #include <dxgi1_6.h>
+#include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <cwchar>
@@ -95,3 +96,55 @@ extern "C" __declspec(dllexport) BOOL WINAPI InstallParentOverlay(IDXGIObject* o
         && MH_EnableHook(target)==MH_OK;
 }
 extern "C" __declspec(dllexport) unsigned WINAPI ParentOverlayCalls(){return parentCalls.load();}
+
+// noslfactory.2: an overlay that hooks dxgi's factory entries after the candidate, as the Steam overlay does when the
+// game starts Steam. Each hook counts and calls the original directly (one frame, never a tail jump). followJumps
+// models Steam's detour engine (gameoverlayrenderer64 FUN_180080650): it follows the jumps already at the entry and
+// detours the first code past them, which is the candidate's relay. Without it the entry itself is patched, as a
+// MinHook-style overlay does.
+namespace {
+std::atomic<void*> lateOriginals[3]{};
+std::atomic<unsigned> lateCalls[3]{};
+HRESULT WINAPI Late0(REFIID iid,void** out){
+    ++lateCalls[0];
+    HRESULT volatile result=reinterpret_cast<HRESULT(WINAPI*)(REFIID,void**)>(lateOriginals[0].load())(iid,out);
+    return result;
+}
+HRESULT WINAPI Late1(REFIID iid,void** out){
+    ++lateCalls[1];
+    HRESULT volatile result=reinterpret_cast<HRESULT(WINAPI*)(REFIID,void**)>(lateOriginals[1].load())(iid,out);
+    return result;
+}
+HRESULT WINAPI Late2(UINT flags,REFIID iid,void** out){
+    ++lateCalls[2];
+    HRESULT volatile result=reinterpret_cast<HRESULT(WINAPI*)(UINT,REFIID,void**)>(lateOriginals[2].load())(flags,iid,out);
+    return result;
+}
+const unsigned char* PastJumps(const unsigned char* at) {
+    for(unsigned hop=0;hop<8&&at;++hop){
+        const unsigned char* next=nullptr;
+        if(at[0]==0xEB)next=at+2+static_cast<int8_t>(at[1]);
+        else if(at[0]==0xE9){int32_t d=0;memcpy(&d,at+1,4);next=at+5+d;}
+        else if(at[0]==0xFF&&at[1]==0x25){int32_t d=0;memcpy(&d,at+2,4);memcpy(&next,at+6+d,sizeof(next));}
+        else return at;
+        at=next;
+    }
+    return nullptr;
+}
+}
+extern "C" __declspec(dllexport) BOOL WINAPI LateFactoryHooksInstall(BOOL followJumps) {
+    const auto initialized=MH_Initialize();if(initialized!=MH_OK&&initialized!=MH_ERROR_ALREADY_INITIALIZED)return FALSE;
+    const HMODULE dxgi=GetModuleHandleW(L"dxgi.dll");
+    if(!dxgi)return FALSE;
+    void* hooks[]{reinterpret_cast<void*>(&Late0),reinterpret_cast<void*>(&Late1),reinterpret_cast<void*>(&Late2)};
+    for(unsigned i=0;i<3;++i){
+        const auto* entry=reinterpret_cast<const unsigned char*>(GetProcAddress(dxgi,factoryNames[i]));
+        auto* target=const_cast<unsigned char*>(followJumps?PastJumps(entry):entry);
+        void* trampoline=nullptr;
+        if(!target||MH_CreateHook(target,hooks[i],&trampoline)!=MH_OK)return FALSE;
+        lateOriginals[i].store(trampoline,std::memory_order_release);
+        if(MH_EnableHook(target)!=MH_OK)return FALSE;
+    }
+    return TRUE;
+}
+extern "C" __declspec(dllexport) unsigned WINAPI LateFactoryCount(unsigned api){return api<3?lateCalls[api].load():0;}

@@ -89,8 +89,8 @@ int wmain()
         "main-executable GetProcAddress import left to the loader");
 
     // Keep the process alive through the patch worker's startup pass on this
-    // layout; it publishes the status file beside the module afterwards.
-    const auto statusPath = proxyPath.parent_path() / L"RTXMFG-Universal.status.json";
+    // layout; it publishes the status file in MFG-Unlocker beside the module afterwards.
+    const auto statusPath = proxyPath.parent_path() / L"MFG-Unlocker" / L"RTXMFG-Universal.status.json";
     const std::string key = "\"mainResolverDiscoveryInstalled\":";
     std::string statusText;
     for (int attempt = 0; attempt < 150 && statusText.find(key) == std::string::npos; ++attempt)

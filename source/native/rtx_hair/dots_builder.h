@@ -9,6 +9,7 @@
 // addresses; nothing else of the game is touched except the compute bindings, which the
 // caller restores through `restore`.
 #include "nvapi_lss.h"
+#include "vertex_lifetime.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -40,7 +41,7 @@ struct BuilderStats
 {
     uint64_t prebuilds{}, builds{}, updates{}, geometries{}, primitives{}, invalidGeometries{}, failures{};
     uint64_t inactiveBuilds{}, skippedUpdates{}, evictions{}, rebuilds{};
-    uint64_t poolBuffers{}, poolBytes{};
+    uint64_t poolBuffers{}, poolBytes{}, retiredBuffers{}, retiredBytes{}, peakBytes{}, releases{}, growths{};
 };
 
 class DotsBuilder
@@ -55,7 +56,8 @@ public:
     // on `list`; it runs once after the converter dispatches, before the triangle build.
     // `recordedHair` receives whether the build successfully recorded a nonempty hair conversion.
     nvapi::Status Build(ID3D12GraphicsCommandList4* list, const nvapi::BuildParams& params,
-        const std::function<void(ID3D12GraphicsCommandList4*)>& restore, bool* recordedHair = nullptr);
+        const std::function<void(ID3D12GraphicsCommandList4*)>& restore, bool* recordedHair = nullptr,
+        const VertexUse& recording = {});
     // Without the converter, for a list whose compute bindings cannot be restored: a new
     // BLAS is built from inactive (NaN) triangles, valid and never hit; an update leaves
     // the BLAS as it is. Updates of a BLAS built this way are skipped until its next full
@@ -67,6 +69,8 @@ public:
     // full build (so the game sized it for one) becomes a full build in place, at most one
     // per `spacingMs` (witcher_dots's policy: 300, 200k segments, 250 ms).
     void SetRebuildPolicy(uint32_t refits, uint32_t maxPrimitives, uint64_t spacingMs);
+    // Called by the backend worker whether or not the game is still building hair.
+    void Collect(uint64_t now);
     BuilderStats Stats() const;
     std::string LastError() const;
 
@@ -74,6 +78,7 @@ private:
     struct Pool
     {
         Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+        VertexUses uses;
         uint64_t bytes{}, lastUse{};
         uint32_t refits{};                              // updates since its last full build
         D3D12_GPU_VIRTUAL_ADDRESS fullScratch{};        // the scratch its last full build used
@@ -81,8 +86,10 @@ private:
     struct Retired
     {
         Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
-        uint64_t tick{};
+        VertexUses uses;
+        uint64_t bytes{};
     };
+    void Retire(Pool& pool, bool growth);
     // The inputs with every LSS geometry replaced by DOTS triangles at `vertices` (+ its
     // offset); `layouts` receives the LSS geometries in order.
     bool Translate(const nvapi::BuildInputsEx& inputs, D3D12_GPU_VIRTUAL_ADDRESS vertices, std::vector<nvapi::GeometryDescEx>& geometries,
@@ -97,11 +104,12 @@ private:
     nvapi::BuildFn build_{};
     mutable std::mutex lock_;
     std::map<D3D12_GPU_VIRTUAL_ADDRESS, Pool> pools_; // converted vertices per destination BLAS
+    VertexMemory memory_{};
     std::vector<Retired> retired_;                    // outgrown or idle buffers, released once no build can still read them
     std::set<D3D12_GPU_VIRTUAL_ADDRESS> inactiveBlas_; // destinations whose last full build was BuildInactive
     std::string lastError_;
     std::atomic<uint64_t> prebuilds_{}, builds_{}, updates_{}, geometries_{}, primitives_{}, invalid_{}, failures_{};
-    std::atomic<uint64_t> inactiveBuilds_{}, skippedUpdates_{}, evictions_{}, rebuilds_{};
+    std::atomic<uint64_t> inactiveBuilds_{}, skippedUpdates_{}, rebuilds_{};
     uint32_t rebuildRefits_{300}, rebuildMaxPrimitives_{200000};
     uint64_t rebuildSpacingMs_{250}, lastRebuild_{};
 };

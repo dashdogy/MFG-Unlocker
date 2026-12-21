@@ -110,7 +110,7 @@ MfgSingleModuleStatus Query(HMODULE module)
 }
 
 // Same identity as run.py's runtime_log(): FNV-1a 64 of the lower-cased
-// executable path in UTF-16.
+// executable path in UTF-16, in MFG-Unlocker beside the executable.
 std::filesystem::path RuntimeLog()
 {
     wchar_t path[MAX_PATH]{};
@@ -130,7 +130,7 @@ std::filesystem::path RuntimeLog()
     }
     wchar_t name[128]{};
     swprintf_s(name, L"RTXMFG-%s-%016llX.log", stem.c_str(), static_cast<unsigned long long>(identity));
-    return std::filesystem::path(path).parent_path() / name;
+    return std::filesystem::path(path).parent_path() / L"MFG-Unlocker" / name;
 }
 
 // A factory requested through this executable's GetProcAddress reaches
@@ -873,13 +873,21 @@ int wmain(int argc, wchar_t** argv)
             Check(calls > 0 && bad == 0, "tab draws through OptiScaler's widget functions, inside the draw, Disabled closed");
             Check(text.find("Frame generation is set in OptiScaler's menu.") != std::string::npos,
                 "tab names OptiScaler's menu as the frame-generation owner");
-            // No DLSS feature runs in the harness.
-            Check(text.find("Waiting for DLSS") != std::string::npos, "tab reads the backend status (waiting for DLSS)");
-            // GitHub issue 122: the log toggle on its own Diagnostics card, last in the tab, also while waiting for DLSS.
+            const auto feed = text.find("Scene feed\n");
+            const auto quality = text.find("DLSS quality##scenefeed_opti_quality\n");
+            Check(feed != std::string::npos && quality != std::string::npos && feed < quality,
+                "the scene feed offers quality before the first DLSS call");
+            // This host offers the tab but no FG input. The independent choice
+            // must work before the first attachment, with a useful explanation.
+            const auto independent = text.find("Upscaling only (restart required)");
+            const auto guidance = text.find("For upscaling without frame generation, enable Upscaling only and restart.");
+            Check(feed < independent && independent < quality && guidance != std::string::npos
+                && text.find("Waiting for DLSS") == std::string::npos, "stock tab offers independent SR before attachment");
+            // GitHub issue 122: the log toggle remains last, on its own Diagnostics card.
             const size_t diagnostics = text.rfind("Diagnostics\nWrite log file##runtimelog\nWrites the MFG Unlocker log");
-            Check(diagnostics != std::string::npos && diagnostics > text.find("Waiting for DLSS"),
+            Check(diagnostics != std::string::npos && diagnostics > guidance,
                 "tab offers Write log file under Diagnostics, after the features");
-            if (bad || text.find("Waiting for DLSS") == std::string::npos || diagnostics == std::string::npos)
+            if (bad || independent == std::string::npos || guidance == std::string::npos || diagnostics == std::string::npos)
                 std::printf("tab drew %d calls, %d bad:\n%s", calls, bad, text.c_str());
         }
     }

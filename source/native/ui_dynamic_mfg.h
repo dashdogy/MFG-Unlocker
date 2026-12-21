@@ -31,6 +31,22 @@ inline Availability Classify(const MfgUnlockReShadeSnapshot& state) noexcept
     return Availability::Supported;
 }
 
+// The multiplier Dynamic MFG is presenting now (dynstatus.1). The applied multiplier is only Dynamic's
+// ceiling, and DLSSGState reports no current count, so it comes from the FPS row's window: its DLSS and real
+// rates cover the same time, so their ratio is the frames presented per real frame. 0 while there is no
+// current measurement, or when the nearest whole count is outside 1x..the applied ceiling. A window that
+// spans a step reads as the nearer count.
+inline uint32_t RunningMultiplier(const MfgUnlockReShadeSnapshot& state) noexcept
+{
+    if (!state.appliedDynamicMode || !state.appliedFrameGenerationOn || state.appliedRevision == 0
+        || state.appliedMultiplier == 0 || state.realFpsMilli == 0 || state.dlssFpsMilli == 0
+        || state.fpsSampleAgeMs > 2000)
+        return 0;
+    const uint64_t real = state.realFpsMilli;
+    const uint64_t nearest = (2 * static_cast<uint64_t>(state.dlssFpsMilli) + real) / (2 * real);
+    return nearest >= 1 && nearest <= state.appliedMultiplier ? static_cast<uint32_t>(nearest) : 0;
+}
+
 // English; the menu translates it with l10n::T.
 inline const char* Label(Availability value) noexcept
 {

@@ -552,7 +552,7 @@ int RunD3D11Menu(const wchar_t* dll, D3D11Route route, bool multithread)
     const bool full = route == D3D11Route::eFactory && !multithread;
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const auto ini = std::filesystem::path(exe).parent_path() / L"RTX40MFG-UI.ini";
+    const auto ini = std::filesystem::path(exe).parent_path() / L"MFG-Unlocker" / L"RTX40MFG-UI.ini";
     if (full && !Check(GetPrivateProfileIntW(L"Overlay", L"PinnedFps", 0, ini.c_str()) == 1,
             "pinned FPS readout saved before startup")) return 1;
     RestoreForeground previousForeground;

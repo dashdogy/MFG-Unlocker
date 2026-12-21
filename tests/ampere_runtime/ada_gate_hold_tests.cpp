@@ -1,6 +1,7 @@
 // GitHub issue 149 follow-up: the RTX 40 2X hold (ada_gate_hold.h). A game's old nvngx_dlssg.dll (no multi-frame
 // check) beside NVIDIA's OTA 310.x (check restored): a mid-game inspection of the old file must not hold 2X again.
 #include "ada_gate_hold.h"
+#include "universal_route_policy.h"
 
 #include <iostream>
 #include <thread>
@@ -51,6 +52,20 @@ int main()
         hold.Note(kMissing, Source::eInspection);
         Check(!hold.Held(), "before the Create, a provider with the check keeps it lifted whatever the order");
         Check(hold.Note(kMissing, Source::eCreate) == Change::eHeld && hold.Held(), "a Create that uses the old provider holds 2X");
+        using namespace universal_route_policy;
+        Readiness state{};
+        state.activeRoute = state.wrapperPatched = state.structuresCompatible = state.setterCovered = state.stateEntryCovered = true;
+        state.adapterVerified = state.createCovered = state.evaluateCovered = true;
+        state.countGateUnavailable = hold.Held();
+        Check(EvaluateReadiness(state) == Failure::eProviderNotSelected, "no active provider is not a 2X diagnosis");
+        state.providerSelected = true;
+        Check(EvaluateReadiness(state) == Failure::eCountGateUnavailable, "issue 238: explain the active provider's 2X limit");
+        state.providerChanged = true;
+        Check(EvaluateReadiness(state) == Failure::eProviderChangedAfterCreate, "a changed provider takes precedence");
+        state.providerChanged = state.countGateUnavailable = false;
+        Check(EvaluateReadiness(state) == Failure::eMidpointNotReady, "a different midpoint refusal keeps its reason");
+        state.midpointReadyAtCreate = true;
+        Check(EvaluateReadiness(state) == Failure::eNone, "a ready route needs no warning");
     }
     {
         // Inspections and a Create from different threads: the Create's decision stands.

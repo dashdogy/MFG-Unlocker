@@ -152,9 +152,17 @@ std::filesystem::path ExecutableDirectory()
     wchar_t path[32768]{}; GetModuleFileNameW(nullptr, path, 32768);
     return std::filesystem::path(path).parent_path();
 }
+// V1.8: the candidate keeps its control and status files in MFG-Unlocker beside the executable.
+std::filesystem::path ModFolder()
+{
+    const auto folder = ExecutableDirectory() / L"MFG-Unlocker";
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    return folder;
+}
 bool WriteVsyncConfig(unsigned vsyncMode)
 {
-    std::ofstream config(ExecutableDirectory() / L"RTXMFG-Universal.json", std::ios::binary | std::ios::trunc);
+    std::ofstream config(ModFolder() / L"RTXMFG-Universal.json", std::ios::binary | std::ios::trunc);
     config << "{\"followGame\":true,\"mode\":\"follow\",\"multiplier\":2,"
               "\"dynamicTargetFrameRate\":0,\"dlssgPreset\":0,\"vsyncMode\":" << vsyncMode
            << ",\"reflexFrameLimitFps\":0,\"generatedOnlyDebug\":false,"
@@ -182,7 +190,7 @@ std::string ReadStatusFile(const std::filesystem::path& path)
 }
 bool WaitForStatus(std::initializer_list<std::string> expected)
 {
-    const auto status = ExecutableDirectory() / L"RTXMFG-Universal.status.json";
+    const auto status = ModFolder() / L"RTXMFG-Universal.status.json";
     std::string text;
     for (unsigned attempt = 0; attempt < 400; ++attempt)
     {

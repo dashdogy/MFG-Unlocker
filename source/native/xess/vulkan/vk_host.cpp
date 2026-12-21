@@ -17,9 +17,12 @@
 #include "xess/xess_mod.h"
 #include "xess/cuda/cuda_route.h"
 #include "xess/standalone_policy.h"
+#include "xess/ngx_provider_policy.h"
+#include "adapter_vendor_kmt.h"
 #include "xess/sdk_pacing.h"
 #include "xess/runtime_search.h"
 #include "xess/xemfg_dynamic.h"
+#include "xess/streamline_provider_policy.h"
 #include "xess/xemfg_window.h"
 #include "single_module.h"
 #include "optiscaler_host.h"
@@ -36,6 +39,7 @@
 #include <wrl/client.h>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <unordered_map>
 
@@ -50,15 +54,16 @@ std::atomic<bool> gEnabled{false};
 // vkprov.1: the XeMFG DLSS-G provider (vk_provider.cpp) runs XeFG on the game's device: its instance and device get
 // the layer's version, extensions and features (never its queues) while the provider is wanted.
 std::atomic<bool> gProvider{false};
-struct ProviderDeviceRecord { VkPhysicalDevice physical; VkInstance instance; PFN_vkGetInstanceProcAddr gipa; uint32_t family; bool tensorExtensions = false; uint32_t binaryImportSpec = 0, imageViewHandleSpec = 0; };
 std::mutex gProviderMutex;
-std::unordered_map<VkDevice, ProviderDeviceRecord> gProviderDevices;
+std::unordered_map<VkDevice, ProviderDevice> gProviderDevices;
 std::atomic<bool> gStandalone{false};            // the product's XeMFG standalone switch (replaces DLSS-G)
 std::atomic<bool> gGameFrameGeneration{false};   // SetGameFrameGeneration
 std::atomic<bool> gDlssgSeen{false};             // the game drives Streamline's DLSS-G (its switch gates XeMFG)
 std::atomic<bool> gSurfaceSeen{false};           // a Vulkan window surface (the menu shows the host's settings)
 std::atomic<bool> gDeviceWhileOff{false};        // a device created unprepared (on applies at restart)
 std::atomic<uint32_t> gFrames{2};
+// fgoff.1: XeMFG standalone's Off (frame count 1): XeFG stays disabled, as at Dynamic MFG's 1X; gFrames keeps the count.
+std::atomic<bool> gOff{false};
 constexpr const char* kHostedEntries[] = {"vkCreateSwapchainKHR", "vkQueuePresentKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR",
                                           "vkAcquireNextImageKHR"};
 std::atomic<uint32_t> gWrappedEntries{0};
@@ -128,10 +133,12 @@ Runtime& LoadRuntime()
                 rt.fg = activeFg;
                 rt.ll = activeLl;
             } else {
-                // The module's folder first, then its RTXMFG-XeSS and OptiScaler folders, then the game's (runtime_search.h).
+                // Only an identified host can change the order. A published pair above always wins.
                 bases = xess_runtime_search::ReadBases(xess_runtime_search::ModulePath(single_module::Self()),
                     xess_runtime_search::ModulePath(nullptr));
-                rt.search = xess_runtime_search::Find(bases, xess_runtime_search::Order::eVulkan);
+                const auto host = optiscaler_host::Read();
+                const auto order = xess_runtime_search::ProviderOrder(bases, host.detected ? host.path : L"");
+                rt.search = xess_runtime_search::Find(bases, order);
                 if (rt.search.found != SIZE_MAX) {
                     const auto& folder = rt.search.folders[rt.search.found].path;
                     const auto fgPath = folder / xess_runtime_search::kFg, llPath = folder / xess_runtime_search::kLl;
@@ -238,7 +245,8 @@ struct HostDevice
     bool tensorExtensions = false; uint32_t binaryImportSpec = 0, imageViewHandleSpec = 0;
     bool presentIds = false;            // VK_KHR_present_id and its presentId feature added (Reflex)
     uint32_t vendor = 0;
-    std::mutex mutex;                   // layer creation, inputs, bridge
+    std::mutex mutex;                   // layer creation, inputs
+    std::mutex bridgeMutex;             // serialize timeline reservations through submission, even across queues
     xvk::ReflexMode reflex;             // the Reflex mode last given to the layer (game thread, chain mutex)
     // Frame ids run on across the game's swap-chain recreations. XeLL's context and the driver's Reflex state belong to
     // the device, and an id that starts again at 1 is older than the ones they already saw (the driver's Reflex frame
@@ -249,13 +257,14 @@ struct HostDevice
     ComPtr<IDXGIFactory2> factory;
     ComPtr<ID3D12CommandQueue> appQueue;
     ComPtr<ID3D12Fence> bridge;
-    uint64_t bridgeValue = 0;
+    xemfg_standalone::BridgeTimeline<VkQueue> timeline;
     xell_context_handle_t xell = nullptr;
     uint32_t xellIntervalUs = 0;        // the XeLL minimum interval the standalone FPS limit last set
-    std::string failure;                // the layer could not be created: native from now on
+    std::string failure;                // initialization details under mutex
+    std::atomic<const char*> nativeOnly{nullptr};    // constant reason, also visible while the registry is locked
     // inputs
-    uint64_t inputFrames = 0;
-    int64_t lastInputTick = 0;
+    std::atomic<uint64_t> inputFrames{0};
+    std::atomic<int64_t> lastInputTick{0};
     DlssInputs lastInputs{};
     std::array<InputSlot, kInputSlots> slots{};
     VkSampler sampler = VK_NULL_HANDLE;
@@ -263,7 +272,10 @@ struct HostDevice
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     std::array<VkPipeline, 3> pipelines{};
     bool copyFailed = false;
-    std::weak_ptr<FakeChain> active;
+    std::weak_ptr<FakeChain> active;       // registry lock
+    std::weak_ptr<FakeChain> inputOwner;   // mutex: only one chain can use the device's input ring
+    std::mutex retireMutex;
+    std::shared_ptr<FakeChain> deferred;
     // OptiScaler-hosted (namespace hosted): its unhooked device functions, used for the layer's swap chain calls.
     bool hosted = false;
     hosted::OriginalProc originals = nullptr;
@@ -283,6 +295,7 @@ struct NativeChain
 struct FakeChain
 {
     std::shared_ptr<HostDevice> owner;
+    std::shared_ptr<FakeChain> nextDeferred;
     std::mutex mutex;
     VkSwapchainCreateInfoKHR info{};
     HWND window = nullptr;
@@ -294,7 +307,7 @@ struct FakeChain
     std::vector<VkImage> images;
     HANDLE latency = nullptr;
     // swapchain_maintenance1: a released acquisition kept its frame-latency count, the next acquisition uses it
-    bool latencyHeld = false;
+    xemfg_standalone::HostAcquisition acquisition;
     VkCommandPool pool = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> toPresent, toGeneral;
     // The game presents from a queue of another family of the device (idTech's out-of-band present
@@ -303,14 +316,20 @@ struct FakeChain
     uint32_t foreignFamily = UINT32_MAX;
     VkCommandPool foreignPool = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> release, acquireForeign;
-    int acquired = -1;
     uint32_t frameId = 0;
     uint64_t presents = 0;
     int64_t lastPresent = 0;
-    bool enabledApplied = false;
-    uint32_t framesApplied = 0;
-    bool broken = false;
-    bool retired = false;
+    xemfg_standalone::GenerationControl control;
+    std::atomic<bool> broken{false}, retired{false};
+    // ReadSnapshot holds the device registry. Never take the presentation lock
+    // there, or expose the render thread's mutable controller to the UI.
+    struct GenerationReport
+    {
+        const char* refusal = nullptr;
+        bool generating = false, restart = false, dynamic = false, capped = false;
+        uint32_t frames = 1, targetMilli = 0;
+    } report;
+    std::mutex reportMutex;
     uint64_t missingPrograms = 0;   // the layer's count of programs without SPIR-V when XeFG initialized
     uint64_t uninitialized = 0;     // gGenerationUninitialized then
     uint64_t lastBridge = 0;
@@ -324,6 +343,12 @@ struct FakeChain
     bool debugViewApplied = false;
     uint64_t lastPresentId = 0;
     std::condition_variable_any presented;
+    void Invalidate(const char* reason = nullptr) noexcept
+    {
+        if (reason) owner->nativeOnly.store(reason);
+        broken = true;
+        presented.notify_all();
+    }
     // The low-latency mode this frame slept in (MfgXeFGVkLatencyMode) and its Anti-Lag 2 limit; counts per
     // mode for the log.
     uint32_t latencyUsed = MFG_XEFG_VK_LATENCY_XELL;
@@ -444,7 +469,8 @@ bool PNextHas(const void* next, VkStructureType type)
 // ---------------------------------------------------------------- the layer device (lazy, per VkDevice)
 bool EnsureLayer(HostDevice& host, std::string& reason)
 {
-    if (!host.failure.empty()) { reason = host.failure; return false; }   // also a layer that failed later (QueuePresent)
+    if (!host.failure.empty()) { reason = host.failure; return false; }
+    if (const char* fault = host.nativeOnly.load()) { reason = fault; return false; }
     if (host.layer) return true;
     if (!xess_mod::Self()) { reason = "xess_route_not_started"; return false; }   // not latched: the backend starts it
     Runtime& rt = LoadRuntime();
@@ -495,6 +521,7 @@ bool EnsureLayer(HostDevice& host, std::string& reason)
     host.factory.Reset();
     host.layer = nullptr;
     host.d3d.Reset();
+    host.nativeOnly = "layer_rejected";
     reason = host.failure;
     Log("vk_layer_rejected", "\"reason\":\"" + Escape(host.failure) + "\"");
     return false;
@@ -503,7 +530,8 @@ bool EnsureLayer(HostDevice& host, std::string& reason)
 // ---------------------------------------------------------------- takeover policy
 bool InputsRecent(const HostDevice& host)
 {
-    return host.inputFrames >= 2 && host.lastInputTick && Milliseconds(Now() - host.lastInputTick) < 2000.0;
+    const int64_t tick = host.lastInputTick.load();
+    return host.inputFrames >= 2 && tick && Milliseconds(Now() - tick) < 2000.0;
 }
 
 bool Eligible(HostDevice& host, const VkSwapchainCreateInfoKHR& info, HWND window, std::string& reason)
@@ -525,11 +553,11 @@ bool Eligible(HostDevice& host, const VkSwapchainCreateInfoKHR& info, HWND windo
 }
 
 // ---------------------------------------------------------------- fake chains
-void RecordTransition(const DeviceFns& vk, VkCommandBuffer command, VkImage image, VkImageLayout from, VkImageLayout to,
+bool RecordTransition(const DeviceFns& vk, VkCommandBuffer command, VkImage image, VkImageLayout from, VkImageLayout to,
                       uint32_t srcFamily = VK_QUEUE_FAMILY_IGNORED, uint32_t dstFamily = VK_QUEUE_FAMILY_IGNORED)
 {
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT};
-    vk.vkBeginCommandBuffer(command, &begin);
+    if (vk.vkBeginCommandBuffer(command, &begin) != VK_SUCCESS) return false;
     VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     barrier.srcStageMask = barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -544,13 +572,37 @@ void RecordTransition(const DeviceFns& vk, VkCommandBuffer command, VkImage imag
     dependency.imageMemoryBarrierCount = 1;
     dependency.pImageMemoryBarriers = &barrier;
     vk.vkCmdPipelineBarrier2(command, &dependency);
-    vk.vkEndCommandBuffer(command);
+    return vk.vkEndCommandBuffer(command) == VK_SUCCESS;
 }
 
-void ReleaseFake(FakeChain& chain)
+// Called under the chain lock or on an unpublished chain. Keep the buffers, command
+// pools and their owner together if either queue has outstanding transitions.
+bool ReleaseFake(const std::shared_ptr<FakeChain>& keep, bool deviceLost = false)
 {
+    FakeChain& chain = *keep;
     Runtime& rt = gRuntime;
     HostDevice& host = *chain.owner;
+    chain.Invalidate();
+    if (!deviceLost && host.layer) {
+        VkResult idle = VK_SUCCESS;
+        if (chain.lastBridge) {
+            VkSemaphore semaphore = xvk::Own<xvk::Fence>(host.bridge.Get())->semaphore();
+            VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &semaphore, &chain.lastBridge};
+            idle = host.vk.vkWaitSemaphores(host.device, &wait, xemfg_standalone::kPresentationWaitNs);
+        }
+        if (idle == VK_SUCCESS) idle = host.layer->WaitIdleResult(xemfg_standalone::kPresentationWaitNs);
+        if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
+            chain.Invalidate("retire_pending");
+            chain.retired = true;
+            {
+                std::lock_guard lock(host.retireMutex);
+                chain.nextDeferred = std::move(host.deferred);
+                host.deferred = keep;
+            }
+            Log("vk_retire_pending", "\"result\":" + std::to_string(int(idle)));
+            return false;
+        }
+    }
     {
         xess_mod::VulkanHostCallScope scope;
         if (chain.fg && rt.xefgSwapChainSetEnabled) rt.xefgSwapChainSetEnabled(chain.fg, 0);
@@ -564,17 +616,8 @@ void ReleaseFake(FakeChain& chain)
     }
     if (chain.latency) CloseHandle(chain.latency);
     chain.latency = nullptr;
-    // The transitions may still run on the game's queue (bridge) or the application queue.
-    if (host.layer) {
-        if (chain.lastBridge) {
-            VkSemaphore semaphore = xvk::Own<xvk::Fence>(host.bridge.Get())->semaphore();
-            VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &semaphore, &chain.lastBridge};
-            host.vk.vkWaitSemaphores(host.device, &wait, 2'000'000'000ull);
-        }
-        host.layer->WaitIdle(2'000'000'000ull);
-        // Gone before its first present: the game's chain was never retired (or, handed over, is destroyed now).
-        if (chain.window) host.layer->DropRetireHint(chain.window);
-    }
+    // The game may retire a chain before its first present.
+    if (chain.window && host.layer) host.layer->DropRetireHint(chain.window);
     if (chain.pool) host.vk.vkDestroyCommandPool(host.device, chain.pool, nullptr);
     chain.pool = VK_NULL_HANDLE;
     if (chain.foreignPool) host.vk.vkDestroyCommandPool(host.device, chain.foreignPool, nullptr);
@@ -587,6 +630,24 @@ void ReleaseFake(FakeChain& chain)
     chain.images.clear();
     if (chain.window) xvk::ForgetSurface(chain.window);
     chain.retired = true;
+    return true;
+}
+
+bool RetryRetired(HostDevice& host, bool deviceLost)
+{
+    std::shared_ptr<FakeChain> pending;
+    {
+        std::lock_guard lock(host.retireMutex);
+        pending = std::move(host.deferred);
+    }
+    bool complete = true;
+    while (pending) {
+        auto chain = std::move(pending);
+        std::lock_guard lock(chain->mutex);
+        pending = std::move(chain->nextDeferred);
+        if (!ReleaseFake(chain, deviceLost)) complete = false;
+    }
+    return complete;
 }
 
 // A present from `family` (not the host family): per image, a release from that family to the host
@@ -618,10 +679,14 @@ bool EnsureForeignFamily(FakeChain& chain, uint32_t family)
         return false;
     }
     for (uint32_t i = 0; i < count; ++i) {
-        RecordTransition(host.vk, chain.release[i], chain.images[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_GENERAL,
-                         family, host.family);
-        RecordTransition(host.vk, chain.acquireForeign[i], chain.images[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_GENERAL,
-                         family, host.family);
+        if (!RecordTransition(host.vk, chain.release[i], chain.images[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_GENERAL,
+                              family, host.family) ||
+            !RecordTransition(host.vk, chain.acquireForeign[i], chain.images[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_GENERAL,
+                              family, host.family)) {
+            // No transfer is submitted. The broken chain keeps both pools until ReleaseFake.
+            Log("vk_present_queue", "\"reason\":\"record_ownership_transfer\"");
+            return false;
+        }
     }
     chain.foreignFamily = family;
     return true;
@@ -634,6 +699,11 @@ std::shared_ptr<FakeChain> CreateFake(const std::shared_ptr<HostDevice>& hostPtr
 {
     retired = false;
     HostDevice& host = *hostPtr;
+    if (const char* fault = host.nativeOnly.load()) { reason = fault; return nullptr; }
+    if (auto owner = host.inputOwner.lock(); owner && !owner->retired) {
+        reason = "another_swapchain";
+        return nullptr;
+    }
     Runtime& rt = gRuntime;
     auto chain = std::make_shared<FakeChain>();
     chain->owner = hostPtr;
@@ -681,7 +751,7 @@ std::shared_ptr<FakeChain> CreateFake(const std::shared_ptr<HostDevice>& hostPtr
         // A hint still waiting was never used (and must not outlive this attempt). The layer names it only at its
         // first present, so it cannot have been taken here; checked anyway.
         retired = retire && !host.layer->DropRetireHint(window);
-        ReleaseFake(*chain);
+        ReleaseFake(chain);
         return std::shared_ptr<FakeChain>();
     };
     // XeFG without one of its programs runs at 1x ("Execute called before initialization") even when its init
@@ -718,7 +788,7 @@ std::shared_ptr<FakeChain> CreateFake(const std::shared_ptr<HostDevice>& hostPtr
             // The set lacks one of the device's programs for good; the game keeps its chains
             // instead of every recreation running XeFG's init again (the first one can take 26 s).
             // Both callers hold host.mutex.
-            host.failure = "programs_missing";
+            host.nativeOnly = "programs_missing";
             return fail("programs_missing");
         }
         if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("xefg_init_" + std::to_string(int(result)));
@@ -750,22 +820,26 @@ std::shared_ptr<FakeChain> CreateFake(const std::shared_ptr<HostDevice>& hostPtr
         host.vk.vkAllocateCommandBuffers(host.device, &allocate, chain->toGeneral.data()) != VK_SUCCESS)
         return fail("command_buffers");
     for (UINT i = 0; i < bufferCount; ++i) {
-        RecordTransition(host.vk, chain->toPresent[i], chain->images[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-        RecordTransition(host.vk, chain->toGeneral[i], chain->images[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_GENERAL);
+        if (!RecordTransition(host.vk, chain->toPresent[i], chain->images[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) ||
+            !RecordTransition(host.vk, chain->toGeneral[i], chain->images[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_GENERAL))
+            return fail("record_transition");
     }
     {
         xess_mod::VulkanHostCallScope scope;
         const uint32_t frames = std::clamp<uint32_t>(gFrames.load(), 2, 6);
-        rt.xefgSwapChainSetNumInterpolatedFrames(chain->fg, frames - 1);
-        chain->framesApplied = frames;
-        rt.xefgSwapChainSetEnabled(chain->fg, 0);
-        chain->enabledApplied = false;
+        if (const char* refused = chain->control.Apply(rt, chain->fg, frames, false, 0,
+                XEFG_SWAPCHAIN_RESULT_SUCCESS, XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT, true))
+            return fail(refused);
+        chain->report.frames = chain->control.frames;
     }
+    // Frame numbers in the input ring start again at one on each new chain.
+    for (auto& slot : host.slots) slot.frame = 0;
+    host.inputOwner = chain;
     chain->lastPresent = Now();
     Log("vk_takeover", "\"width\":" + std::to_string(info.imageExtent.width) + ",\"height\":" + std::to_string(info.imageExtent.height) +
         ",\"format\":" + std::to_string(int(info.imageFormat)) + ",\"color_space\":" + std::to_string(int(info.imageColorSpace)) +
         ",\"images\":" + std::to_string(bufferCount) + ",\"vsync\":" + (chain->vsync ? "true" : "false") +
-        ",\"init_flags\":" + std::to_string(chain->initFlags) + ",\"frames\":" + std::to_string(chain->framesApplied));
+        ",\"init_flags\":" + std::to_string(chain->initFlags) + ",\"frames\":" + std::to_string(chain->control.frames));
     return chain;
 }
 
@@ -858,7 +932,7 @@ bool FindProviderDevice(VkDevice device, ProviderDevice& out) noexcept
         std::lock_guard lock(gProviderMutex);
         auto it = gProviderDevices.find(device);
         if (it == gProviderDevices.end()) return false;
-        out = {it->second.physical, it->second.instance, it->second.gipa, it->second.family, it->second.tensorExtensions, it->second.binaryImportSpec, it->second.imageViewHandleSpec};
+        out = it->second;
         return true;
     } catch (...) {
         return false;
@@ -875,10 +949,13 @@ void Configure(bool harness, bool standalone, uint32_t frames) noexcept
     const bool enabled = harness || standalone;
     gStandalone = standalone;
     const bool was = gEnabled.exchange(enabled);
-    const uint32_t previous = gFrames.exchange(std::clamp<uint32_t>(frames, 2, 6));
-    if (was != enabled || previous != gFrames.load())
+    const bool off = standalone && xess_streamline_provider::XemfgOff(frames);
+    const bool wasOff = gOff.exchange(off);
+    const uint32_t previous = off ? gFrames.load() : gFrames.exchange(std::clamp<uint32_t>(frames, 2, 6));
+    if (was != enabled || previous != gFrames.load() || wasOff != off)
         Log("vk_host_config", std::string("\"enabled\":") + (enabled ? "true" : "false") + ",\"standalone\":" +
-            (standalone ? "true" : "false") + ",\"frames\":" + std::to_string(gFrames.load()));
+            (standalone ? "true" : "false") + ",\"frames\":" + std::to_string(gFrames.load()) + ",\"off\":" +
+            (off ? "true" : "false"));
 }
 
 void SetStandaloneFpsLimit(uint32_t fps) noexcept
@@ -1031,6 +1108,8 @@ public:
     bool tensorExtensions = false; uint32_t binaryImportSpec = 0, imageViewHandleSpec = 0;
     bool presentIds = false;
     uint32_t vendor = 0;
+    uint32_t intelDevice = 0;
+    uint64_t intelLuid = 0;
     bool hosted = false;
     bool featuresOnly = false;   // vkprov.1: the provider's edit (no queues, no swap-chain or latency changes)
     std::vector<std::pair<uint32_t, uint32_t>> gameQueues;   // the game's own queues: family, count (flags 0)
@@ -1184,7 +1263,25 @@ DeviceEditPtr PrepareDeviceImpl(VkPhysicalDevice physical, const VkDeviceCreateI
         constexpr VkSubgroupFeatureFlags kSubgroupOps = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
         if (!(v11Properties.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
             (v11Properties.subgroupSupportedOperations & kSubgroupOps) != kSubgroupOps) { Refuse("subgroup_operations"); return nullptr; }
-        if (edit->vendor == 0x8086) { Refuse("intel_adapter"); return nullptr; }
+        // The public XeFG swap chain can enter Intel's native driver. The Nvngx replacement
+        // records only, via our own xvk device and a profiled internal generator. Never infer
+        // that route from a PCI ID reported by an overlay.
+        adapter_vendor_kmt::Ids ids{};
+        LUID luid{};
+        static_assert(sizeof(luid) == sizeof(v11Properties.deviceLUID));
+        if (v11Properties.deviceLUIDValid && (edit->featuresOnly || edit->vendor == 0x8086)) {
+            std::memcpy(&luid, v11Properties.deviceLUID, sizeof(luid));
+            adapter_vendor_kmt::Query(luid, ids);
+        }
+        if (edit->vendor == 0x8086 || ids.vendor == 0x8086) {
+            if (!ngx_provider::RecordedIntel(edit->featuresOnly, optiscaler_host::Detected(),
+                    v11Properties.deviceLUIDValid != 0, v11Properties.deviceNodeMask, ids.vendor, ids.device)) {
+                Refuse("intel_adapter"); return nullptr;
+            }
+            edit->vendor = ids.vendor;
+            edit->intelDevice = ids.device;
+            std::memcpy(&edit->intelLuid, &luid, sizeof(luid));
+        }
         // Features the layer and the program set need.
         VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
@@ -1214,6 +1311,7 @@ DeviceEditPtr PrepareDeviceImpl(VkPhysicalDevice physical, const VkDeviceCreateI
         if (!edit->featuresOnly && !enabled(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) { Refuse("no_swapchain_extension"); return nullptr; }
         for (const char* name : kSwapchainExtensionsNotEmulated) {
             if (edit->featuresOnly) break;   // the provider never touches the game's swap chains
+            if (xemfg_standalone::StandalonePresentMetadata(name)) continue;
             const bool emulated = hosted && (std::any_of(std::begin(kEmulatedWhenHosted), std::end(kEmulatedWhenHosted),
                                                          [&](const char* e) { return !strcmp(e, name); }) ||
                                              RoutedByHost(name));
@@ -1413,7 +1511,8 @@ bool DeviceCreatedImpl(DeviceEditPtr edit, VkDevice device, hosted::OriginalProc
         // vkprov.1: the provider finds this device's instance and family here (ProviderDevice).
         try {
             std::lock_guard lock(gProviderMutex);
-            gProviderDevices[device] = {edit->physical, edit->instance, edit->gipa, edit->family, edit->tensorExtensions, edit->binaryImportSpec, edit->imageViewHandleSpec};
+            gProviderDevices[device] = {edit->physical, edit->instance, edit->gipa, edit->family,
+                edit->tensorExtensions, edit->binaryImportSpec, edit->imageViewHandleSpec, edit->intelDevice, edit->intelLuid};
             Log("vk_provider_device", "\"family\":" + std::to_string(edit->family) + ",\"vendor\":" + std::to_string(edit->vendor));
         } catch (...) {}
         return true;
@@ -1462,6 +1561,14 @@ bool DeviceCreatedImpl(DeviceEditPtr edit, VkDevice device, hosted::OriginalProc
 void DeviceDestroying(VkDevice device) noexcept
 {
     try {
+        // Provider devices never enter gDevices. Invalidate the record before the native
+        // handle can be reused. Do not take the provider's device lock under gProviderMutex.
+        bool recorded = false;
+        {
+            std::lock_guard lock(gProviderMutex);
+            recorded = gProviderDevices.erase(device) != 0;
+        }
+        if (recorded) xess_vulkan_provider::DeviceDestroying(device);
         std::shared_ptr<HostDevice> host;
         std::vector<std::shared_ptr<FakeChain>> chains;
         {
@@ -1479,10 +1586,17 @@ void DeviceDestroying(VkDevice device) noexcept
         }
         for (auto& chain : chains) {
             std::lock_guard lock(chain->mutex);
-            if (!chain->retired) ReleaseFake(*chain);
+            if (!chain->retired) ReleaseFake(chain);
+        }
+        if (!RetryRetired(*host, false)) {
+            // There is still no completion proof. The retained chain owns the host and its pools.
+            if (host->d3d) xess_mod::SetVulkanHostDevice(nullptr);
+            Log("vk_retire_pending", "\"device_destroy\":true");
+            return;
         }
         std::lock_guard lock(host->mutex);
-        if (host->layer) host->layer->WaitIdle(2'000'000'000ull);
+        if (host->layer && !host->layer->WaitIdle(xemfg_standalone::kPresentationWaitNs))
+            Log("vk_device_destroy", "\"layer_idle\":false");
         for (auto& slot : host->slots) { slot.depth.Reset(); slot.motion.Reset(); }
         for (VkPipeline pipeline : host->pipelines) if (pipeline) host->vk.vkDestroyPipeline(device, pipeline, nullptr);
         if (host->pipelineLayout) host->vk.vkDestroyPipelineLayout(device, host->pipelineLayout, nullptr);
@@ -1518,13 +1632,26 @@ bool DeviceWaitIdle(VkDevice device, VkResult& result) noexcept
         result = VK_SUCCESS;
         for (VkQueue queue : queues) {
             const VkResult waited = host->vk.vkQueueWaitIdle(queue);
-            if (waited == VK_ERROR_DEVICE_LOST) result = waited;
+            if (waited != VK_SUCCESS) {
+                result = waited;
+                if (waited == VK_ERROR_DEVICE_LOST) RetryRetired(*host, true);
+                return true;
+            }
         }
-        if (!static_cast<xvk::Device*>(static_cast<ID3D12Device1*>(layer.Get()))->WaitIdle(2'000'000'000ull))
-            Log("vk_device_wait_idle", "\"layer_idle\":false");
+        const VkResult idle = static_cast<xvk::Device*>(static_cast<ID3D12Device1*>(layer.Get()))->WaitIdleResult(
+            xemfg_standalone::kPresentationWaitNs);
+        if (idle != VK_SUCCESS) {
+            // vkDeviceWaitIdle cannot return VK_TIMEOUT. Do not report completion or fall
+            // through to an unsynchronized driver wait on the layer's private queues.
+            result = idle == VK_TIMEOUT ? VK_ERROR_UNKNOWN : idle;
+            Log("vk_device_wait_idle", "\"layer_idle\":false,\"result\":" + std::to_string(int(idle)));
+        }
+        if ((idle == VK_SUCCESS || idle == VK_ERROR_DEVICE_LOST) &&
+            !RetryRetired(*host, idle == VK_ERROR_DEVICE_LOST) && idle == VK_SUCCESS) result = VK_ERROR_UNKNOWN;
         return true;
     } catch (...) {
-        return false;
+        result = VK_ERROR_UNKNOWN;
+        return true;
     }
 }
 
@@ -1582,7 +1709,10 @@ bool CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info, cons
             // The game recreates a taken-over chain (resize, or the host gave it back): XeFG's chain goes first,
             // so the window is free for the next one.
             std::lock_guard lock(previous->mutex);
-            if (!previous->retired) ReleaseFake(*previous);
+            if (!previous->retired && !ReleaseFake(previous)) {
+                result = VK_ERROR_INITIALIZATION_FAILED;
+                return true;
+            }
         }
         if (!take) {
             NoteReason(reason);
@@ -1658,7 +1788,7 @@ bool DestroySwapchainImpl(VkDevice device, VkSwapchainKHR swapchain) noexcept
             return layer && static_cast<xvk::Device*>(static_cast<ID3D12Device1*>(layer.Get()))->DeferRetiredDestroy(swapchain);
         }
         std::lock_guard lock(chain->mutex);
-        if (!chain->retired) ReleaseFake(*chain);
+        if (!chain->retired) ReleaseFake(chain);
         return true;
     } catch (...) {
         return true;
@@ -1670,6 +1800,7 @@ bool GetSwapchainImagesImpl(VkSwapchainKHR swapchain, uint32_t* count, VkImage* 
     auto chain = FindFake(swapchain);
     if (!chain) return false;
     std::lock_guard lock(chain->mutex);
+    if (chain->retired) { result = VK_ERROR_OUT_OF_DATE_KHR; return true; }
     const uint32_t available = uint32_t(chain->images.size());
     if (!count) { result = VK_ERROR_INITIALIZATION_FAILED; return true; }
     if (!images) { *count = available; result = VK_SUCCESS; return true; }
@@ -1695,15 +1826,15 @@ void LatencySleep(HostDevice& host, FakeChain& chain, uint32_t frameId)
         std::lock_guard lock(gLatencyMutex);
         latency = gLatency;
     }
-    const uint32_t perBase = chain.enabledApplied ? std::max<uint32_t>(chain.framesApplied, 1) : 1;
+    const uint32_t perBase = chain.control.Generating() ? std::max<uint32_t>(chain.control.frames, 1) : 1;
     // Without OptiScaler's latency output, XeMFG standalone's limit (the menu's FPS limit), or
     // Dynamic MFG's target with "Use target as cap".
-    const double capFps = chain.dynamic.CapFps();
+    const double capFps = chain.dynamicRan ? chain.dynamic.CapFps() : 0.0;
     uint32_t standaloneFps = chain.hosted || !gStandalone.load() ? 0
         : capFps > 0.0 ? uint32_t(capFps + 0.5) : gStandaloneFpsLimit.load();
     // pacerfix.2: with neither, while the flip queue presents with V-Sync, just under the display's refresh
     // (standalone_policy.h AutoCapFps); as the D3D12 host.
-    const bool automatic = !chain.hosted && gStandalone.load() && !standaloneFps && chain.enabledApplied;
+    const bool automatic = !chain.hosted && gStandalone.load() && !standaloneFps && chain.control.Generating();
     if (automatic) standaloneFps = xemfg_standalone::AutoCapFps(sdk_pacing::VsyncRefreshNs());
     const float limit = latency.outputFpsLimit > 0.0f ? latency.outputFpsLimit : float(standaloneFps);
     xvk::ReflexMode reflex;
@@ -1771,9 +1902,10 @@ bool AcquireNextImageImpl(VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphor
         std::lock_guard lock(chain->mutex);
         HostDevice& host = *chain->owner;
         if (chain->retired || chain->broken || !chain->proxy) { result = VK_ERROR_OUT_OF_DATE_KHR; return true; }
-        if (chain->acquired >= 0) {
+        if (!index) { result = VK_ERROR_INITIALIZATION_FAILED; return true; }
+        if (chain->acquisition.acquired != xemfg_standalone::HostAcquisition::none) {
             // One back buffer at a time (DXGI's model): a second acquisition before presenting gives the chain back.
-            chain->broken = true;
+            chain->Invalidate("second_acquire");
             Log("vk_takeover_released", "\"reason\":\"second_acquire\"");
             result = VK_ERROR_OUT_OF_DATE_KHR;
             return true;
@@ -1782,25 +1914,41 @@ bool AcquireNextImageImpl(VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphor
         // The frame start's sleep (XeLL, or the host's Reflex / Anti-Lag 2), then XeFG's frame-latency
         // waitable. Both timed, as waits Dynamic MFG reads.
         const int64_t sleepStart = Now();
-        LatencySleep(host, *chain, frameId);
+        const bool reusing = chain->acquisition.released != xemfg_standalone::HostAcquisition::none;
+        if (timeout && !reusing) LatencySleep(host, *chain, frameId);
         const int64_t waitStart = Now();
         chain->sleepMs = Milliseconds(waitStart - sleepStart);
-        const DWORD wait = timeout == UINT64_MAX ? 2000 : DWORD(std::min<uint64_t>(timeout / 1'000'000ull, 2000));
+        const DWORD wait = xemfg_standalone::LatencyWaitMs(timeout);
         struct WaitTimer { FakeChain& chain; int64_t start; ~WaitTimer() { chain.waitableMs = Milliseconds(Now() - start); } }
             waitTimer{*chain, waitStart};
-        if (chain->latencyHeld) chain->latencyHeld = false;   // a released acquisition's count (maintenance1)
-        else if (WaitForSingleObject(chain->latency, wait) == WAIT_TIMEOUT) {
-            if (timeout != UINT64_MAX) { result = timeout ? VK_TIMEOUT : VK_NOT_READY; return true; }
-            static std::atomic<int> logged{0};
-            if (logged++ < 8) Log("vk_latency_wait_timeout", "\"frame\":" + std::to_string(chain->frameId));
+        if (!reusing) {
+            const DWORD waited = WaitForSingleObject(chain->latency, wait);
+            const auto status = xemfg_standalone::AfterPresentWait(waited == WAIT_OBJECT_0,
+                waited != WAIT_OBJECT_0 && waited != WAIT_TIMEOUT, timeout);
+            if (status == xemfg_standalone::PresentWait::eTimeout) {
+                result = timeout ? VK_TIMEOUT : VK_NOT_READY;
+                return true;
+            }
+            if (status == xemfg_standalone::PresentWait::eRecreate) {
+                chain->Invalidate("latency_wait");
+                result = VK_ERROR_OUT_OF_DATE_KHR;
+                Log("vk_latency_wait_timeout", "\"frame\":" + std::to_string(frameId) + ",\"wait\":" + std::to_string(waited));
+                return true;
+            }
         }
         const UINT current = chain->proxy->GetCurrentBackBufferIndex();
-        if (current >= chain->images.size()) { chain->broken = true; result = VK_ERROR_OUT_OF_DATE_KHR; return true; }
+        if (current >= chain->images.size() || !chain->acquisition.CanTake(current)) {
+            chain->Invalidate("acquire_index");
+            result = VK_ERROR_OUT_OF_DATE_KHR;
+            return true;
+        }
         VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, semaphore, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-        const HRESULT hr = xvk::Own<xvk::CommandQueue>(host.appQueue.Get())->SubmitHost(chain->toPresent[current], nullptr, 0,
-                                                                                         semaphore ? &signal : nullptr, semaphore ? 1 : 0, fence);
-        if (FAILED(hr)) { chain->broken = true; result = VK_ERROR_DEVICE_LOST; return true; }
-        chain->acquired = int(current);
+        // A release did not present or transition the image. Reacquisition must preserve
+        // its layout and still signal any new semaphore and fence supplied by the game.
+        const HRESULT hr = xvk::Own<xvk::CommandQueue>(host.appQueue.Get())->SubmitHost(
+            reusing ? VK_NULL_HANDLE : chain->toPresent[current], nullptr, 0, semaphore ? &signal : nullptr, semaphore ? 1 : 0, fence);
+        if (FAILED(hr)) { chain->Invalidate(); result = VK_ERROR_DEVICE_LOST; return true; }
+        chain->acquisition.Take(current);
         *index = current;
         chain->frameId = frameId;
         host.lastFrameId = frameId;
@@ -1842,53 +1990,82 @@ bool SetHdrMetadataImpl(VkSwapchainKHR swapchain, const void* metadata) noexcept
         hdr.MaxContentLightLevel = UINT16(source.maxContentLightLevel);
         hdr.MaxFrameAverageLightLevel = UINT16(source.maxFrameAverageLightLevel);
         std::lock_guard lock(chain->mutex);
-        if (chain->proxy) chain->proxy->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(hdr), &hdr);
+        if (!chain->retired && chain->proxy) chain->proxy->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(hdr), &hdr);
     } catch (...) {}
     return true;
 }
 
-bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& result) noexcept
+bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& result, bool hosted = false) noexcept
 {
     if (!info || !info->swapchainCount || !info->pSwapchains || !info->pImageIndices) return false;
-    auto chain = FindFake(info->pSwapchains[0]);
-    if (!chain) {
-        for (uint32_t i = 1; i < info->swapchainCount; ++i)
-            if (OwnsSwapchain(info->pSwapchains[i])) { result = VK_ERROR_OUT_OF_DATE_KHR; return true; }
-        return false;
-    }
-    // VK_KHR/EXT_swapchain_maintenance1: the game's present fence, signaled once its wait semaphores are consumed.
-    VkFence presentFence = VK_NULL_HANDLE;
-    if (auto* fences = FindStruct<VkSwapchainPresentFenceInfoKHR>(info->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR);
-        fences && fences->swapchainCount && fences->pFences)
-        presentFence = fences->pFences[0];
-    bool waitsConsumed = false;   // the bridge batch took the game's semaphores
-    auto finish = [&](VkResult value) {
-        if (!waitsConsumed && (presentFence || info->waitSemaphoreCount)) {
-            // Like a rejected present: its semaphore waits still execute (also without a present
-            // fence, so the game's binary semaphores are unsignaled again) and its fence is signaled after them.
-            std::vector<VkSemaphoreSubmitInfo> waits;
-            for (uint32_t i = 0; i < info->waitSemaphoreCount; ++i)
-                waits.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, info->pWaitSemaphores[i], 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
-            VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-            submit.waitSemaphoreInfoCount = uint32_t(waits.size());
-            submit.pWaitSemaphoreInfos = waits.data();
-            chain->owner->vk.vkQueueSubmit2(queue, 1, &submit, presentFence);
-            presentFence = VK_NULL_HANDLE;
-            waitsConsumed = true;
+    std::shared_ptr<FakeChain> chain;
+    for (uint32_t i = 0; i < info->swapchainCount && !chain; ++i) chain = FindFake(info->pSwapchains[i]);
+    if (!chain || chain->hosted != hosted) return false;
+    // A mixed call must never reach the driver with a host handle, even at a later index.
+    const auto* fences = FindStruct<VkSwapchainPresentFenceInfoKHR>(info->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR);
+    auto fenceAt = [&](uint32_t i) -> VkFence {
+        return fences && fences->pFences && i < fences->swapchainCount ? fences->pFences[i] : VK_NULL_HANDLE;
+    };
+    bool attempted = false;
+    auto finish = [&](VkResult value) noexcept {
+        if (!attempted) {
+            // OUT_OF_DATE consumes the binary waits once. Signal every requested maintenance fence
+            // in queue order. A failed enqueue must retain its error, without retrying the waits.
+            attempted = true;
+            try {
+                std::vector<VkSemaphoreSubmitInfo> waits;
+                for (uint32_t i = 0; i < info->waitSemaphoreCount; ++i)
+                    waits.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, info->pWaitSemaphores[i], 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+                VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+                submit.waitSemaphoreInfoCount = uint32_t(waits.size());
+                submit.pWaitSemaphoreInfos = waits.data();
+                bool enqueued = false;
+                for (uint32_t i = 0; i < info->swapchainCount; ++i) {
+                    const VkFence fence = fenceAt(i);
+                    if (!fence && !submit.waitSemaphoreInfoCount) continue;
+                    const VkResult sent = chain->owner->vk.vkQueueSubmit2(queue, 1, &submit, fence);
+                    if (sent != VK_SUCCESS) {
+                        // Once part of the request has run we cannot promise an untouched OOM failure.
+                        value = enqueued ? VK_ERROR_DEVICE_LOST : sent;
+                        break;
+                    }
+                    enqueued = true;
+                    submit.waitSemaphoreInfoCount = 0;
+                    submit.pWaitSemaphoreInfos = nullptr;
+                }
+            } catch (...) {
+                value = VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
         }
         result = value;
         if (info->pResults) std::fill_n(info->pResults, info->swapchainCount, value);
         return true;
     };
-    if (info->swapchainCount != 1) return finish(VK_ERROR_OUT_OF_DATE_KHR);
+    if (info->swapchainCount != 1) {
+        for (uint32_t i = 0; i < info->swapchainCount; ++i) {
+            if (auto held = FindFake(info->pSwapchains[i])) {
+                std::lock_guard lock(held->mutex);
+                held->Invalidate("multiple_swapchains");
+            }
+        }
+        return finish(VK_ERROR_OUT_OF_DATE_KHR);
+    }
     try {
         std::lock_guard lock(chain->mutex);
         HostDevice& host = *chain->owner;
         Runtime& rt = gRuntime;
         const uint32_t index = info->pImageIndices[0];
-        if (chain->retired || chain->broken || chain->acquired < 0 || index != uint32_t(chain->acquired)) {
-            chain->broken = true;
+        if (chain->retired || chain->broken || index >= chain->images.size() || index != chain->acquisition.acquired) {
+            chain->Invalidate();
             return finish(VK_ERROR_OUT_OF_DATE_KHR);
+        }
+        uint64_t presentId = 0;
+        if (auto* ids = FindStruct<VkPresentIdKHR>(info->pNext, VK_STRUCTURE_TYPE_PRESENT_ID_KHR)) {
+            if (ids->swapchainCount == 1 && ids->pPresentIds) presentId = ids->pPresentIds[0];
+            if (!xemfg_standalone::ValidPresentId(ids->swapchainCount, info->swapchainCount, presentId, chain->lastPresentId)) {
+                chain->Invalidate("invalid_present_id");
+                return finish(VK_ERROR_OUT_OF_DATE_KHR);
+            }
         }
         // Any queue of the device may present (idTech presents from an out-of-band queue of another family); one
         // the host does not know keeps the game's own chains for the rest of the session. Only releasing the chain
@@ -1904,11 +2081,7 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
         const bool foreign = knownQueue && presentFamily != host.family;
         if (!knownQueue || (foreign && !EnsureForeignFamily(*chain, presentFamily))) {
             const char* fault = !knownQueue ? "present_queue_unknown" : "present_queue_family";
-            chain->broken = true;
-            {
-                std::lock_guard hostLock(host.mutex);
-                host.failure = fault;
-            }
+            chain->Invalidate(fault);
             NoteReason(fault);
             char handle[32];
             snprintf(handle, sizeof(handle), "%p", static_cast<void*>(queue));
@@ -1921,16 +2094,22 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
             Log("vk_present_queue", "\"family\":" + std::to_string(presentFamily) + ",\"host_family\":" + std::to_string(host.family) +
                 ",\"ownership_transfer\":true");
         // Game queue: its semaphores, the image to GENERAL, then the bridge value the application queue waits for.
-        uint64_t bridgeValue = 0;
-        {
-            std::lock_guard bridgeLock(host.mutex);
-            bridgeValue = ++host.bridgeValue;
-        }
-        auto* bridge = xvk::Own<xvk::Fence>(host.bridge.Get());
-        bridge->ClaimSignal(bridgeValue);
         std::vector<VkSemaphoreSubmitInfo> waits;
         for (uint32_t i = 0; i < info->waitSemaphoreCount; ++i)
             waits.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, info->pWaitSemaphores[i], 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+        auto* bridge = xvk::Own<xvk::Fence>(host.bridge.Get());
+        std::unique_lock bridgeLock(host.bridgeMutex);
+        // A later signal on a different queue must not retire an earlier chain's buffers first.
+        // Skip failed submissions: the corresponding timeline value can never be waited on.
+        if (const uint64_t prior = host.timeline.WaitBefore(queue))
+            waits.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, bridge->semaphore(), prior,
+                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+        const uint64_t bridgeValue = host.timeline.Reserve();
+        if (!bridge->ClaimSignal(bridgeValue)) {
+            bridgeLock.unlock();
+            chain->Invalidate("bridge_signal");
+            return finish(VK_ERROR_OUT_OF_DATE_KHR);
+        }
         VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, bridge->semaphore(), bridgeValue, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
         // Another family presents: its queue releases the image to the host family (the application queue acquires
         // it below).
@@ -1944,29 +2123,36 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
         submit.signalSemaphoreInfoCount = 1;
         submit.pSignalSemaphoreInfos = &signal;
         // The bridge batch consumes the game's semaphores: the present fence (maintenance1) is signaled with it.
-        const VkResult submitted = host.vk.vkQueueSubmit2(queue, 1, &submit, presentFence);
-        presentFence = VK_NULL_HANDLE;
-        waitsConsumed = true;
-        if (submitted != VK_SUCCESS) {
-            chain->broken = true;
-            Log("vk_takeover_released", "\"reason\":\"bridge_submit\",\"result\":" + std::to_string(int(submitted)));
-            return finish(submitted == VK_ERROR_DEVICE_LOST ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR);
+        attempted = true;
+        const VkResult submitted = host.vk.vkQueueSubmit2(queue, 1, &submit, fenceAt(0));
+        if (submitted == VK_SUCCESS) {
+            host.timeline.Submitted(queue);
+            chain->lastBridge = bridgeValue;
         }
-        chain->lastBridge = bridgeValue;
-        host.appQueue->Wait(host.bridge.Get(), bridgeValue);
+        bridgeLock.unlock();
+        if (submitted != VK_SUCCESS) {
+            chain->Invalidate("bridge_submit");
+            Log("vk_takeover_released", "\"reason\":\"bridge_submit\",\"result\":" + std::to_string(int(submitted)));
+            return finish(submitted);
+        }
+        if (FAILED(host.appQueue->Wait(host.bridge.Get(), bridgeValue))) {
+            chain->Invalidate("bridge_wait");
+            return finish(VK_ERROR_DEVICE_LOST);
+        }
         if (foreign &&
             FAILED(xvk::Own<xvk::CommandQueue>(host.appQueue.Get())->SubmitHost(chain->acquireForeign[index], nullptr, 0, nullptr, 0, VK_NULL_HANDLE))) {
-            chain->broken = true;
+            chain->Invalidate();
             Log("vk_takeover_released", "\"reason\":\"acquire_submit\"");
             return finish(VK_ERROR_DEVICE_LOST);
         }
-        chain->acquired = -1;
+        chain->acquisition = {};
         const uint64_t baseFrame = chain->presents + 1;
         const uint32_t frameId = chain->frameId;
         const int64_t now = Now();
         const float frameMs = float(Milliseconds(now - chain->lastPresent));
         chain->lastPresent = now;
         bool tagged = false;
+        const char* refused = nullptr;
         {
             xess_mod::VulkanHostCallScope scope;
             InputSlot* slot = nullptr;
@@ -1974,7 +2160,7 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
                 std::lock_guard inputs(host.mutex);
                 slot = SlotFor(host, baseFrame);
             }
-            if (slot) {
+            if (slot && !chain->control.restart) {
                 const DlssInputs& in = slot->inputs;
                 xefg_swapchain_d3d12_resource_data_t depth{};
                 depth.type = XEFG_SWAPCHAIN_RES_DEPTH;
@@ -2014,7 +2200,10 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
                 dynamic = gDynamic;
             }
             bool dynamicOff = false;
-            if (!chain->hosted && gStandalone.load() && canGenerate && dynamic.enabled) {
+            // fgoff.1: XeMFG standalone's Off holds XeFG at 1X as Dynamic's 1X does (OptiScaler's hosted chains keep
+            // their own switch).
+            const bool fixedOff = !chain->hosted && gStandalone.load() && gOff.load();
+            if (!chain->hosted && gStandalone.load() && canGenerate && dynamic.enabled && !fixedOff) {
                 if (!chain->dynamicRan) chain->dynamic.Restart();
                 const uint64_t tick = GetTickCount64();
                 if (!chain->refreshCheckedMs || tick - chain->refreshCheckedMs >= 2000) {
@@ -2028,7 +2217,7 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
                 frame.presentMs = chain->waitableMs + chain->lastPresentMs;
                 frame.refreshFps = double(chain->refreshHz);
                 frame.focus = xemfg_standalone::WindowFocus(chain->window);
-                frame.frames = chain->dynamicOff ? 1 : chain->framesApplied ? chain->framesApplied : frames;
+                frame.frames = chain->dynamicOff ? 1 : chain->control.frames ? chain->control.frames : frames;
                 dynamic.maxFrames = frames;
                 dynamic.limitFps = gStandaloneFpsLimit.load();
                 const uint32_t wanted = chain->dynamic.Update(frame, dynamic);
@@ -2046,17 +2235,14 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
                 if (!dynamic.enabled && chain->dynamic.Active()) chain->dynamic.Reset();
                 chain->dynamicRan = false;
                 frame_gen_target::Publish(frame_gen_target::Source::eXemfg, false, 0.0f, 0, 0);
+                if (canGenerate && fixedOff) dynamicOff = true;
             }
-            const bool enabled = canGenerate && !dynamicOff;
-            if (enabled != chain->enabledApplied) {
-                rt.xefgSwapChainSetEnabled(chain->fg, enabled ? 1 : 0);
-                chain->enabledApplied = enabled;
-            }
-            // Hosted 1X (Dynamic MFG turned generation off) keeps XeFG's count: nothing changes when it comes back.
-            const bool keepCount = (chain->hosted && chain->targetFrames < 2) || dynamicOff;
-            if (!keepCount && frames != chain->framesApplied) {
-                if (rt.xefgSwapChainSetNumInterpolatedFrames(chain->fg, frames - 1) == XEFG_SWAPCHAIN_RESULT_SUCCESS)
-                    chain->framesApplied = frames;
+            const bool generate = canGenerate && !dynamicOff;
+            refused = chain->control.Apply(rt, chain->fg, generate ? frames : 0u, generate, frameId,
+                XEFG_SWAPCHAIN_RESULT_SUCCESS, XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT);
+            if (refused) {
+                chain->dynamicRan = dynamicOff = false;
+                frame_gen_target::Publish(frame_gen_target::Source::eXemfg, false, 0.0f, 0, 0);
             }
             chain->dynamicOff = dynamicOff;
             if (chain->debugView != chain->debugViewApplied &&
@@ -2066,7 +2252,6 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
                 // In the log, since XeFG's purple debug bars look like a broken output.
                 Log("vk_debug_view", std::string("\"enabled\":") + (chain->debugView ? "true" : "false"));
             }
-            rt.xefgSwapChainSetPresentId(chain->fg, frameId);
             rt.xellAddMarkerData(host.xell, frameId, XELL_RENDERSUBMIT_END);
             rt.xellAddMarkerData(host.xell, frameId, XELL_PRESENT_START);
         }
@@ -2092,27 +2277,38 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
             if ((chain->presents & 63) == 0) rt.xefgSwapChainGetLastPresentStatus(chain->fg, &chain->status);
         }
         ++chain->presents;
-        ++gBasePresents;
-        {
+        if (SUCCEEDED(presented) && presented != DXGI_STATUS_OCCLUDED) {
+            ++gBasePresents;
             std::lock_guard fpsLock(gFpsMutex);
             gFps.Add(GetTickCount64(), gBasePresents.load(), xvk::PresentCount());
         }
         // The game's present id (VK_KHR_present_id/present_id2): its present wait on this chain returns once the
         // frame went to XeFG.
-        uint64_t presentId = 0;
-        if (auto* ids = FindStruct<VkPresentIdKHR>(info->pNext, VK_STRUCTURE_TYPE_PRESENT_ID_KHR); ids && ids->swapchainCount && ids->pPresentIds)
-            presentId = ids->pPresentIds[0];
         if (auto* ids = FindStruct<VkPresentId2KHR>(info->pNext, VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR); ids && ids->swapchainCount && ids->pPresentIds)
             presentId = ids->pPresentIds[0];
-        if (presentId > chain->lastPresentId) {
+        if (SUCCEEDED(presented) && presented != DXGI_STATUS_OCCLUDED && presentId > chain->lastPresentId) {
             chain->lastPresentId = presentId;
             chain->presented.notify_all();
         }
         if (FAILED(presented)) {
-            chain->broken = true;
+            chain->Invalidate(xvk::SurfaceBroken(chain->window) ? "layer_swapchain" : nullptr);
             Log("vk_takeover_released", "\"reason\":\"proxy_present\",\"hresult\":" + std::to_string(presented));
             return finish(VK_ERROR_OUT_OF_DATE_KHR);
         }
+        bool refusalChanged = false;
+        {
+            std::lock_guard reportLock(chain->reportMutex);
+            auto& report = chain->report;
+            refusalChanged = report.refusal != refused;
+            report.refusal = refused;
+            report.generating = presented != DXGI_STATUS_OCCLUDED && (chain->control.Generating() || chain->dynamicOff);
+            report.restart = chain->control.restart;
+            report.frames = chain->dynamicOff ? 1 : chain->control.frames;
+            report.dynamic = chain->dynamicRan;
+            report.capped = chain->dynamicRan && chain->dynamic.CapActive();
+            report.targetMilli = chain->dynamicRan ? uint32_t(chain->dynamic.TargetFps() * 1000.0 + 0.5) : 0;
+        }
+        if (refusalChanged) Log("vk_generation_control", std::string("\"reason\":\"") + (refused ? refused : "accepted") + "\"");
         if (chain->presents == 1 || (chain->presents % 600) == 0)
             Log("vk_present", "\"presents\":" + std::to_string(chain->presents) + ",\"tagged\":" + (tagged ? "true" : "false") +
                 ",\"frames_presented\":" + std::to_string(chain->status.framesPresented) + ",\"fg_result\":" +
@@ -2121,11 +2317,7 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
                           : gGenerationUninitialized.load() != chain->uninitialized ? "xefg_not_initialized" : nullptr;
         if (fault) {
             // XeFG stopped generating (or never started): the game gets its chain back for the rest of the session.
-            chain->broken = true;
-            {
-                std::lock_guard hostLock(host.mutex);
-                host.failure = fault;
-            }
+            chain->Invalidate(fault);
             NoteReason(fault);
             Log("vk_takeover_released", std::string("\"reason\":\"") + fault + "\"");
             return finish(VK_ERROR_OUT_OF_DATE_KHR);
@@ -2133,11 +2325,7 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
         if (xvk::SurfaceBroken(chain->window)) {
             // The layer could not create its swap chain on the window (its frames are dropped): give the window back
             // to the game for the rest of the session.
-            chain->broken = true;
-            {
-                std::lock_guard hostLock(host.mutex);
-                host.failure = "layer_swapchain";
-            }
+            chain->Invalidate("layer_swapchain");
             NoteReason("layer_swapchain");
             Log("vk_takeover_released", "\"reason\":\"layer_swapchain\"");
             return finish(VK_ERROR_OUT_OF_DATE_KHR);
@@ -2150,7 +2338,7 @@ bool QueuePresentImpl(VkQueue queue, const VkPresentInfoKHR* info, VkResult& res
             return finish(VK_ERROR_OUT_OF_DATE_KHR);
         return finish(VK_SUCCESS);
     } catch (...) {
-        chain->broken = true;
+        chain->Invalidate();
         return finish(VK_ERROR_OUT_OF_DATE_KHR);
     }
 }
@@ -2211,7 +2399,8 @@ VkResult AfterNativePresent(VkQueue queue, const VkPresentInfoKHR* info, VkResul
         auto device = gDevices.find(record.device);
         if (device == gDevices.end()) return result;
         HostDevice& host = *device->second;
-        if (!host.failure.empty() || !InputsRecent(host)) return result;
+        if (host.nativeOnly.load() || !InputsRecent(host)) return result;
+        if (auto active = host.active.lock(); active && !active->retired) return result;
         if (record.requested) {
             // Once per chain: a game that ignores out-of-date keeps its native chain.
             if (record.presents == record.requestedAt + 600) Log("vk_takeover_ignored", "\"presents\":" + std::to_string(record.presents));
@@ -2272,10 +2461,11 @@ bool PrepareSlot(HostDevice& host, InputSlot& slot, const DlssInputs& in)
 {
     const DXGI_FORMAT motionFormat = (in.motionFormat == VK_FORMAT_R32G32_SFLOAT || in.motionFormat == VK_FORMAT_R32G32B32A32_SFLOAT)
                                          ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R16G16_FLOAT;
-    if (slot.depth && slot.motion && slot.width == in.renderWidth && slot.height == in.renderHeight && slot.motionFormat == motionFormat)
+    if (slot.depth && slot.motion && slot.depthView && slot.motionView &&
+        slot.width == in.renderWidth && slot.height == in.renderHeight && slot.motionFormat == motionFormat)
         return true;
-    slot.depth.Reset();
-    slot.motion.Reset();
+    // A partial allocation or a timed-out init must not match the old size on a later call.
+    slot = {};
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, in.renderWidth, in.renderHeight, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0},
                              D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
@@ -2339,12 +2529,13 @@ bool RecordInputsFor(const std::shared_ptr<HostDevice>& hostPtr, const std::shar
                 std::to_string(int(in.motionFormat)) + ",\"inverted\":" + (in.depthInverted ? "true" : "false") + ",\"low_res_mv\":" +
                 (in.motionLowRes ? "true" : "false") + ",\"jittered_mv\":" + (in.motionJittered ? "true" : "false") + ",\"flags_known\":" +
                 (in.flagsKnown ? "true" : "false"));
-        if (!chain || !host.layer || !EnsureCopyPipelines(host)) return false;
+        if (!chain || chain->retired || chain->broken || host.inputOwner.lock() != chain ||
+            !host.layer || !EnsureCopyPipelines(host)) return false;
         uint64_t frame = 0;
         {
             // The base frame being recorded is the one the next present of the chain shows.
             std::unique_lock chainLock(chain->mutex, std::try_to_lock);
-            if (!chainLock.owns_lock()) return false;
+            if (!chainLock.owns_lock() || chain->retired || chain->broken) return false;
             frame = chain->presents + 1;
         }
         InputSlot& slot = host.slots[frame % kInputSlots];
@@ -2491,22 +2682,29 @@ Snapshot ReadSnapshot() noexcept
         }
         std::lock_guard lock(gMutex);
         snapshot.deviceReady = !gDevices.empty();
+        snapshot.reason = gLastReason;
         for (const auto& [handle, chain] : gFakes) {
+            if (chain->broken || chain->retired) continue;
+            std::lock_guard reportLock(chain->reportMutex);
+            const auto& report = chain->report;
             snapshot.active = true;
-            snapshot.frames = chain->dynamicOff ? 1 : chain->framesApplied;   // Dynamic MFG's 1X
-            snapshot.dynamic = chain->dynamicRan;
-            snapshot.dynamicCap = chain->dynamicRan && chain->dynamic.CapActive();
-            snapshot.dynamicTargetMilli = chain->dynamicRan ? uint32_t(chain->dynamic.TargetFps() * 1000.0 + 0.5) : 0;
+            snapshot.generating = report.generating;
+            snapshot.frames = report.frames;
+            snapshot.dynamic = report.dynamic;
+            snapshot.dynamicCap = report.capped;
+            snapshot.dynamicTargetMilli = report.targetMilli;
+            snapshot.restartNeeded = report.restart;
+            snapshot.reason = report.refusal ? report.refusal : "";
+            if (report.generating) break;
         }
         for (const auto& [handle, host] : gDevices) {
-            snapshot.inputFrames += host->inputFrames;
+            snapshot.inputFrames += host->inputFrames.load();
             snapshot.hosted = snapshot.hosted || host->hosted;
         }
-        snapshot.restartNeeded = snapshot.enabled && !snapshot.deviceReady && gDeviceWhileOff.load();
-        snapshot.state = snapshot.active ? "active"
+        snapshot.restartNeeded = snapshot.restartNeeded || (snapshot.enabled && !snapshot.deviceReady && gDeviceWhileOff.load());
+        snapshot.state = snapshot.active ? (snapshot.restartNeeded ? "restart" : snapshot.generating ? "active" : "waiting")
             : snapshot.hosted ? "waiting"
             : (snapshot.enabled ? (snapshot.deviceReady ? "waiting" : gDeviceDeclined.load() ? "unavailable" : "no_device") : "off");
-        snapshot.reason = gLastReason;
         if (gRuntimeTried.load() && !gRuntime.ready) {
             snapshot.runtimeSearch = xess_runtime_search::Utf8(gRuntime.search.recommended.wstring());
             snapshot.runtimeGame = xess_runtime_search::Utf8(gRuntime.search.gameFolder.wstring());
@@ -2587,7 +2785,7 @@ VkResult CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info, 
         std::shared_ptr<FakeChain> previous = info->oldSwapchain ? FindFake(info->oldSwapchain) : nullptr;
         if (previous) {
             std::lock_guard lock(previous->mutex);
-            if (!previous->retired) ReleaseFake(*previous);
+            if (!previous->retired && !ReleaseFake(previous)) return VK_ERROR_INITIALIZATION_FAILED;
         }
         VkSwapchainCreateInfoKHR local = *info;
         local.flags &= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
@@ -2603,7 +2801,7 @@ VkResult CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info, 
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         chain->hosted = true;
-        chain->targetFrames = chain->framesApplied;   // until OptiScaler sets its count
+        chain->targetFrames = chain->control.frames;   // until OptiScaler sets its count
         const auto handle = reinterpret_cast<VkSwapchainKHR>(chain.get());
         {
             std::lock_guard lock(gMutex);
@@ -2647,14 +2845,16 @@ VkResult WaitForPresent(VkSwapchainKHR swapchain, uint64_t presentId, uint64_t t
         if (!chain) return VK_ERROR_SURFACE_LOST_KHR;
         std::unique_lock lock(chain->mutex);
         auto done = [&] { return chain->lastPresentId >= presentId || chain->broken || chain->retired; };
-        if (!done()) {
-            if (!timeout) return VK_TIMEOUT;
-            // The game waits for ids it presented already (they are recorded at QueuePresent); a longer wait means an
-            // id it never presents to this chain, and an unbounded wait would hang it.
-            const auto limit = std::chrono::nanoseconds(std::min<uint64_t>(timeout, 2'000'000'000ull));
-            if (!chain->presented.wait_for(lock, limit, done)) return timeout == UINT64_MAX ? VK_SUCCESS : VK_TIMEOUT;
+        if (!done() && timeout) {
+            const auto limit = std::chrono::nanoseconds(std::min(timeout, xemfg_standalone::kPresentationWaitNs));
+            chain->presented.wait_for(lock, limit, done);
         }
-        return chain->broken || chain->retired ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
+        const auto status = xemfg_standalone::AfterPresentWait(chain->lastPresentId >= presentId,
+            chain->broken || chain->retired, timeout);
+        if (status == xemfg_standalone::PresentWait::eDelivered) return VK_SUCCESS;
+        if (status == xemfg_standalone::PresentWait::eTimeout) return VK_TIMEOUT;
+        if (!chain->broken && !chain->retired) chain->Invalidate("present_wait");
+        return VK_ERROR_OUT_OF_DATE_KHR;
     } catch (...) {
         return VK_ERROR_OUT_OF_DATE_KHR;
     }
@@ -2721,7 +2921,7 @@ VkResult AcquireNextImage(VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphor
 VkResult QueuePresent(VkQueue queue, const VkPresentInfoKHR* info) noexcept
 {
     VkResult result = VK_ERROR_SURFACE_LOST_KHR;
-    return QueuePresentImpl(queue, info, result) ? result : VK_ERROR_SURFACE_LOST_KHR;
+    return QueuePresentImpl(queue, info, result, true) ? result : VK_ERROR_SURFACE_LOST_KHR;
 }
 
 void SetHdrMetadata(VkSwapchainKHR swapchain, const VkHdrMetadataEXT* metadata) noexcept { SetHdrMetadataImpl(swapchain, metadata); }
@@ -2735,12 +2935,12 @@ VkResult ReleaseSwapchainImages(VkSwapchainKHR swapchain, uint32_t count, const 
         // The acquired back buffer goes back unpresented; the next acquisition hands out the same one again. Its
         // acquisition took a count of XeFG's frame-latency waitable (not a semaphore we can release) that only a
         // present gives back: the next acquisition uses that count instead of waiting for another.
-        for (uint32_t i = 0; i < count && indices; ++i)
-            if (chain->acquired >= 0 && indices[i] == uint32_t(chain->acquired)) {
-                chain->acquired = -1;
-                chain->latencyHeld = true;
-                Log("vk_release_image", "\"index\":" + std::to_string(indices[i]));
-            }
+        if (chain->retired || !chain->acquisition.Release(count, indices)) return VK_ERROR_UNKNOWN;
+        {
+            std::lock_guard inputs(chain->owner->mutex);
+            if (auto* slot = SlotFor(*chain->owner, chain->presents + 1)) slot->frame = 0;
+        }
+        Log("vk_release_image", "\"index\":" + std::to_string(indices[0]));
         return VK_SUCCESS;
     } catch (...) {
         return VK_ERROR_UNKNOWN;

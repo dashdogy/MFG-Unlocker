@@ -1,17 +1,24 @@
-[README](../README.md) · **Install** · [Using the menu](menu.md) · [Game compatibility](compatibility.md) · [OptiScaler](optiscaler.md) · [XeMFG](xemfg.md) · [Troubleshooting](troubleshooting.md)
+[README](../README.md) · **Install** · [Using the menu](menu.md) · [Game compatibility](compatibility.md) · [Games without DLSS](scene-feed.md) · [OptiScaler](optiscaler.md) · [XeMFG](xemfg.md) · [Troubleshooting](troubleshooting.md)
 
 # Install
 
-The download contains **`MFGUnlocker.dll`**. The menu is built in; no separate
-ReShade or external loader installation is needed. To run MFG Unlocker inside
-OptiScaler instead, install it as an OptiScaler plugin; see
-[OptiScaler](optiscaler.md).
+The download contains:
+
+- **`MFGUnlocker.dll`**, the mod. In games with DLSS Frame Generation, and for
+  XeMFG, this is the only file you install from it.
+- **Only for games without DLSS**, a folder you can ignore unless you have an
+  RTX card and the game never had DLSS. See
+  [Games without DLSS](scene-feed.md#setting-it-up).
+
+The menu is built in; no separate ReShade or external loader installation is
+needed. To run MFG Unlocker inside OptiScaler instead, install it as an
+OptiScaler plugin; see [OptiScaler](optiscaler.md).
 
 ## Steps
 
 1. Close the game. If upgrading, remove the old mod DLL first, as described
    under [Upgrade](#upgrade).
-2. Download `MFGUnlocker-v1.7.3.zip` from
+2. Download `MFGUnlocker-v1.8.0.zip` from
    [Releases](https://github.com/dashdogy/MFG-Unlocker/releases) and extract it.
 3. Rename `MFGUnlocker.dll` to **one** [supported filename](#supported-filenames)
    that the game loads early. [Game compatibility](compatibility.md) lists the
@@ -62,6 +69,11 @@ routes require the game's original Bink DLL.
 
 ## Upgrade
 
+From V1.7.3 or earlier: close the game and replace the installed DLL with the
+new one, keeping its filename. On the first launch the settings and logs beside
+the game's executable move into an `MFG-Unlocker` folder there, so your
+preferences carry over.
+
 From v1.4 or another single DLL release: close the game, delete the installed
 `RTXMFG.dll` (or the name you gave it), and install `MFGUnlocker.dll` under the
 same filename. Settings and logs keep their `RTXMFG` file names, so your
@@ -76,6 +88,8 @@ files, if installed. Preserve unrelated mods and their loaders.
 
 Close the game and remove the renamed MFG Unlocker DLL, or `MFGUnlocker.asi`
 from OptiScaler's plugins folder. Restore any original DLL you renamed to a
-`Hooked` filename. Keep `RTXMFG-Universal.json` if you want to retain your
-settings. The `RTXMFG-*.log` files in the game folder are diagnostics only and
-can be deleted.
+`Hooked` filename. Delete the `RTXMFG-Streamline` folder if you added it. In a
+game without DLSS, pick **DLAA** in the menu first if the mod had lowered the
+game's resolution. Keep the `MFG-Unlocker` folder beside the game's executable
+if you want to retain your settings. The `RTXMFG-*.log` files in it are
+diagnostics only and can be deleted.

@@ -33,6 +33,8 @@ add_test(NAME dlss5-replace-memory COMMAND Dlss5Tests replace-memory)
 add_test(NAME dlss5-auto-capacity COMMAND Dlss5Tests auto-capacity)
 # hdrbridge.1: unbounded color keeps its hue through the HDR bridge.
 add_test(NAME dlss5-hdr-bridge-hue COMMAND Dlss5Tests hdr-bridge)
+# dlss5import.2: passed through to another DLSS 5 mod as with Off; no device.
+add_test(NAME dlss5-other-mod COMMAND Dlss5Tests other-mod)
 
 # dx11nr.1: on the DirectX 11 route, native NGX's 0xBAD0000C fails closed (no direct provider).
 add_test(NAME dlss5-d3d11-out-of-date-fails-closed COMMAND Dlss5Tests d3d11-out-of-date)
@@ -62,6 +64,13 @@ target_compile_features(Dlss5PresetTests PRIVATE cxx_std_20)
 target_include_directories(Dlss5PresetTests PRIVATE "${NATIVE}")
 target_compile_definitions(Dlss5PresetTests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 add_test(NAME dlss5-presets COMMAND Dlss5PresetTests)
+
+# dlss5import.1: other DLSS 5 mods' saved settings (RenoDX DLSS, RenoDX DLSS5, OptiScaler [DlssNr]) as presets.
+add_executable(Dlss5ImportTests import_tests.cpp)
+target_compile_features(Dlss5ImportTests PRIVATE cxx_std_20)
+target_include_directories(Dlss5ImportTests PRIVATE "${NATIVE}")
+target_compile_definitions(Dlss5ImportTests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+add_test(NAME dlss5-import COMMAND Dlss5ImportTests)
 
 # Shared OptiScaler menu key (dlss5.8c).
 add_executable(OptiScalerMenuKeyTests menu_key_tests.cpp)

@@ -3,6 +3,7 @@
 // presented-frame count. Deterministic; no GPU, window or game.
 #include "present_counter.h"
 #include "vsync_control.h"
+#include <dxgi.h>
 #include <cstdio>
 
 namespace
@@ -135,6 +136,62 @@ void VsyncCases()
         && snapshot.originalInterval == 1, "DXGI Off path unchanged and reported as DXGI");
 }
 
+// vsyncdefault.1: Game that the player never chose is Off on a chain whose frame generation the mod adds (SceneFeed's
+// seat); a choice made in the menu stands either way, and the game's own frame generation keeps the game's V-Sync.
+vsync_control::Submission PresentOnce(uint32_t interval, uint32_t flags, bool added)
+{
+    const auto present = vsync_control::BeforeApplicationPresent(interval, flags, true, added);
+    vsync_control::AfterApplicationPresent(present, S_OK);
+    return present;
+}
+
+void DefaultCases()
+{
+    using vsync_control::AppliedMode;
+    Check(AppliedMode(0, false, true) == 1 && AppliedMode(2, false, true) == 1 && AppliedMode(1, false, true) == 1,
+        "unchosen Game, On or Off on an added chain applies Off");
+    Check(AppliedMode(0, true, true) == 0 && AppliedMode(0, false, false) == 0 && AppliedMode(1, true, false) == 1,
+        "a chosen mode, or any mode on the game's own frame generation, applies as saved");
+
+    vsync_control::Configure(0);
+    auto present = PresentOnce(1, 0, true);
+    auto snapshot = vsync_control::ReadSnapshot();
+    Check(present.interval == 0 && present.off && present.defaulted && snapshot.defaultOff && snapshot.matched
+        && snapshot.overrideApplied && snapshot.originalInterval == 1 && snapshot.submittedInterval == 0
+        && snapshot.failure == Failure::eNone, "unchosen Game on an added chain: Off by the default, reported");
+    present = PresentOnce(1, 0, false);
+    snapshot = vsync_control::ReadSnapshot();
+    Check(present.interval == 1 && !present.off && !snapshot.defaultOff && !snapshot.matched
+        && snapshot.failure == Failure::eNone, "unchosen Game on the game's own frame generation: its interval");
+    present = PresentOnce(1, DXGI_PRESENT_TEST, true);
+    Check(present.interval == 1 && !present.off && !present.report, "a TEST present is never changed");
+
+    vsync_control::Configure(0, true);
+    present = PresentOnce(1, 0, true);
+    snapshot = vsync_control::ReadSnapshot();
+    Check(present.interval == 1 && !present.off && !snapshot.defaultOff && snapshot.failure == Failure::eNone,
+        "Game chosen in the menu stands on an added chain");
+
+    vsync_control::Configure(1, true);
+    present = PresentOnce(1, 0, true);
+    snapshot = vsync_control::ReadSnapshot();
+    Check(present.interval == 0 && present.off && !present.defaulted && !snapshot.defaultOff && snapshot.overrideApplied,
+        "Off chosen in the menu is Off, not by the default");
+    vsync_control::Configure(1, false);
+    present = PresentOnce(1, 0, false);
+    Check(present.interval == 0 && present.off && !present.defaulted, "a saved Off is Off on any chain");
+
+    vsync_control::Configure(2, false);
+    present = PresentOnce(1, 0, true);
+    Check(present.interval == 0 && present.off && present.defaulted, "an unchosen legacy On is Off on an added chain");
+    vsync_control::Configure(2, true);
+    present = PresentOnce(1, 0, true);
+    snapshot = vsync_control::ReadSnapshot();
+    Check(present.interval == 1 && !present.off && snapshot.failure == Failure::eRuntimeUnavailable,
+        "a chosen legacy On stays the game's interval, reported as unavailable");
+    vsync_control::Configure(0);
+}
+
 void TelemetryCases()
 {
     using frame_telemetry::DlssgPresentedCounter;
@@ -216,12 +273,60 @@ void TelemetryCases()
     Check(rate >= 59'000 && rate <= 61'000, "batches of one (no generated frames) measure the real rate");
     Check(DlssgPresentedRateMilli(start, end, 0, frequency, static_cast<uint64_t>(tick - realStart), tick) == 0,
         "no real frames in the window is no measurement");
+
+    // SceneFeed's seat: one sample per real frame of its own, whatever the interval trace saw (alpha.26).
+    using frame_telemetry::SeatPresentedRateMilli;
+    using frame_telemetry::SeatPresentedTotals;
+    SeatPresentedTotals seat{};
+    const auto seatRun = [&](unsigned frames, uint32_t presented) {
+        for (unsigned frame = 0; frame < frames; ++frame)
+        {
+            tick += frameTicks;
+            ++seat.frames;
+            seat.presented += presented;
+            seat.lastTicks = tick;
+        }
+    };
+    seatRun(3, 6);
+    SeatPresentedTotals seatStart = seat;
+    const int64_t seatWindow = tick;
+    seatRun(30, 6);
+    rate = SeatPresentedRateMilli(seatStart, seat, frequency, static_cast<uint64_t>(tick - seatWindow), tick);
+    Check(rate >= 359'000 && rate <= 361'000, "the seat at 6x and 60 real fps: 360 DLSS fps");
+    Check(SeatPresentedRateMilli(seatStart, seat, frequency, static_cast<uint64_t>(tick - seatWindow), tick + frequency) == 0,
+        "a stale seat sample is no measurement");
+    seatStart = seat;
+    const int64_t oneFrame = tick;
+    seatRun(1, 6);
+    Check(SeatPresentedRateMilli(seatStart, seat, frequency, static_cast<uint64_t>(tick - oneFrame), tick) == 0,
+        "one seat frame in the window is no measurement");
+    seatStart = seat;
+    const int64_t batchesOfOne = tick;
+    seatRun(30, 1);
+    rate = SeatPresentedRateMilli(seatStart, seat, frequency, static_cast<uint64_t>(tick - batchesOfOne), tick);
+    Check(rate >= 59'000 && rate <= 61'000, "seat batches of one measure the real rate");
+
+    // dmfgmax.3: the seat's real rate, whatever the batch (Fallen Order read 1.0 real at 118 DLSS from the trace).
+    using frame_telemetry::SeatRealRateMilli;
+    seatStart = seat;
+    const int64_t realWindow = tick;
+    seatRun(30, 2);
+    rate = SeatRealRateMilli(seatStart, seat, frequency, static_cast<uint64_t>(tick - realWindow), tick);
+    Check(rate >= 59'000 && rate <= 61'000, "the seat's real rate at 2x and 60 real fps is 60");
+    Check(SeatRealRateMilli(seatStart, seat, frequency, static_cast<uint64_t>(tick - realWindow), tick + frequency) == 0,
+        "a stale seat sample is no real rate");
+    seatStart = seat;
+    const int64_t realOne = tick;
+    seatRun(1, 2);
+    Check(SeatRealRateMilli(seatStart, seat, frequency, static_cast<uint64_t>(tick - realOne), tick) == 0,
+        "one seat frame in the window is no real rate");
 }
 }
 
 int main()
 {
     VsyncCases();
+    DefaultCases();
     TelemetryCases();
     std::printf("vulkan_menu_status checks=%u failures=%u\n", gChecks, gFailures);
     return gFailures ? 1 : 0;

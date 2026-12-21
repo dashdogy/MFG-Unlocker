@@ -2,8 +2,15 @@
 // informed by ReShade 6.8.0 (Patrick Mours, BSD-3-Clause OR MIT): create first,
 // then own a proxy with an explicit lifetime. No ReShade code is linked.
 #include "overlay_dxgi_proxy.h"
+#include "overlay_adapter_parent.h"
 #include "overlay_native.h"
+#include "single_overlay.h"
+#include "fromsoft_fps.h"
+#include "fromsoft_fps_policy.h"
 #include "overlay_dx12.h"
+#include "ampere_flip_metering.h"
+#include "ampere_presentation.h"
+#include "ampere_provider_arch.h"
 #include "overlay_dx11.h"
 #include "overlay_graphics_api.h"
 #include "overlay_install.h"
@@ -13,11 +20,21 @@
 #include "vsync_control.h"
 #include "latency_probe.h"
 #include "latency_probe_ring.h"
+#include "mod_folder.h"
+#include "scene_feed/camera_only_present.h"
+#include "scene_feed/census_d3d11.h"
+#include "scene_feed/census_d3d12.h"
+#include "scene_feed/live.h"
+#include "scene_feed/live_host.h"
+#include "scene_feed/seat_dlssg.h"
 #include <d3d12.h>
 #include <intrin.h>
 #include <mutex>
 #if MFG_UNLOCK_XESS
 #include "overlay_back_buffers.h"
+#include "scene_feed/fullscreen_policy.h"
+#include "scene_feed/discovery.h"
+#include "scene_feed/opti_factory.h"
 #include "xess/xess_mod.h"
 #include "xess/d3d12_host.h"
 #include "xess/live_move_policy.h"
@@ -63,6 +80,75 @@ template<class T> struct Lease {
     explicit Lease(T* p) noexcept : object(p) { object->AddRef(); }
     ~Lease() { object->Release(); }
 };
+// eldenfps.2 (FromSoftware's engine only: fromsoft_fps::FullscreenRefresh is 0 anywhere else). A 60 Hz or unspecified refresh
+// in the fullscreen mode the game asks for gets the display's own rate, and each fullscreen change is logged with
+// the display's resulting mode, a dozen lines at most.
+std::atomic<unsigned> fullscreenLines{0};
+bool FullscreenLine() noexcept { return fullscreenLines.fetch_add(1,std::memory_order_relaxed)<12; }
+bool RaiseFullscreenRate(DXGI_RATIONAL& rate) noexcept {
+    const unsigned hertz=fromsoft_fps::FullscreenRefresh();
+    if (!fromsoft_fps::RaiseRefresh(rate.Numerator,rate.Denominator,hertz)) return false;
+    rate.Numerator=hertz; rate.Denominator=1;
+    return true;
+}
+void DisplayMode(HWND window,wchar_t* text,size_t count) noexcept {
+    const HMONITOR monitor=window?MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST)
+        :MonitorFromWindow(nullptr,MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW info{}; info.cbSize=sizeof(info);
+    DEVMODEW mode{}; mode.dmSize=sizeof(mode);
+    if (!monitor||!GetMonitorInfoW(monitor,&info)||!EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode)) {
+        swprintf_s(text,count,L"unknown"); return;
+    }
+    swprintf_s(text,count,L"%lux%lu @ %lu Hz",mode.dmPelsWidth,mode.dmPelsHeight,mode.dmDisplayFrequency);
+}
+#if MFG_UNLOCK_XESS
+// d3d12dlss.1 (scene_feed/live_policy.h PlanOutput): the size of the mode `window`'s display is in.
+bool DisplaySize(HWND window,UINT& width,UINT& height) noexcept {
+    width=height=0;
+    const HMONITOR monitor=window?MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST):nullptr;
+    MONITORINFOEXW info{}; info.cbSize=sizeof(info);
+    DEVMODEW mode{}; mode.dmSize=sizeof(mode);
+    if (!monitor||!GetMonitorInfoW(monitor,&info)||!EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode)) return false;
+    width=mode.dmPelsWidth; height=mode.dmPelsHeight;
+    return width&&height;
+}
+// A game window in fullscreen: its chain in exclusive fullscreen, or a top-level window without a caption (the popup a
+// game makes for fullscreen). A window with a caption is windowed: its chain stays the game's size.
+bool FullscreenWindow(HWND window,bool exclusive) noexcept {
+    if (exclusive) return true;
+    if (!window) return false;
+    const LONG_PTR style=GetWindowLongPtrW(window,GWL_STYLE);
+    return !(style&WS_CHILD)&&(style&WS_CAPTION)!=WS_CAPTION;
+}
+// What SceneFeed's DLSS-G chain presents at for the game's size: the display's where PlanOutput scales, else the game's.
+scene_feed::live_policy::OutputPlan SceneOutput(bool capable,HWND window,bool exclusive,UINT width,UINT height) noexcept {
+    UINT displayWidth=0,displayHeight=0;
+    const bool allowed=capable&&FullscreenWindow(window,exclusive)&&DisplaySize(window,displayWidth,displayHeight);
+    return scene_feed::live_policy::PlanOutput(allowed,width,height,displayWidth,displayHeight);
+}
+// fromsoftres.1: a borderless game window whose chain presents at its display's size covers the display (a game that sized
+// its window to its own resolution would otherwise show the display-sized chain shrunk into it). Exclusive fullscreen is
+// DXGI's to size. Posted to the window's thread (SWP_ASYNCWINDOWPOS): the game's resize may run on a thread that thread
+// waits for.
+void CoverDisplay(HWND window,bool exclusive) noexcept {
+    if (exclusive||!window||!IsWindow(window)) return;
+    const HMONITOR monitor=MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{}; info.cbSize=sizeof(info);
+    RECT now{};
+    if (!monitor||!GetMonitorInfoW(monitor,&info)||!GetWindowRect(window,&now)) return;
+    const RECT& display=info.rcMonitor;
+    if (now.left==display.left&&now.top==display.top&&now.right==display.right&&now.bottom==display.bottom) return;
+    const BOOL moved=SetWindowPos(window,nullptr,display.left,display.top,display.right-display.left,display.bottom-display.top,
+        SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+    static std::atomic<unsigned> lines{0};
+    if (lines.fetch_add(1)<8) {
+        wchar_t line[220]{};
+        swprintf_s(line,L"MFG_PROXY_UI SceneFeed DLSS-G chain at the display's size: the borderless window %ldx%ld covers the display %ldx%ld (asked=%d)",
+            now.right-now.left,now.bottom-now.top,display.right-display.left,display.bottom-display.top,int(moved));
+        single_module::Log(line);
+    }
+}
+#endif
 constexpr GUID factoryId = {0x95f71528,0xa89b,0x4d8a,{0xa3,0x15,0x60,0xca,0x09,0x12,0x10,0x01}};
 constexpr GUID chainId = {0x95f71528,0xa89b,0x4d8a,{0xa3,0x15,0x60,0xca,0x09,0x12,0x10,0x02}};
 constexpr IID factoryIids[] = {__uuidof(IDXGIFactory),__uuidof(IDXGIFactory1),__uuidof(IDXGIFactory2),
@@ -144,6 +230,27 @@ void WrapSwapchain(IDXGISwapChain** result, IUnknown* queue, IDXGIFactory* paren
 void WrapStreamlineBase(IDXGISwapChain** result, IUnknown* queue) noexcept;
 #if MFG_UNLOCK_XESS
 bool WrapHostSwapchain(IDXGISwapChain** result, IUnknown* queue, IDXGIFactory* parent) noexcept;
+bool WrapSceneSeatSwapchain(IDXGISwapChain** result, IUnknown* queue, IDXGIFactory* parent) noexcept;
+// xemfgseat.1 (scene_feed/fullscreen_policy.h): the proxy WrapHostSwapchain made is SceneFeed's XeMFG seat: V-Sync Off
+// while unchosen, and with `emulate` it answers the game's fullscreen calls (and tears, with `tearing`).
+void SceneHostChain(IDXGISwapChain* wrapped, bool emulate, bool startFullscreen, IDXGIOutput* output, bool tearing) noexcept;
+// d3d12dlss.1: the proxy WrapSceneSeatSwapchain made may present at its display's size (`capable`); `game`, when the chain
+// was created at the display's size for a game that renders at game->Width x game->Height.
+// optigaps.1: `hdr10`, the chain was made R10G10B10A2 for a game asking for FP16: the game gets FP16 buffers of its own
+// (`game`), each Present encodes them as HDR10.
+void SceneSeatOutput(IDXGISwapChain* wrapped, bool capable, const DXGI_SWAP_CHAIN_DESC1* game, bool hdr10 = false) noexcept;
+// optigaps.1: a DirectX 12 game asking for FP16 (scRGB) gets an HDR10 chain where a frame generator presents it (the
+// DLSS-G seat's chain, OptiScaler's on its FG input route): DLSS-G and XeFG generate nothing on FP16. [SceneFeed] Hdr10.
+bool Hdr10Chain(DXGI_FORMAT gameFormat) noexcept;
+// optigaps.1: OptiScaler's chain asked for in FP16 on this thread and made R10G10B10A2 (the factory's creation), for
+// WrapSwapchain's proxy; the game's own description.
+thread_local bool tOptiHdr10 = false;
+#endif
+// The API of a swapchain creation's device argument; anything unknown takes the D3D12 session (dx11menu.1).
+enum class CreationApi { eOther, eD3D12, eD3D11, eD3D10 };
+CreationApi DeviceApi(IUnknown* queue) noexcept;
+#if MFG_UNLOCK_XESS
+void ObserveOptiFactory(IDXGIFactory* factory, unsigned version) noexcept;
 #endif
 class FactoryProxy final : public IDXGIFactory7 {
 public:
@@ -168,6 +275,10 @@ public:
         Lease lease(this);
         const int v=Version(iid,factoryIids);
         if (iid==__uuidof(IUnknown)||iid==__uuidof(IDXGIObject)||iid==factoryId||(v>=0&&interfaces.Acquire(unsigned(v),iid,factoryLast[v]))) {
+#if MFG_UNLOCK_XESS
+            if (v >= 2 && !gInsideOverlay && !native::InsideLoader())
+                ObserveOptiFactory(interfaces.As<IDXGIFactory>(unsigned(v)), unsigned(v));
+#endif
             *output=static_cast<IDXGIFactory7*>(this); AddRef(); return S_OK;
         }
         // Preserve unknown extension contracts. Only supported DXGI interfaces
@@ -189,15 +300,134 @@ public:
 #if MFG_UNLOCK_XESS
     // XeMFG standalone: the host creates the game's chain on XeFG. The menu's proxy must wrap it (its presents and
     // release are the host's frames and teardown), else the host gives it up and the chain is created natively.
+    // xemfgseat.1: `sceneSeat`, SceneFeed gave the chain the XeMFG seat: exclusive fullscreen is emulated on it
+    // (scene_feed/fullscreen_policy.h), so a chain the game asks for in fullscreen is created windowed.
+    // With the emulation the chain also tears where the system supports it (fullscreen_policy.h Tearing).
     bool HostCreate(IUnknown* q,HWND w,const DXGI_SWAP_CHAIN_DESC1& d,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* f,
-        IDXGIOutput* o,void* caller,IDXGISwapChain** out,HRESULT& hr) noexcept {
+        IDXGIOutput* o,void* caller,IDXGISwapChain** out,HRESULT& hr,bool sceneSeat=false) noexcept {
+        if (scene_feed::live::OptiUpscaleOnly()) return false;
+        namespace fp=scene_feed::fullscreen_policy;
+        const bool emulate=sceneSeat&&fp::Emulate(scene_feed::live::Config().emulateFullscreen,true,true);
+        const auto creation=fp::AtCreation(emulate,!f||f->Windowed);
+        DXGI_SWAP_CHAIN_FULLSCREEN_DESC windowed{};
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* given=f;
+        if (f&&creation.windowed&&!f->Windowed) { windowed=*f; windowed.Windowed=TRUE; given=&windowed; }
+        bool tearing=fp::Tearing(emulate,emulate&&TearingSupported(),
+            w?static_cast<uint32_t>(GetWindowLongPtrW(w,GWL_STYLE)):fp::kChild);
+        DXGI_SWAP_CHAIN_DESC1 chainDesc=d;
+        chainDesc.Flags=fp::ChainFlags(tearing,d.Flags);
         IDXGISwapChain1* created=nullptr;
         // Asked while off as well: the host notes a chain created before the switch (restart needed).
-        if (!xess_d3d12::CreateSwapChain(q,w,&d,f,o,caller,&created,hr)||!created) return false;
+        bool made=xess_d3d12::CreateSwapChain(q,w,&chainDesc,given,o,caller,&created,hr)&&created;
+        if (!made&&tearing&&xess_d3d12::Enabled()) {
+            // Without tearing then: XeMFG in a window still generates, at most at the display's refresh.
+            single_module::Log(L"MFG_PROXY_UI SceneFeed XeMFG seat: XeFG's chain with tearing was refused; created again without it");
+            if (created) { created->Release(); created=nullptr; }
+            tearing=false;
+            made=xess_d3d12::CreateSwapChain(q,w,&d,given,o,caller,&created,hr)&&created;
+        }
+        if (!made) return false;
         IDXGISwapChain* chain=created;
         if (!WrapHostSwapchain(&chain,q,this)) { xess_d3d12::Abandon(created); return false; }
+        if (sceneSeat) SceneHostChain(chain,emulate,creation.startFullscreen,o,tearing);
         *out=chain;
         return true;
+    }
+    // Whether the system presents with tearing (IDXGIFactory5's DXGI_FEATURE_PRESENT_ALLOW_TEARING).
+    bool TearingSupported() noexcept {
+        InternalScope internal;
+        ComPtr<IDXGIFactory5> factory5;
+        BOOL allowed=FALSE;
+        return SUCCEEDED(original.As(&factory5))&&factory5
+            &&SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,&allowed,sizeof(allowed)))&&allowed;
+    }
+    // V1.8 SceneFeed (scene_feed/live.h), DLSS-G seat: the game's chain is created through the private Streamline.
+    // A factory proxy of ours goes beneath Streamline, as under a Streamline game, so the chain DLSS-G presents on
+    // gets the menu on every output frame (WrapStreamlineBase); Streamline's chain for the game gets a proxy that
+    // carries the feed's present calls. Anything refused leaves the creation to the routes that follow.
+    bool SeatCreate(IUnknown* q,HWND w,const DXGI_SWAP_CHAIN_DESC1& d,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* f,
+        IDXGIOutput* o,IDXGISwapChain** out,HRESULT& hr) noexcept {
+        const auto refuse=[](const wchar_t* step,HRESULT code) {
+            wchar_t line[160]{};
+            swprintf_s(line,L"MFG_PROXY_UI SceneFeed DLSS-G chain not created: %s (0x%08lX)",step,static_cast<unsigned long>(code));
+            single_module::Log(line); return false;
+        };
+        if (native::InsideLoader()) return refuse(L"loader_lock",S_OK);
+        ComPtr<IDXGIFactory2> streamline;
+        {
+            Capacity capacity(liveFactories); if(!capacity.held) return refuse(L"factory_capacity",S_OK);
+            ComPtr<IDXGIFactory> root=original;
+            auto* lower=new(std::nothrow) FactoryProxy(std::move(root),version);
+            if (!lower) return refuse(L"allocation",S_OK);
+            lower->streamlineBase=true;
+            capacity.Transfer();
+            IDXGIFactory2* const ours=static_cast<IDXGIFactory7*>(lower);
+            IDXGIFactory2* upgraded=ours;
+            const bool placed=scene_feed::seat_dlssg::UpgradeFactory(&upgraded)&&upgraded&&upgraded!=ours;
+            lower->Release();   // Streamline's proxy keeps ours; refused, ours goes
+            if (!placed) return refuse(L"upgrade_factory",S_OK);
+            ComPtr<IUnknown> proxy; proxy.Attach(upgraded);
+            if (FAILED(proxy.As(&streamline))||!streamline) return refuse(L"factory2",S_OK);
+        }
+        IDXGISwapChain1* created=nullptr;
+        // eldenfps.2: the game's fullscreen mode at the display's rate rather than 60 Hz (Elden Ring only).
+        DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen{};
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* creationFullscreen=f;
+        if (f&&fromsoft_fps::FullscreenRefresh()) {
+            fullscreen=*f;
+            const DXGI_RATIONAL asked=fullscreen.RefreshRate;
+            if (RaiseFullscreenRate(fullscreen.RefreshRate)) creationFullscreen=&fullscreen;
+            if (FullscreenLine()) {
+                wchar_t line[200]{};
+                swprintf_s(line,L"MFG_PROXY_UI fullscreen mode at the game's chain creation: windowed=%d %ux%u refresh %u/%u -> %u/%u",
+                    static_cast<int>(f->Windowed),d.Width,d.Height,asked.Numerator,asked.Denominator,
+                    creationFullscreen->RefreshRate.Numerator,creationFullscreen->RefreshRate.Denominator);
+                single_module::Log(line);
+            }
+        }
+        // d3d12dlss.1: a game in fullscreen set below its display's size: the chain has the display's size and the game
+        // renders into buffers of its own (scene_feed/live_policy.h PlanOutput).
+        const char* dlssWhy="";
+        const bool capable=scene_feed::live::Config().scaleOutput&&scene_feed::live::Config().dlss
+            &&scene_feed::seat_dlssg::DlssAvailable(dlssWhy);
+        const auto output=SceneOutput(capable,w,f&&!f->Windowed,d.Width,d.Height);
+        DXGI_SWAP_CHAIN_DESC1 chainDesc=d;
+        if (output.scaled) { chainDesc.Width=output.width; chainDesc.Height=output.height; }
+        // optigaps.1: an FP16 game's chain in HDR10 (the bridge's conversion, for DirectX 12).
+        const bool hdr10=Hdr10Chain(d.Format);
+        if (hdr10) chainDesc.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+        // Streamline creates on our factory beneath it; gInsideOverlay stays clear so that chain gets its menu.
+        hr=streamline->CreateSwapChainForHwnd(scene_feed::seat_dlssg::CreationQueue(q),w,&chainDesc,creationFullscreen,o,&created);
+        if (FAILED(hr)||!created) { if (created) created->Release(); return refuse(L"create",hr); }
+        IDXGISwapChain* chain=created;
+        IDXGISwapChain* const streamlineChain=created;
+        if (!WrapSceneSeatSwapchain(&chain,q,this)) { created->Release(); return refuse(L"wrap",S_OK); }
+        SceneSeatOutput(chain,capable,output.scaled||hdr10?&d:nullptr,hdr10);
+        DXGI_SWAP_CHAIN_DESC1 actual{};
+        {
+            InternalScope internal;
+            if (FAILED(created->GetDesc1(&actual))) actual=d;
+        }
+        scene_feed::seat_dlssg::ChainCreated(streamlineChain,actual.Width,actual.Height);
+        xess_d3d12::SceneSeatChain();   // xemfgseat.1: XeMFG, when on, runs behind this Streamline
+        single_module::Log(L"MFG_PROXY_UI SceneFeed DLSS-G chain created through the private Streamline");
+        *out=chain;
+        hr=S_OK;
+        return true;
+    }
+    // V1.8 SceneFeed: a DirectX 11 game's chain goes through the DirectX 12 bridge (scene_feed/live_bridge.h), and a
+    // DirectX 12 game's chain through the private Streamline when DLSS-G is its seat. False: created as before
+    // (the XeMFG seat is the XeMFG host's own takeover below; `seat` says it is SceneFeed's).
+    bool SceneCreate(IUnknown* q,HWND w,const DXGI_SWAP_CHAIN_DESC1& d,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* f,
+        IDXGIOutput* o,IDXGISwapChain** out,HRESULT& hr,scene_feed::live_policy::Seat& seat) noexcept {
+        seat=scene_feed::live_policy::Seat::eNone;
+        if (!q||!scene_feed::live::Wanted()) return false;
+        const auto api=DeviceApi(q);
+        if (api==CreationApi::eD3D11) return scene_feed::live::CreateD3D11(original.Get(),q,w,d,f,out,hr);
+        if (api!=CreationApi::eD3D12) return false;
+        seat=scene_feed::live::SeatForD3D12(q,w,d);
+        if (seat!=scene_feed::live_policy::Seat::eDlssg) return false;
+        return SeatCreate(q,w,d,f,o,out,hr);
     }
     // xemfglive.1: a native chain for a moving proxy, through the layers beneath this factory, with no menu proxy.
     HRESULT CreateNative(IUnknown* q,HWND w,const DXGI_SWAP_CHAIN_DESC1& d,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* f,
@@ -209,6 +439,12 @@ public:
         LogSwapchainCreation("CreateSwapChainForHwnd (XeMFG live move)",_ReturnAddress(),target,hr,out?*out:nullptr,creation.outer);
         return hr;
     }
+    // optigaps.1: OptiScaler's chain on its FG input route for a DirectX 12 game asking for FP16 (scRGB) is made
+    // R10G10B10A2: OptiScaler's XeFG and DLSSG generate nothing on FP16. WrapSwapchain's proxy gives the game FP16 buffers
+    // of its own and encodes each frame as HDR10 (OptiHdr10Chain). On this thread until the creation returns.
+    bool OptiHdr10(IUnknown* q,DXGI_FORMAT format) noexcept {
+        return q&&Hdr10Chain(format)&&optiscaler_host::Detected()&&scene_feed::live::opti::Route()&&DeviceApi(q)==CreationApi::eD3D12;
+    }
 #endif
     HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown* q,DXGI_SWAP_CHAIN_DESC* d,IDXGISwapChain** out) override {
         Lease lease(this); SwapchainCreation creation;
@@ -218,12 +454,37 @@ public:
                 d->BufferUsage,d->BufferCount,DXGI_SCALING_STRETCH,d->SwapEffect,DXGI_ALPHA_MODE_UNSPECIFIED,d->Flags};
             DXGI_SWAP_CHAIN_FULLSCREEN_DESC f{d->BufferDesc.RefreshRate,d->BufferDesc.ScanlineOrdering,d->BufferDesc.Scaling,d->Windowed};
             HRESULT hr=E_FAIL;
-            if (HostCreate(q,d->OutputWindow,d1,&f,nullptr,_ReturnAddress(),out,hr)) return hr;
+            auto seat=scene_feed::live_policy::Seat::eNone;
+            if (SceneCreate(q,d->OutputWindow,d1,&f,nullptr,out,hr,seat)) return hr;
+            if (HostCreate(q,d->OutputWindow,d1,&f,nullptr,_ReturnAddress(),out,hr,seat==scene_feed::live_policy::Seat::eXemfg)) return hr;
         }
 #endif
-        const HRESULT hr=original->CreateSwapChain(q,d,out);
+#if MFG_UNLOCK_XESS
+        DXGI_SWAP_CHAIN_DESC hdr10Desc{};
+        DXGI_SWAP_CHAIN_DESC* const asked=d;
+        if (creation.outer&&!streamlineBase&&d&&out&&OptiHdr10(q,d->BufferDesc.Format)) {   // optigaps.1
+            hdr10Desc=*d;
+            hdr10Desc.BufferDesc.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+            d=&hdr10Desc;
+            tOptiHdr10=true;
+        }
+#endif
+        HRESULT hr=original->CreateSwapChain(q,d,out);
+#if MFG_UNLOCK_XESS
+        if (tOptiHdr10&&FAILED(hr)) { tOptiHdr10=false; d=asked; hr=original->CreateSwapChain(q,d,out); }   // as the game asked
+#endif
         LogSwapchainCreation("CreateSwapChain",_ReturnAddress(),original.Get(),hr,out?*out:nullptr,creation.outer);
         if (SUCCEEDED(hr)&&out&&*out) Wrap(creation,out,q);
+#if MFG_UNLOCK_XESS
+        // A chain made HDR10 that no proxy took (WrapSwapchain refused it) goes back to the game's FP16 before the game
+        // holds a buffer of it.
+        if (tOptiHdr10&&SUCCEEDED(hr)&&out&&*out) {
+            const HRESULT back=(*out)->ResizeBuffers(0,0,0,asked->BufferDesc.Format,asked->Flags);
+            wchar_t line[160]{}; swprintf_s(line,L"MFG_PROXY_UI OptiScaler's chain made HDR10 was not wrapped: back to FP16, hr=0x%08lX",static_cast<unsigned long>(back));
+            single_module::Log(line);
+        }
+        tOptiHdr10=false;
+#endif
         return hr;
     }
     HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown* q,HWND w,const DXGI_SWAP_CHAIN_DESC1* d,
@@ -234,12 +495,38 @@ public:
 #if MFG_UNLOCK_XESS
         if (creation.outer&&!streamlineBase&&d&&out) {
             HRESULT hr=E_FAIL;
-            if (HostCreate(q,w,*d,f,o,_ReturnAddress(),reinterpret_cast<IDXGISwapChain**>(out),hr)) return hr;
+            auto seat=scene_feed::live_policy::Seat::eNone;
+            if (SceneCreate(q,w,*d,f,o,reinterpret_cast<IDXGISwapChain**>(out),hr,seat)) return hr;
+            if (HostCreate(q,w,*d,f,o,_ReturnAddress(),reinterpret_cast<IDXGISwapChain**>(out),hr,
+                seat==scene_feed::live_policy::Seat::eXemfg)) return hr;
         }
 #endif
-        const HRESULT hr=target->CreateSwapChainForHwnd(q,w,d,f,o,out);
+#if MFG_UNLOCK_XESS
+        DXGI_SWAP_CHAIN_DESC1 hdr10Desc{};
+        const DXGI_SWAP_CHAIN_DESC1* const asked=d;
+        if (creation.outer&&!streamlineBase&&d&&out&&OptiHdr10(q,d->Format)) {   // optigaps.1
+            hdr10Desc=*d;
+            hdr10Desc.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+            d=&hdr10Desc;
+            tOptiHdr10=true;
+        }
+#endif
+        HRESULT hr=target->CreateSwapChainForHwnd(q,w,d,f,o,out);
+#if MFG_UNLOCK_XESS
+        if (tOptiHdr10&&FAILED(hr)) { tOptiHdr10=false; d=asked; hr=target->CreateSwapChainForHwnd(q,w,d,f,o,out); }   // as the game asked
+#endif
         LogSwapchainCreation("CreateSwapChainForHwnd",_ReturnAddress(),target,hr,out?*out:nullptr,creation.outer);
         if (SUCCEEDED(hr)&&out&&*out) Wrap(creation,reinterpret_cast<IDXGISwapChain**>(out),q);
+#if MFG_UNLOCK_XESS
+        // A chain made HDR10 that no proxy took (WrapSwapchain refused it) goes back to the game's FP16 before the game
+        // holds a buffer of it.
+        if (tOptiHdr10&&SUCCEEDED(hr)&&out&&*out) {
+            const HRESULT back=(*out)->ResizeBuffers(0,0,0,asked->Format,asked->Flags);
+            wchar_t line[160]{}; swprintf_s(line,L"MFG_PROXY_UI OptiScaler's chain made HDR10 was not wrapped: back to FP16, hr=0x%08lX",static_cast<unsigned long>(back));
+            single_module::Log(line);
+        }
+        tOptiHdr10=false;
+#endif
         return hr;
     }
     HRESULT STDMETHODCALLTYPE CreateSwapChainForCoreWindow(IUnknown* q,IUnknown* w,const DXGI_SWAP_CHAIN_DESC1* d,
@@ -266,11 +553,23 @@ public:
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID Name, const IUnknown *pUnknown) override { Lease lease(this); return interfaces.As<IDXGIFactory>(0)->SetPrivateDataInterface(Name,pUnknown); }
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID Name, UINT *pDataSize, void *pData) override { Lease lease(this); return interfaces.As<IDXGIFactory>(0)->GetPrivateData(Name,pDataSize,pData); }
     HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **ppParent) override { Lease lease(this); return interfaces.As<IDXGIFactory>(0)->GetParent(riid,ppParent); }
-    HRESULT STDMETHODCALLTYPE EnumAdapters(UINT Adapter, IDXGIAdapter **ppAdapter) override { Lease lease(this); return interfaces.As<IDXGIFactory>(0)->EnumAdapters(Adapter,ppAdapter); }
+    // noslfactory.3: an adapter this proxy gives a main-executable caller arms the adapter-parent route in a game
+    // whose D3D12CreateDevice no gateway sees (adapter_parent::ObserveEnumerated). The adapter itself is returned as is.
+    static HRESULT Enumerated(HRESULT hr,void* adapter,void* caller) noexcept {
+        const bool deferred=DeferredFactoryRouteArmed();
+        const bool earlyParent=optiscaler_host::RunningUnderWine() && graphics_api::D3D11Application()
+            && scene_feed::live::OptiUpscaleOnly();
+        if (SUCCEEDED(hr)&&adapter&&(deferred||earlyParent)&&slots::ImageEntry(GetModuleHandleW(nullptr),caller)) {
+            adapter_parent::ObserveEnumerated(static_cast<IUnknown*>(adapter));
+            if (deferred) scene_feed::live::OnAdapterEnumerated(); // d3d12taa.1: the DirectX 12 observer watches for the device
+        }
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE EnumAdapters(UINT Adapter, IDXGIAdapter **ppAdapter) override { Lease lease(this); const HRESULT hr=interfaces.As<IDXGIFactory>(0)->EnumAdapters(Adapter,ppAdapter); return Enumerated(hr,ppAdapter?*ppAdapter:nullptr,_ReturnAddress()); }
     HRESULT STDMETHODCALLTYPE MakeWindowAssociation(HWND WindowHandle, UINT Flags) override { Lease lease(this); return interfaces.As<IDXGIFactory>(0)->MakeWindowAssociation(WindowHandle,Flags); }
     HRESULT STDMETHODCALLTYPE GetWindowAssociation(HWND *pWindowHandle) override { Lease lease(this); return interfaces.As<IDXGIFactory>(0)->GetWindowAssociation(pWindowHandle); }
     HRESULT STDMETHODCALLTYPE CreateSoftwareAdapter(HMODULE Module, IDXGIAdapter **ppAdapter) override { Lease lease(this); return interfaces.As<IDXGIFactory>(0)->CreateSoftwareAdapter(Module,ppAdapter); }
-    HRESULT STDMETHODCALLTYPE EnumAdapters1(UINT Adapter, IDXGIAdapter1 **ppAdapter) override { Lease lease(this); auto* target=Revision<IDXGIFactory1>(1); return target?target->EnumAdapters1(Adapter,ppAdapter):E_NOINTERFACE; }
+    HRESULT STDMETHODCALLTYPE EnumAdapters1(UINT Adapter, IDXGIAdapter1 **ppAdapter) override { Lease lease(this); auto* target=Revision<IDXGIFactory1>(1); const HRESULT hr=target?target->EnumAdapters1(Adapter,ppAdapter):E_NOINTERFACE; return Enumerated(hr,ppAdapter?*ppAdapter:nullptr,_ReturnAddress()); }
     BOOL STDMETHODCALLTYPE IsCurrent() override { Lease lease(this); auto* target=Revision<IDXGIFactory1>(1); return target?target->IsCurrent():FALSE; }
     BOOL STDMETHODCALLTYPE IsWindowedStereoEnabled() override { Lease lease(this); auto* target=Revision<IDXGIFactory2>(2); return target?target->IsWindowedStereoEnabled():FALSE; }
     HRESULT STDMETHODCALLTYPE GetSharedResourceAdapterLuid(HANDLE hResource, LUID *pLuid) override { Lease lease(this); auto* target=Revision<IDXGIFactory2>(2); return target?target->GetSharedResourceAdapterLuid(hResource,pLuid):E_NOINTERFACE; }
@@ -281,10 +580,10 @@ public:
     HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusEvent(HANDLE hEvent, DWORD *pdwCookie) override { Lease lease(this); auto* target=Revision<IDXGIFactory2>(2); return target?target->RegisterOcclusionStatusEvent(hEvent,pdwCookie):E_NOINTERFACE; }
     void STDMETHODCALLTYPE UnregisterOcclusionStatus(DWORD dwCookie) override { Lease lease(this); auto* target=Revision<IDXGIFactory2>(2); if(target)target->UnregisterOcclusionStatus(dwCookie); }
     UINT STDMETHODCALLTYPE GetCreationFlags() override { Lease lease(this); auto* target=Revision<IDXGIFactory3>(3); return target?target->GetCreationFlags():0; }
-    HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID AdapterLuid, REFIID riid, void **ppvAdapter) override { Lease lease(this); auto* target=Revision<IDXGIFactory4>(4); return target?target->EnumAdapterByLuid(AdapterLuid,riid,ppvAdapter):E_NOINTERFACE; }
-    HRESULT STDMETHODCALLTYPE EnumWarpAdapter(REFIID riid, void **ppvAdapter) override { Lease lease(this); auto* target=Revision<IDXGIFactory4>(4); return target?target->EnumWarpAdapter(riid,ppvAdapter):E_NOINTERFACE; }
+    HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID AdapterLuid, REFIID riid, void **ppvAdapter) override { Lease lease(this); auto* target=Revision<IDXGIFactory4>(4); const HRESULT hr=target?target->EnumAdapterByLuid(AdapterLuid,riid,ppvAdapter):E_NOINTERFACE; return Enumerated(hr,ppvAdapter?*ppvAdapter:nullptr,_ReturnAddress()); }
+    HRESULT STDMETHODCALLTYPE EnumWarpAdapter(REFIID riid, void **ppvAdapter) override { Lease lease(this); auto* target=Revision<IDXGIFactory4>(4); const HRESULT hr=target?target->EnumWarpAdapter(riid,ppvAdapter):E_NOINTERFACE; return Enumerated(hr,ppvAdapter?*ppvAdapter:nullptr,_ReturnAddress()); }
     HRESULT STDMETHODCALLTYPE CheckFeatureSupport(DXGI_FEATURE Feature, void *pFeatureSupportData, UINT FeatureSupportDataSize) override { Lease lease(this); auto* target=Revision<IDXGIFactory5>(5); return target?target->CheckFeatureSupport(Feature,pFeatureSupportData,FeatureSupportDataSize):E_NOINTERFACE; }
-    HRESULT STDMETHODCALLTYPE EnumAdapterByGpuPreference(UINT Adapter, DXGI_GPU_PREFERENCE GpuPreference, REFIID riid, void **ppvAdapter) override { Lease lease(this); auto* target=Revision<IDXGIFactory6>(6); return target?target->EnumAdapterByGpuPreference(Adapter,GpuPreference,riid,ppvAdapter):E_NOINTERFACE; }
+    HRESULT STDMETHODCALLTYPE EnumAdapterByGpuPreference(UINT Adapter, DXGI_GPU_PREFERENCE GpuPreference, REFIID riid, void **ppvAdapter) override { Lease lease(this); auto* target=Revision<IDXGIFactory6>(6); const HRESULT hr=target?target->EnumAdapterByGpuPreference(Adapter,GpuPreference,riid,ppvAdapter):E_NOINTERFACE; return Enumerated(hr,ppvAdapter?*ppvAdapter:nullptr,_ReturnAddress()); }
     HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE hEvent, DWORD *pdwCookie) override { Lease lease(this); auto* target=Revision<IDXGIFactory7>(7); return target?target->RegisterAdaptersChangedEvent(hEvent,pdwCookie):E_NOINTERFACE; }
     HRESULT STDMETHODCALLTYPE UnregisterAdaptersChangedEvent(DWORD dwCookie) override { Lease lease(this); auto* target=Revision<IDXGIFactory7>(7); return target?target->UnregisterAdaptersChangedEvent(dwCookie):E_NOINTERFACE; }
 };
@@ -400,9 +699,24 @@ public:
 #if MFG_UNLOCK_XESS
     // XeFG's proxy chain of the XeMFG standalone host (xess/d3d12_host.h).
     bool xemfgHost = false;
+    // V1.8 SceneFeed: the private Streamline's chain for the game (WrapSceneSeatSwapchain). Never moved.
+    bool sceneSeat = false;
+    bool ngxOnly = false;
+    // d3d12dlss.1 (scene_feed/live_policy.h PlanOutput): that chain may present at its display's size while the game
+    // renders smaller. Then the game's buffers are backBuffers' (scaled) and the chain has the display's size.
+    bool scaleOutput = false;
+    // optigaps.1: OptiScaler's chain on its FG input route (OptiScaledChain): scaled the same way, the feed upscaling
+    // inside OptiScaler's present.
+    bool optiScaled = false;
+    // optigaps.1: the chain is R10G10B10A2 in HDR10 while the game renders FP16 (scRGB) into backBuffers' (Hdr10Chain);
+    // the colour space the game set is its own, the chain keeps G2084_NONE_P2020.
+    bool hdr10 = false;
+    DXGI_COLOR_SPACE_TYPE gameColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
     // xemfglive.1 (xess/d3d12_host.h Move): what moving the game's D3D12 chain to XeFG or back needs. `moving` refuses
     // other calls meanwhile; without ownWaitable (xemfglive.2), a game that took the chain's own waitable pins it.
     ComPtr<IUnknown> creationQueue;
+    bool queueReassigned = false;   // an accepted ResizeBuffers1 left this queue
+    bool buffersInUse = false;      // under methodMutex, for the duration of an outer Present or resize
     HWND window = nullptr;
     uint32_t askedGeneration = 0;
     bool moving = false;
@@ -430,10 +744,37 @@ public:
     uint32_t moveTries = 0, sharedTries = 0;
     uint32_t resizeAsks = 0;
     uint64_t reaskAt = 0;
+    // xemfgseat.1 (scene_feed/fullscreen_policy.h): the game's exclusive fullscreen is emulated on this chain (a SceneFeed
+    // chain on the XeMFG host's takeover seat). The state the game is told, under fullscreenMutex (never held while the
+    // window is changed: its thread may ask for the state meanwhile); the window's style and place before it, for the
+    // way back.
+    // A SceneFeed chain on the XeMFG seat (V-Sync Off while unchosen, as the DLSS-G seat's), and one created with
+    // DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING by the mod (kept on its resizes; its Presents at interval 0 tear).
+    bool sceneHost = false;
+    bool tearing = false;
+    bool emulateFullscreen = false;
+    std::mutex fullscreenMutex;
+    bool emulatedFullscreen = false;
+    ComPtr<IDXGIOutput> emulatedOutput;
+    bool windowSaved = false;
+    LONG_PTR savedStyle = 0, savedExStyle = 0;
+    RECT savedRect{};
 #endif
     struct Method {
         SwapchainProxy* object;
         bool valid;
+#if MFG_UNLOCK_XESS
+        bool usesBuffers = false;
+        // Pair and PresentImage borrow textures and a fence until this call ends. A concurrent
+        // resize must not retire them in the gap between taking a snapshot and submitting it.
+        bool UseBuffers() noexcept {
+            if (!object->creationQueue) return true;
+            std::lock_guard lock(object->methodMutex);
+            if (object->buffersInUse) return false;
+            usesBuffers=object->buffersInUse=true;
+            return true;
+        }
+#endif
         explicit Method(SwapchainProxy* p) : object(p) {
             object->AddRef();
             std::lock_guard lock(object->methodMutex);
@@ -444,7 +785,13 @@ public:
             if (valid) ++object->activeMethods;
         }
         ~Method() {
-            if (valid) { std::lock_guard lock(object->methodMutex); --object->activeMethods; }
+            if (valid) {
+                std::lock_guard lock(object->methodMutex);
+#if MFG_UNLOCK_XESS
+                if (usesBuffers) object->buffersInUse=false;
+#endif
+                --object->activeMethods;
+            }
             object->Release();
         }
     };
@@ -481,6 +828,12 @@ public:
         ++chains; stage::Note(stage::eChainsWrapped);
     }
     ~SwapchainProxy() {
+#if MFG_UNLOCK_XESS
+        if (optiScaled) scene_feed::live::ScaledChain(original.Get(),false);   // optigaps.1
+#endif
+        scene_feed::census::Detach(original.Get());
+        scene_feed::census12::Detach(original.Get());
+        scene_feed::live::Detach(original.Get());
         dx12::DestroySession(renderer);
         dx11::DestroySession(renderer11);
 #if MFG_UNLOCK_XESS
@@ -530,7 +883,40 @@ public:
     // top-level Presents only; nested calls and DirectX 11 games keep theirs.
     vsync_control::Submission AdjustSync(const PresentCall& call,UINT sync,UINT flags) noexcept {
         if (!call.outer || outputLayer || renderer11) { vsync_control::Submission same{}; same.interval=same.originalInterval=sync; return same; }
-        return vsync_control::BeforeApplicationPresent(sync,flags,dx12::IsPrincipal(renderer));
+#if MFG_UNLOCK_XESS
+        if (ngxOnly) { vsync_control::Submission same{}; same.interval=same.originalInterval=sync; return same; }
+        // vsyncdefault.1: SceneFeed's seat adds this chain's frame generation; an unchosen Game is Off here.
+        // xemfgseat.1: the XeMFG seat's chain too; either one is the game's own output, so it reports the status.
+        const bool added=sceneSeat||sceneHost;
+#else
+        const bool added=false;
+#endif
+        return vsync_control::BeforeApplicationPresent(sync,flags,dx12::IsPrincipal(renderer)||added,added);
+    }
+    // xemfgseat.1 (scene_feed/fullscreen_policy.h): a chain the mod made with tearing keeps it on every resize, and
+    // its Presents at interval 0 tear.
+    UINT ChainFlags(UINT flags) const noexcept {
+#if MFG_UNLOCK_XESS
+        return scene_feed::fullscreen_policy::ChainFlags(tearing,flags);
+#else
+        return flags;
+#endif
+    }
+    UINT PresentFlags(UINT interval,UINT flags) const noexcept {
+#if MFG_UNLOCK_XESS
+        return scene_feed::fullscreen_policy::PresentFlags(tearing,interval,flags);
+#else
+        (void)interval;
+        return flags;
+#endif
+    }
+    // eldenfps.2: which chain a fullscreen log line is about (the SceneFeed seat exists only in XeSS builds).
+    const wchar_t* ChainLabel() const noexcept {
+#if MFG_UNLOCK_XESS
+        if (sceneSeat) return L"game's";
+        if (xemfgHost) return L"XeFG's";   // xemfgseat.1: the XeMFG host's chain for the game
+#endif
+        return outputLayer||streamlineBase?L"Streamline's":L"menu";
     }
     // latmon.1/.3: the latency monitor (latency_probe.h) times this chain's Presents.
     uint16_t ProbeRole(const PresentCall& call) const noexcept {
@@ -545,48 +931,94 @@ public:
         if (!call.outer) role|=latency_probe::kRoleNested;
         return role;
     }
+    static void NoteReturned(ampere_flip_metering::Present delivery,HRESULT hr) noexcept {
+        using ampere_flip_metering::Outcome;
+        ampere_flip_metering::gPresentation.Returned(delivery,hr==S_OK?Outcome::Success:
+            hr==DXGI_STATUS_OCCLUDED?Outcome::Occluded:FAILED(hr)?Outcome::Failure:Outcome::Other,hr);
+    }
     // After this Present's own work, so the probe's reads never delay the code around the call it timed.
-    void ProbePresent(const PresentCall& call,int64_t entry,int64_t returned,HRESULT hr,UINT sync,UINT flags) noexcept {
-        if (outputLayer) latency_probe::OutputPresent(this,original.Get(),entry,returned,hr,sync,flags,ProbeRole(call));
-        else latency_probe::GamePresent(this,entry,returned,hr,sync,flags,ProbeRole(call));
+    void ProbePresent(const PresentCall& call,int64_t entry,int64_t returned,HRESULT hr,UINT sync,UINT flags,
+        ampere_flip_metering::Present delivery) noexcept {
+        latency_probe::DisplaySample sample{};
+        if (outputLayer) sample=latency_probe::OutputPresent(this,original.Get(),entry,returned,hr,sync,flags,ProbeRole(call));
+        else {
+            latency_probe::GamePresent(this,entry,returned,hr,sync,flags,ProbeRole(call));
+            if (delivery.generation&&hr==S_OK) sample=latency_probe::DisplayStatistics(original.Get());
+        }
+        ampere_flip_metering::gPresentation.Statistics(delivery,sample.valid,sample.disjoint,sample.presentCount);
     }
 #if MFG_UNLOCK_XESS
     // xemfglive.3: the game's frame into the chain's current buffer, before DLSS 5 and the menu; UINT_MAX: nothing.
-    UINT CopyGameFrame(bool outer,UINT flags) noexcept {
+    UINT CopyGameFrame(bool outer,UINT flags,const DXGI_PRESENT_PARAMETERS* update=nullptr) noexcept {
         if (!outer||(flags&DXGI_PRESENT_TEST)||!backBuffers.Active()) return UINT_MAX;
         auto* chain3=interfaces.As<IDXGISwapChain3>(3);
         if (!chain3) return UINT_MAX;
         const UINT before=chain3->GetCurrentBackBufferIndex();
-        backBuffers.Copy(chain3);
+        if (!backBuffers.Copy(chain3,update)&&update) return UINT_MAX;
         return before;
     }
-    void GameFramePresented(UINT before) noexcept {
+    void GameFramePresented(UINT before,HRESULT hr) noexcept {
         if (before==UINT_MAX) return;
         if (auto* chain3=interfaces.As<IDXGISwapChain3>(3)) backBuffers.Presented(before,chain3->GetCurrentBackBufferIndex());
     }
 #endif
+    // SceneFeed Step 0: the game's own Present only, never a chain beneath Streamline. Before the menu draws.
+    bool SceneFeedPresent(const PresentCall& call,UINT flags) const noexcept {
+        return call.outer&&!streamlineBase&&!outputLayer&&!(flags & DXGI_PRESENT_TEST);
+    }
+    void SceneFeedBefore(bool partial=false) noexcept {
+        scene_feed::census::BeforePresent(original.Get());
+        scene_feed::census12::BeforePresent(original.Get());
+        if (partial) {
+            scene_feed::live::PartialPresent(original.Get());
+            return;
+        }
+        scene_feed::camera_only::BeforePresent();
+#if MFG_UNLOCK_XESS
+        // V1.8: the live feed serves a DirectX 12 chain a generator presents (the XeMFG host's, or the private
+        // Streamline's), and lets go of one that is plain again.
+        ScaledImage();   // d3d12dlss.1: the game's own frame, when it renders smaller than the chain presents
+        if (creationQueue&&!queueReassigned) scene_feed::live::BeforePresent(original.Get(),creationQueue.Get(),
+            ngxOnly?scene_feed::live_policy::Seat::eOptiScaler:xemfgHost?scene_feed::live_policy::Seat::eXemfg:sceneSeat?scene_feed::live_policy::Seat::eDlssg
+            :scene_feed::live_policy::Seat::eNone);
+#endif
+    }
+    void SceneFeedAfter(HRESULT hr) noexcept {
+        scene_feed::census::AfterPresent(original.Get());
+        scene_feed::census12::AfterPresent(original.Get());
+        scene_feed::live::AfterPresent(original.Get(),hr);
+    }
     HRESULT STDMETHODCALLTYPE Present(UINT sync,UINT flags) override {
         const bool probe=!(flags & DXGI_PRESENT_TEST)&&latency_probe::Recording();
         const int64_t probeEntry=probe?latency_probe::Now():0;
         Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; PresentCall call(this);
         if (call.outer && !(flags & DXGI_PRESENT_TEST)) stage::Note(stage::ePresents);
 #if MFG_UNLOCK_XESS
+        if (call.outer && !(flags&DXGI_PRESENT_TEST) && xemfgHost)
+            if (const HRESULT lost=xess_d3d12::RemovedPresentResult(); FAILED(lost)) return lost;
+        if (call.outer&&!(flags&DXGI_PRESENT_TEST)&&!lease.UseBuffers()) return DXGI_ERROR_WAS_STILL_DRAWING;
         if (call.outer && providerChain && !(flags & DXGI_PRESENT_TEST))
             xess_mod::PreparePresent(providerChain.Get(), providerGeneration);
         const UINT chainBefore=CopyGameFrame(call.outer,flags);
 #endif
-        const bool entered=call.outer&&dx12::BeginPresent(renderer,flags,false);
+        const bool sceneFeed=SceneFeedPresent(call,flags);
+        if (sceneFeed) SceneFeedBefore();
+        uint64_t presentationOwner=0;
+        const bool entered=call.outer&&dx12::BeginPresent(renderer,flags,false,presentationOwner);
         const bool entered11=call.outer&&dx11::BeginPresent(renderer11,flags,false);
         const auto vsync=AdjustSync(call,sync,flags);
 #if MFG_UNLOCK_XESS
         const bool host=xemfgHost&&call.outer&&!(flags & DXGI_PRESENT_TEST);
-        if (host) xess_d3d12::BeforePresent(original.Get());
+        const auto ticket=host?xess_d3d12::BeforePresent(original.Get()):xess_d3d12::PresentTicket{};
 #endif
-        const HRESULT hr=original->Present(vsync.interval,flags);
+        const auto delivery=ampere_flip_metering::gPresentation.Forward(presentationOwner);
+        const HRESULT hr=original->Present(vsync.interval,PresentFlags(vsync.interval,flags));
+        NoteReturned(delivery,hr);
+        if (sceneFeed) SceneFeedAfter(hr);
         const int64_t probeReturn=probe?latency_probe::Now():0;
 #if MFG_UNLOCK_XESS
-        if (host) xess_d3d12::AfterPresent(original.Get(),hr);
-        GameFramePresented(chainBefore);
+        if (host) xess_d3d12::AfterPresent(original.Get(),hr,ticket);
+        GameFramePresented(chainBefore,hr);
         if (call.outer&&!(flags & DXGI_PRESENT_TEST)) { if (presentRelease) ReleaseSemaphore(presentRelease,1,nullptr); AskMove(); }
 #endif
         vsync_control::AfterApplicationPresent(vsync,hr);
@@ -595,32 +1027,63 @@ public:
 #if MFG_UNLOCK_XESS
         if (call.outer&&!(flags & DXGI_PRESENT_TEST)&&SUCCEEDED(hr)) MoveAtPresent();
 #endif
-        if (probe) ProbePresent(call,probeEntry,probeReturn,hr,vsync.interval,flags);
+        if (probe) ProbePresent(call,probeEntry,probeReturn,hr,vsync.interval,flags,delivery);
         return hr;
     }
     HRESULT STDMETHODCALLTYPE Present1(UINT sync,UINT flags,const DXGI_PRESENT_PARAMETERS* params) override {
         const bool probe=!(flags & DXGI_PRESENT_TEST)&&latency_probe::Recording();
         const int64_t probeEntry=probe?latency_probe::Now():0;
         Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; PresentCall call(this);
-        if (call.outer && !(flags & DXGI_PRESENT_TEST)) stage::Note(stage::ePresents);
+        const bool presenting=call.outer&&!(flags & DXGI_PRESENT_TEST);
+        if (presenting) stage::Note(stage::ePresents);
+        bool partial=params&&(params->DirtyRectsCount||params->pScrollRect||params->pScrollOffset);
 #if MFG_UNLOCK_XESS
-        if (call.outer && providerChain && !(flags & DXGI_PRESENT_TEST))
-            xess_mod::PreparePresent(providerChain.Get(), providerGeneration);
-        const UINT chainBefore=CopyGameFrame(call.outer,flags);
+        if (presenting && xemfgHost)
+            if (const HRESULT lost=xess_d3d12::RemovedPresentResult(); FAILED(lost)) return lost;
+        if (presenting&&!lease.UseBuffers()) return DXGI_ERROR_WAS_STILL_DRAWING;
+        BackBuffers::Update update;
+        if (presenting&&partial&&backBuffers.Active()) {
+            const HRESULT mapped=backBuffers.MapUpdate(interfaces.As<IDXGISwapChain3>(3),*params,update);
+            if (FAILED(mapped)) return mapped;
+            params=&update.params;
+        }
 #endif
-        const bool partial=params&&(params->DirtyRectsCount||params->pScrollRect||params->pScrollOffset);
-        const bool entered=call.outer&&dx12::BeginPresent(renderer,flags,partial);
+        // Some engines use a single full-screen dirty rectangle for every frame.
+        if (presenting&&partial&&params->DirtyRectsCount==1&&params->pDirtyRects&&!params->pScrollRect&&!params->pScrollOffset) {
+            const RECT& r=params->pDirtyRects[0];
+            DXGI_SWAP_CHAIN_DESC1 desc{};
+            if (!r.left&&!r.top&&r.right>0&&r.bottom>0&&SUCCEEDED(interfaces.As<IDXGISwapChain1>(1)->GetDesc1(&desc))
+                &&UINT(r.right)==desc.Width&&UINT(r.bottom)==desc.Height) partial=false;
+        }
+#if MFG_UNLOCK_XESS
+        if (presenting&&providerChain) xess_mod::PreparePresent(providerChain.Get(), providerGeneration);
+        const UINT chainBefore=CopyGameFrame(call.outer,flags,partial?params:nullptr);
+        if (presenting&&partial&&backBuffers.Active()&&chainBefore==UINT_MAX) {
+            if (SceneFeedPresent(call,flags)) {
+                scene_feed::live::PartialPresent(original.Get());
+                scene_feed::live::AfterPresent(original.Get(),DXGI_ERROR_WAS_STILL_DRAWING);
+            }
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
+#endif
+        const bool sceneFeed=SceneFeedPresent(call,flags);
+        if (sceneFeed) SceneFeedBefore(partial);
+        uint64_t presentationOwner=0;
+        const bool entered=call.outer&&dx12::BeginPresent(renderer,flags,partial,presentationOwner);
         const bool entered11=call.outer&&dx11::BeginPresent(renderer11,flags,partial);
         const auto vsync=AdjustSync(call,sync,flags);
 #if MFG_UNLOCK_XESS
         const bool host=xemfgHost&&call.outer&&!(flags & DXGI_PRESENT_TEST);
-        if (host) xess_d3d12::BeforePresent(original.Get());
+        const auto ticket=host?xess_d3d12::BeforePresent(original.Get(),partial):xess_d3d12::PresentTicket{};
 #endif
-        const HRESULT hr=interfaces.As<IDXGISwapChain1>(1)->Present1(vsync.interval,flags,params);
+        const auto delivery=ampere_flip_metering::gPresentation.Forward(presentationOwner);
+        const HRESULT hr=interfaces.As<IDXGISwapChain1>(1)->Present1(vsync.interval,PresentFlags(vsync.interval,flags),params);
+        NoteReturned(delivery,hr);
+        if (sceneFeed) SceneFeedAfter(hr);
         const int64_t probeReturn=probe?latency_probe::Now():0;
 #if MFG_UNLOCK_XESS
-        if (host) xess_d3d12::AfterPresent(original.Get(),hr);
-        GameFramePresented(chainBefore);
+        if (host) xess_d3d12::AfterPresent(original.Get(),hr,ticket);
+        GameFramePresented(chainBefore,hr);
         if (call.outer&&!(flags & DXGI_PRESENT_TEST)) { if (presentRelease) ReleaseSemaphore(presentRelease,1,nullptr); AskMove(); }
 #endif
         vsync_control::AfterApplicationPresent(vsync,hr);
@@ -629,20 +1092,33 @@ public:
 #if MFG_UNLOCK_XESS
         if (call.outer&&!(flags & DXGI_PRESENT_TEST)&&SUCCEEDED(hr)) MoveAtPresent();
 #endif
-        if (probe) ProbePresent(call,probeEntry,probeReturn,hr,vsync.interval,flags);
+        if (probe) ProbePresent(call,probeEntry,probeReturn,hr,vsync.interval,flags,delivery);
         return hr;
     }
     // dx11menu.1: the DirectX 11 session's BeginResize only refuses while one of its Presents is in flight.
     HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count,UINT w,UINT h,DXGI_FORMAT format,UINT flags) override {
         Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
+        flags=ChainFlags(flags);   // xemfgseat.1: a chain made with tearing keeps it
 #if MFG_UNLOCK_XESS
+        if (!lease.UseBuffers()) return DXGI_ERROR_WAS_STILL_DRAWING;
+        HRESULT scaled=S_OK;
+        if (ResizeScene(count,w,h,format,flags,nullptr,nullptr,scaled)) return scaled;   // d3d12dlss.1
         if (backBuffers.Active()) return ResizeProxied(count,w,h,format,flags,nullptr,nullptr);
         HRESULT moved=S_OK;
         if (MoveOnResize(count,w,h,format,flags,nullptr,nullptr,moved)) return moved;
 #endif
         if (!dx12::BeginResize(renderer)) return DXGI_ERROR_WAS_STILL_DRAWING;
-        if (!dx11::BeginResize(renderer11)) return DXGI_ERROR_WAS_STILL_DRAWING;
+        if (!dx11::BeginResize(renderer11)) {
+            dx12::EndResize(renderer,DXGI_ERROR_WAS_STILL_DRAWING);
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
+        if (!scene_feed::live::Resizing(original.Get())) {
+            dx12::EndResize(renderer,DXGI_ERROR_WAS_STILL_DRAWING);
+            dx11::EndResize(renderer11,DXGI_ERROR_WAS_STILL_DRAWING);
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
         const HRESULT hr=original->ResizeBuffers(count,w,h,format,flags);
+        scene_feed::live::Resized(original.Get(),hr);
 #if MFG_UNLOCK_XESS
         if (xemfgHost && SUCCEEDED(hr)) xess_d3d12::ChainResized(original.Get()); // pacerfix.1
 #endif
@@ -651,24 +1127,62 @@ public:
     HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count,UINT w,UINT h,DXGI_FORMAT format,UINT flags,
         const UINT* masks,IUnknown* const* queues) override {
         Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
+        flags=ChainFlags(flags);   // xemfgseat.1: a chain made with tearing keeps it
 #if MFG_UNLOCK_XESS
-        if (backBuffers.Active()) return ResizeProxied(count,w,h,format,flags,masks,queues);
-        HRESULT moved=S_OK;
-        if (MoveOnResize(count,w,h,format,flags,masks,queues,moved)) return moved;
+        if (!lease.UseBuffers()) return DXGI_ERROR_WAS_STILL_DRAWING;
+        const bool changing=creationQueue&&!queueReassigned&&!SingleQueue(count,masks,queues);
+        if (!changing) {
+            HRESULT scaled=S_OK;
+            if (ResizeScene(count,w,h,format,flags,masks,queues,scaled)) return scaled;
+            if (backBuffers.Active()) return ResizeProxied(count,w,h,format,flags,masks,queues);
+            HRESULT moved=S_OK;
+            if (MoveOnResize(count,w,h,format,flags,masks,queues,moved)) return moved;
+        } else if (backBuffers.Active()) {
+            // Pass the game's size and format to DXGI, including the FP16 behind an HDR10 chain.
+            // On failure the original queue and the game's virtual buffers remain valid.
+            if (!backBuffers.Released()) return DXGI_ERROR_INVALID_CALL;
+            if (!backBuffers.Drain()) return DXGI_ERROR_WAS_STILL_DRAWING;
+            if (Scaled()) {
+                const auto game=backBuffers.Desc();
+                if (!w) w=game.Width;
+                if (!h) h=game.Height;
+                if (format==DXGI_FORMAT_UNKNOWN) format=game.Format;
+            }
+            backBuffers.ForgetChain();
+        }
 #endif
         if (!dx12::BeginResize(renderer)) return DXGI_ERROR_WAS_STILL_DRAWING;
-        if (!dx11::BeginResize(renderer11)) return DXGI_ERROR_WAS_STILL_DRAWING;
+        if (!dx11::BeginResize(renderer11)) {
+            dx12::EndResize(renderer,DXGI_ERROR_WAS_STILL_DRAWING);
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
+        if (!scene_feed::live::Resizing(original.Get())) {
+            dx12::EndResize(renderer,DXGI_ERROR_WAS_STILL_DRAWING);
+            dx11::EndResize(renderer11,DXGI_ERROR_WAS_STILL_DRAWING);
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
         const HRESULT hr=interfaces.As<IDXGISwapChain3>(3)->ResizeBuffers1(count,w,h,format,flags,masks,queues);
+        scene_feed::live::Resized(original.Get(),hr);
         if (SUCCEEDED(hr)) dx12::VerifyResizeQueues(renderer,count,queues);
 #if MFG_UNLOCK_XESS
-        if (xemfgHost && SUCCEEDED(hr)) xess_d3d12::ChainResized(original.Get()); // pacerfix.1
+        if (SUCCEEDED(hr)&&changing) RetirePresentationQueue();
+        if (xemfgHost && SUCCEEDED(hr)) xess_d3d12::ChainResized(original.Get(),!queueReassigned); // pacerfix.1
 #endif
         dx12::EndResize(renderer,hr); dx11::EndResize(renderer11,hr); return hr;
     }
     HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE color) override {
         Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
+#if MFG_UNLOCK_XESS
+        // optigaps.1: the game's scRGB is its FP16 buffers'; the chain stays HDR10.
+        if (Encoding()) {
+            gameColorSpace=color;
+            Hdr10ColorSpace();
+            return S_OK;
+        }
+#endif
         const HRESULT hr=interfaces.As<IDXGISwapChain3>(3)->SetColorSpace1(color);
         if (SUCCEEDED(hr)) { dx12::ObserveColorSpace(renderer,color); dx11::ObserveColorSpace(renderer11,color); }
+        if (SUCCEEDED(hr)) scene_feed::live::ColorSpace(original.Get(),color);   // layerview.1: the view's colours in the chain's encoding
 #if MFG_UNLOCK_XESS
         if (SUCCEEDED(hr)) { colorSpaceSet=true; colorSpace=color; }   // a moved chain gets it again
 #endif
@@ -747,8 +1261,19 @@ public:
         if (FAILED(interfaces.As<IDXGISwapChain1>(1)->GetDesc1(&desc))) { refused="chain_desc"; return false; }
         return move!=xess_d3d12::Move::eToXefg||xess_d3d12::LivePreflight(window,desc,refused);
     }
+    // xemfgseat.1: SceneFeed's DLSS-G seat chain never moves. When the switch changes, XeFG's provider prepares behind
+    // the seat's Streamline (patcher.cpp then swaps the generator), or the menu says why it cannot run there.
+    void AskSceneRoute() noexcept {
+        if (!creationQueue) return;
+        const uint32_t generation=xess_d3d12::SwitchGeneration();
+        if (generation==askedGeneration) return;
+        askedGeneration=generation;
+        xess_d3d12::SceneSeatSwitched(creationQueue.Get());
+    }
     // After the game's Present: once per switch generation, the game's main chain asks for the resize it moves in.
     void AskMove() noexcept {
+        if (queueReassigned||ngxOnly) return;
+        if (sceneSeat) { AskSceneRoute(); return; }
         if (!creationQueue||!window) return;
         const uint32_t generation=xess_d3d12::SwitchGeneration();
         if (generation==askedGeneration) { AskAgain(generation); return; }
@@ -811,6 +1336,7 @@ public:
     // up after kDlssgOffWaitMs. xemfglive.6/.9: to XeFG it also waits for DLSS-G's exact feature release (on timeout
     // the move goes ahead and DLSS-G stays held until a restart), then kStreamlineCollectPresents more native frames.
     void MoveAtPresent() noexcept {
+        if (queueReassigned) return;
         using xess_d3d12::Move;
         if (vramLogAt&&GetTickCount64()>=vramLogAt) {
             vramLogAt=0;
@@ -885,8 +1411,13 @@ public:
         HRESULT result=S_OK;
         if (!MoveOnResize(count,width,height,format,flags,masks,queues,result)) {
             if (!dx12::BeginResize(renderer)) return DXGI_ERROR_WAS_STILL_DRAWING;
+            if (!scene_feed::live::Resizing(original.Get())) {
+                dx12::EndResize(renderer,DXGI_ERROR_WAS_STILL_DRAWING);
+                return DXGI_ERROR_WAS_STILL_DRAWING;
+            }
             result=(masks||queues)?interfaces.As<IDXGISwapChain3>(3)->ResizeBuffers1(count,width,height,format,flags,masks,queues)
                 :original->ResizeBuffers(count,width,height,format,flags);
+            scene_feed::live::Resized(original.Get(),result);
             if (SUCCEEDED(result)&&queues) dx12::VerifyResizeQueues(renderer,count,queues);
             // pacerfix.1: XeFG's chain was resized in place.
             if (xemfgHost && SUCCEEDED(result)) xess_d3d12::ChainResized(original.Get());
@@ -909,19 +1440,44 @@ public:
         SwapchainProxy* proxy;
         ~MovingScope() { std::lock_guard lock(proxy->methodMutex); proxy->moving=false; }
     };
-    // ResizeBuffers1's queues, when given, are all the creation queue on one node (what a move re-creates the chain on).
+    // A successful queue reassignment is permanent for this chain. The game continues to
+    // present on DXGI's new queues. Our private queues and generator bindings require recreation.
+    void RetirePresentationQueue() noexcept {
+        queueReassigned=true;
+        if (presentMove||resizeAsks) {
+            const auto move=xess_d3d12::WantedMove(xemfgHost);
+            if (move!=xess_d3d12::Move::eNone&&askedGeneration==xess_d3d12::SwitchGeneration())
+                xess_d3d12::MoveResult(move,"resize_queues");
+        }
+        presentMove=false;
+        resizeAsks=0;
+        if (optiScaled) scene_feed::live::ScaledChain(original.Get(),false);
+        scene_feed::live::Detach(original.Get());
+        if (backBuffers.Active()) backBuffers.Destroy();
+        if (hdr10) {
+            InternalScope internal;
+            interfaces.As<IDXGISwapChain3>(3)->SetColorSpace1(gameColorSpace);
+        }
+        hdr10=optiScaled=scaleOutput=false;
+        single_module::Log(L"MFG_PROXY_UI ResizeBuffers1 changed presentation queues, proxy copies and SceneFeed on the original queue stopped until chain recreation");
+    }
+    // ResizeBuffers1's queues, when given, are all the creation queue on one node.
     bool SingleQueue(UINT count,const UINT* masks,IUnknown* const* queues) noexcept {
         if (!masks&&!queues) return true;
         if (!count) {
             DXGI_SWAP_CHAIN_DESC1 desc{};
-            if (FAILED(interfaces.As<IDXGISwapChain1>(1)->GetDesc1(&desc))) return false;
+            auto* chain1=interfaces.As<IDXGISwapChain1>(1);
+            if (!chain1||FAILED(chain1->GetDesc1(&desc))) return false;
             count=desc.BufferCount;
         }
-        for (UINT i=0;i<count;++i) {
-            if (masks&&masks[i]>1) return false;
-            if (queues&&!SameObject(queues[i],creationQueue.Get())) return false;
-        }
-        return true;
+        return scene_feed::live_policy::KeepsPresentationQueue(count,DXGI_MAX_SWAP_CHAIN_BUFFERS,masks,queues!=nullptr,
+            [&](UINT i) {
+                if (SameObject(queues[i],creationQueue.Get())) return true;
+                // A wrapped and unwrapped interface can refer to the same native queue.
+                ComPtr<ID3D12CommandQueue> supplied,expected;
+                return queues[i]&&native::Unwrap(queues[i],supplied)&&native::Unwrap(creationQueue.Get(),expected)
+                    &&SameObject(supplied.Get(),expected.Get());
+            });
     }
     // A native chain from the factory this one came from (a window just released by its old chain may take a moment).
     // takeover.1: `forMs` more of trying, every 50 ms, when nothing else is left for the game's window.
@@ -1005,7 +1561,7 @@ public:
     bool MoveOnResize(UINT count,UINT width,UINT height,DXGI_FORMAT format,UINT flags,const UINT* masks,
         IUnknown* const* queues,HRESULT& result) noexcept {
         using xess_d3d12::Move;
-        if (!creationQueue||!window) return false;
+        if (!creationQueue||!window||queueReassigned) return false;
         const Move move=xess_d3d12::WantedMove(xemfgHost);
         if (move==Move::eNone||(!xemfgHost&&!MovableNative())) return false;
         xess_d3d12::MoveAttempt();
@@ -1062,6 +1618,7 @@ public:
             times.prepared=clock.Lap();
         }
         xess_d3d12::LogVideoMemory(creationQueue.Get(),"before_move");   // xemfglive.9
+        scene_feed::live::Detach(original.Get());   // V1.8: the feed holds nothing of a chain that is about to go
         IDXGISwapChain* const oldHost=xemfgHost?original.Get():nullptr;   // identity only after the Reset
         const CarriedState carried=ReadCarriedState(desc);
         if (!xemfgHost) {
@@ -1140,6 +1697,311 @@ public:
         single_module::Log(line);
         return nullptr;
     }
+
+    // ---- xemfgseat.1: emulated exclusive fullscreen (scene_feed/fullscreen_policy.h)
+    HWND GameWindow() noexcept {
+        if (window) return window;
+        HWND hwnd=nullptr;
+        if (auto* chain1=interfaces.As<IDXGISwapChain1>(1)) chain1->GetHwnd(&hwnd);
+        return hwnd;
+    }
+    // The display the game asked for (its output, else the chain's, else the window's) as a desktop rectangle.
+    bool DisplayRect(HWND hwnd,IDXGIOutput* target,ComPtr<IDXGIOutput>& output,RECT& rect) noexcept {
+        output=target;
+        if (!output) interfaces.As<IDXGISwapChain>(0)->GetContainingOutput(output.ReleaseAndGetAddressOf());
+        DXGI_OUTPUT_DESC desc{};
+        if (output&&SUCCEEDED(output->GetDesc(&desc))) { rect=desc.DesktopCoordinates; return true; }
+        MONITORINFO info{}; info.cbSize=sizeof(info);
+        const HMONITOR monitor=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+        if (!monitor||!GetMonitorInfoW(monitor,&info)) return false;
+        rect=info.rcMonitor;
+        return true;
+    }
+    // The game's window as a borderless window over `display`. On the calling thread, as DXGI's own fullscreen change
+    // is: a window of another thread is changed through its messages.
+    scene_feed::fullscreen_policy::Placement PlaceBorderless(HWND hwnd,const RECT& display) noexcept {
+        namespace fp=scene_feed::fullscreen_policy;
+        const fp::Style current{static_cast<uint32_t>(GetWindowLongPtrW(hwnd,GWL_STYLE)),
+            static_cast<uint32_t>(GetWindowLongPtrW(hwnd,GWL_EXSTYLE))};
+        RECT now{};
+        GetWindowRect(hwnd,&now);
+        const fp::Placement placement=fp::Place(current,{now.left,now.top,now.right,now.bottom},
+            {display.left,display.top,display.right,display.bottom});
+        if (placement.restyle) {
+            const fp::Style borderless=fp::Borderless(current);
+            SetWindowLongPtrW(hwnd,GWL_STYLE,static_cast<LONG_PTR>(static_cast<LONG>(borderless.style)));
+            SetWindowLongPtrW(hwnd,GWL_EXSTYLE,static_cast<LONG_PTR>(static_cast<LONG>(borderless.exStyle)));
+        }
+        if (placement.restyle||placement.move)
+            SetWindowPos(hwnd,HWND_TOP,display.left,display.top,display.right-display.left,display.bottom-display.top,
+                SWP_NOACTIVATE|SWP_FRAMECHANGED);
+        return placement;
+    }
+    bool EmulatedFullscreen(ComPtr<IDXGIOutput>* output=nullptr) noexcept {
+        std::lock_guard lock(fullscreenMutex);
+        if (output) {
+            if (emulatedFullscreen) *output=emulatedOutput;
+            else output->Reset();
+        }
+        return emulatedFullscreen;
+    }
+    // The game's SetFullscreenState: the window becomes the display's borderless window (or what it was before), the
+    // chain stays windowed, and the game is told what it asked for.
+    HRESULT EmulateFullscreen(BOOL fullscreen,IDXGIOutput* target) noexcept {
+        namespace fp=scene_feed::fullscreen_policy;
+        const HWND hwnd=GameWindow();
+        if (!hwnd||!IsWindow(hwnd)) return DXGI_ERROR_INVALID_CALL;
+        static std::atomic<unsigned> lines{0};
+        wchar_t line[300]{};
+        if (!fp::Placeable(static_cast<uint32_t>(GetWindowLongPtrW(hwnd,GWL_STYLE)))) {
+            if (lines.fetch_add(1)<12) single_module::Log(L"MFG_PROXY_UI SceneFeed XeMFG seat: a child window's fullscreen change goes to DXGI (XeFG generates only in a window)");
+            return interfaces.As<IDXGISwapChain>(0)->SetFullscreenState(fullscreen,target);
+        }
+        if (fullscreen) {
+            ComPtr<IDXGIOutput> output;
+            RECT display{};
+            if (!DisplayRect(hwnd,target,output,display)) return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+            if (!windowSaved) {
+                savedStyle=GetWindowLongPtrW(hwnd,GWL_STYLE);
+                savedExStyle=GetWindowLongPtrW(hwnd,GWL_EXSTYLE);
+                windowSaved=GetWindowRect(hwnd,&savedRect)!=FALSE;
+            }
+            const fp::Placement placement=PlaceBorderless(hwnd,display);
+            {
+                std::lock_guard lock(fullscreenMutex);
+                emulatedOutput=output;
+                emulatedFullscreen=true;
+            }
+            swprintf_s(line,L"MFG_PROXY_UI SceneFeed XeMFG seat: exclusive fullscreen emulated: a borderless window over the display at (%ld,%ld) %ldx%ld (restyled=%d moved=%d); the chain stays windowed",
+                display.left,display.top,display.right-display.left,display.bottom-display.top,int(placement.restyle),int(placement.move));
+        } else {
+            {
+                std::lock_guard lock(fullscreenMutex);
+                emulatedOutput.Reset();
+                emulatedFullscreen=false;
+            }
+            const bool restored=windowSaved;
+            if (windowSaved) {
+                SetWindowLongPtrW(hwnd,GWL_STYLE,savedStyle);
+                SetWindowLongPtrW(hwnd,GWL_EXSTYLE,savedExStyle);
+                SetWindowPos(hwnd,nullptr,savedRect.left,savedRect.top,savedRect.right-savedRect.left,savedRect.bottom-savedRect.top,
+                    SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+                windowSaved=false;
+            }
+            swprintf_s(line,L"MFG_PROXY_UI SceneFeed XeMFG seat: emulated fullscreen left (window restored=%d)",int(restored));
+        }
+        if (lines.fetch_add(1)<12) single_module::Log(line);
+        return S_OK;
+    }
+    // The game's ResizeTarget in emulated fullscreen: the display keeps its mode; the window covers it again.
+    HRESULT EmulateResizeTarget() noexcept {
+        const HWND hwnd=GameWindow();
+        ComPtr<IDXGIOutput> asked;
+        EmulatedFullscreen(&asked);
+        ComPtr<IDXGIOutput> output;
+        RECT display{};
+        if (hwnd&&IsWindow(hwnd)&&DisplayRect(hwnd,asked.Get(),output,display)) PlaceBorderless(hwnd,display);
+        return S_OK;
+    }
+
+    // ---- d3d12dlss.1: SceneFeed's DLSS-G chain at its display's size while the game renders smaller (PlanOutput)
+    bool Scaled() const noexcept { return OwnBuffers()&&backBuffers.Active()&&backBuffers.Scaled(); }
+    // The game may be given buffers of the proxy's: a scaled chain (d3d12dlss.1, optigaps.1 on OptiScaler's), or an FP16
+    // game's HDR10 chain on either (optigaps.1).
+    bool OwnBuffers() const noexcept { return ((sceneSeat||optiScaled)&&scaleOutput)||hdr10; }
+    // optigaps.1: each Present encodes the game's FP16 frame into the HDR10 chain.
+    bool Encoding() const noexcept { return hdr10&&backBuffers.Active()&&backBuffers.Encodes(); }
+    // The chain's colour space while encoding: HDR10 from the first Present.
+    void Hdr10ColorSpace() noexcept {
+        auto* chain3=interfaces.As<IDXGISwapChain3>(3);
+        if (!chain3) return;
+        HRESULT hr=E_FAIL;
+        {
+            InternalScope internal;
+            hr=chain3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        }
+        if (SUCCEEDED(hr)) {
+            dx12::ObserveColorSpace(renderer,DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);   // the menu draws in HDR10
+            scene_feed::live::ColorSpace(original.Get(),DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+            colorSpaceSet=true;
+            colorSpace=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        }
+        static std::atomic<unsigned> lines{0};
+        if (lines.fetch_add(1)<4) {
+            wchar_t line[200]{};
+            swprintf_s(line,L"MFG_PROXY_UI the game's FP16 (scRGB) frames are encoded into the %s chain in HDR10 (R10G10B10A2, G2084 P2020): hr=0x%08lX",
+                ChainLabel(),static_cast<unsigned long>(hr));
+            single_module::Log(line);
+        }
+    }
+    // optigaps.1: OptiScaler's chain made R10G10B10A2 for the game's FP16 (the factory's creation on this thread): the
+    // game's buffers are FP16 at the chain's size.
+    void OptiHdr10Chain() noexcept {
+        if (!tOptiHdr10||!creationQueue) return;
+        tOptiHdr10=false;
+        auto* chain1=interfaces.As<IDXGISwapChain1>(1);
+        DXGI_SWAP_CHAIN_DESC1 game{};
+        if (!chain1||FAILED(chain1->GetDesc1(&game))) return;
+        game.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+        hdr10=true;
+        StartScaled(game);
+    }
+    // optigaps.1: OptiScaler's DirectX 12 chain on its FG input route, under this proxy: the game may render below its
+    // display's size while the chain keeps it, as on the DLSS-G seat's chain (the feed's DLSS runs inside OptiScaler's
+    // present and upscales over the stretch). Needs [SceneFeed] ScaleOutput and Dlss, and the game's queue.
+    void OptiScaledChain() noexcept {
+        if (!optiscaler_host::Detected()||(!ngxOnly&&!scene_feed::live::opti::Route())||!creationQueue) return;
+        const auto& settings=scene_feed::live::Config();
+        if (!settings.scaleOutput||!settings.dlss) return;
+        optiScaled=true;
+        scaleOutput=true;
+        scene_feed::live::ScaledChain(original.Get(),true);
+        single_module::Log(L"MFG_PROXY_UI OptiScaler's DirectX 12 chain: a game set below its display renders into buffers of its own size, the chain keeps the display's");
+    }
+    void LogScaled(const wchar_t* what,UINT gameWidth,UINT gameHeight,UINT chainWidth,UINT chainHeight,const char* why) noexcept {
+        static std::atomic<unsigned> lines{0};
+        if (lines.fetch_add(1)>=16) return;
+        wchar_t line[300]{};
+        swprintf_s(line,L"MFG_PROXY_UI SceneFeed DLSS-G chain %ls: the game renders %ux%u, the chain presents %ux%u%hs%hs",what,
+            gameWidth,gameHeight,chainWidth,chainHeight,why&&*why?"; ":"",why?why:"");
+        single_module::Log(line);
+    }
+    // At the chain's creation at the display's size: the game's buffers. Refused, the chain takes the game's size (nobody
+    // holds its buffers yet).
+    void StartScaled(const DXGI_SWAP_CHAIN_DESC1& asked) noexcept {
+        auto* chain1=interfaces.As<IDXGISwapChain1>(1);
+        DXGI_SWAP_CHAIN_DESC1 chainDesc{};
+        if (!chain1||FAILED(chain1->GetDesc1(&chainDesc))) return;
+        // optigaps.1: a creation that left the size to the window (0) has the chain's.
+        DXGI_SWAP_CHAIN_DESC1 game=asked;
+        if (!game.Width||!game.Height) { game.Width=chainDesc.Width; game.Height=chainDesc.Height; }
+        if (!game.BufferCount) game.BufferCount=chainDesc.BufferCount;
+        std::string why;
+        if (creationQueue&&backBuffers.CreateScaled(chain1,creationQueue.Get(),game,why)) {
+            LogScaled(L"created",game.Width,game.Height,chainDesc.Width,chainDesc.Height,
+                hdr10?"its FP16 frame is encoded as HDR10 (and upscaled by DLSS where smaller)":"DLSS upscales the game's frame (stretched until it runs)");
+            if (hdr10) Hdr10ColorSpace();
+            // fromsoftres.1: a chain larger than the game's buffers covers the display (an HDR10 chain of the game's own
+            // size leaves the window as it is).
+            if (game.Width==chainDesc.Width&&game.Height==chainDesc.Height) return;
+            HWND hwnd=nullptr;
+            chain1->GetHwnd(&hwnd);
+            BOOL exclusive=FALSE;
+            interfaces.As<IDXGISwapChain>(0)->GetFullscreenState(&exclusive,nullptr);
+            CoverDisplay(hwnd,exclusive!=FALSE);
+            return;
+        }
+        // optigaps.1: an HDR10 chain goes back to the game's FP16 too (the game renders into the chain's own buffers).
+        const HRESULT hr=original->ResizeBuffers(0,game.Width,game.Height,hdr10?game.Format:DXGI_FORMAT_UNKNOWN,chainDesc.Flags);
+        hdr10=false;
+        why+=SUCCEEDED(hr)?", the chain takes the game's size":", the chain could not take the game's size";
+        LogScaled(L"not scaled",game.Width,game.Height,SUCCEEDED(hr)?game.Width:chainDesc.Width,SUCCEEDED(hr)?game.Height:chainDesc.Height,why.c_str());
+    }
+    // The game's ResizeBuffers / ResizeBuffers1: the chain takes the display's size (PlanOutput for the size asked) or the
+    // game's, and the game's buffers follow. A zero size keeps the game's while scaled (the window has the display's).
+    // False: not such a chain, or scaled neither before nor after (the resize goes on as before).
+    bool ResizeScene(UINT count,UINT width,UINT height,DXGI_FORMAT format,UINT flags,const UINT* masks,
+        IUnknown* const* queues,HRESULT& result) noexcept {
+        if (!OwnBuffers()) return false;
+        auto* chain1=interfaces.As<IDXGISwapChain1>(1);
+        DXGI_SWAP_CHAIN_DESC1 chainDesc{};
+        if (!chain1||FAILED(chain1->GetDesc1(&chainDesc))) return false;
+        const bool active=backBuffers.Active();
+        DXGI_SWAP_CHAIN_DESC1 game=active?backBuffers.Desc():chainDesc;
+        const UINT gameWidth=width?width:active?game.Width:0, gameHeight=height?height:active?game.Height:0;
+        if (!gameWidth||!gameHeight) return false;
+        // optigaps.1: the game's format from here on (UNKNOWN keeps its own), and whether that is FP16 on an HDR10 chain.
+        const DXGI_FORMAT gameFormat=format!=DXGI_FORMAT_UNKNOWN?format:active?game.Format:chainDesc.Format;
+        const bool encode=Hdr10Chain(gameFormat);
+        HWND hwnd=nullptr;
+        chain1->GetHwnd(&hwnd);
+        BOOL exclusive=FALSE;
+        interfaces.As<IDXGISwapChain>(0)->GetFullscreenState(&exclusive,nullptr);
+        const auto output=SceneOutput(scaleOutput,hwnd,exclusive!=FALSE,gameWidth,gameHeight);
+        const bool own=output.scaled||encode;   // the game renders into buffers of the proxy's
+        if (!active&&!own) return false;
+        // The chain's format: HDR10 for an FP16 game, else the game's.
+        format=encode?DXGI_FORMAT_R10G10B10A2_UNORM:format!=DXGI_FORMAT_UNKNOWN?format:hdr10?gameFormat:DXGI_FORMAT_UNKNOWN;
+        if (active) {
+            if (!backBuffers.Released()) { result=DXGI_ERROR_INVALID_CALL; return true; }
+            if (!backBuffers.Drain()) { result=DXGI_ERROR_WAS_STILL_DRAWING; return true; }
+            backBuffers.ForgetChain();
+        }
+        const auto resize=[&](UINT chainWidth,UINT chainHeight) {
+            // optigaps.1: OptiScaler's chain may carry the menu's session (the seat's chain has none).
+            if (!dx12::BeginResize(renderer)) return HRESULT(DXGI_ERROR_WAS_STILL_DRAWING);
+            if (!scene_feed::live::Resizing(original.Get())) {
+                dx12::EndResize(renderer,DXGI_ERROR_WAS_STILL_DRAWING);
+                return HRESULT(DXGI_ERROR_WAS_STILL_DRAWING);
+            }
+            const HRESULT hr=(masks||queues)
+                ?interfaces.As<IDXGISwapChain3>(3)->ResizeBuffers1(count,chainWidth,chainHeight,format,flags,masks,queues)
+                :original->ResizeBuffers(count,chainWidth,chainHeight,format,flags);
+            scene_feed::live::Resized(original.Get(),hr);
+            if (SUCCEEDED(hr)&&queues) dx12::VerifyResizeQueues(renderer,count,queues);
+            dx12::EndResize(renderer,hr);
+            return hr;
+        };
+        result=resize(output.width,output.height);
+        if (FAILED(result)) return true;   // the game's buffers stay as they were, as a chain's do
+        const bool wasHdr10=hdr10;
+        hdr10=encode;
+        if (!own) {
+            backBuffers.Destroy();
+            LogScaled(L"back at the game's size",gameWidth,gameHeight,output.width,output.height,"");
+            // optigaps.1: the game's own colour space again on a chain that left HDR10.
+            if (wasHdr10) if (auto* chain3=interfaces.As<IDXGISwapChain3>(3)) { InternalScope internal; chain3->SetColorSpace1(gameColorSpace); }
+            return true;
+        }
+        DXGI_SWAP_CHAIN_DESC1 resized{};
+        if (FAILED(chain1->GetDesc1(&resized))) resized=chainDesc;
+        game.Width=gameWidth;
+        game.Height=gameHeight;
+        game.Format=encode?gameFormat:resized.Format;
+        game.BufferCount=resized.BufferCount;
+        game.Flags=resized.Flags;
+        std::string why;
+        if (active?backBuffers.RecreateScaled(chain1,game,why):backBuffers.CreateScaled(chain1,creationQueue.Get(),game,why)) {
+            LogScaled(L"resized",gameWidth,gameHeight,resized.Width,resized.Height,encode?"its FP16 frame is encoded as HDR10":"");
+            if (output.scaled) CoverDisplay(hwnd,exclusive!=FALSE);   // fromsoftres.1
+            if (encode) Hdr10ColorSpace();
+            return true;
+        }
+        // Refused: the chain takes the game's size and format, and the game its buffers.
+        backBuffers.Destroy();
+        hdr10=false;
+        format=gameFormat;
+        result=resize(gameWidth,gameHeight);
+        why+=", the chain takes the game's size";
+        LogScaled(L"not scaled",gameWidth,gameHeight,gameWidth,gameHeight,why.c_str());
+        return true;
+    }
+    // The size and format the game sees while scaled (GetDesc, GetDesc1); optigaps.1: its FP16 while encoding.
+    bool ScaledDesc(DXGI_SWAP_CHAIN_DESC1& game) noexcept {
+        if (!Scaled()) return false;
+        game=backBuffers.Desc();
+        return true;
+    }
+    // Before the feed's present: the game's frame while scaled, else none.
+    void ScaledImage() noexcept {
+        if (!OwnBuffers()) return;
+        scene_feed::live::SceneColor image{};
+        ID3D12Resource* texture=nullptr;
+        DXGI_SWAP_CHAIN_DESC1 game{};
+        // optigaps.1: not an FP16 frame drawn into an HDR10 chain: DLSS's image would go into it unencoded. The feed
+        // works on the chain's own (encoded) buffer then, as behind the bridge.
+        const bool copied=Scaled();
+        if (copied&&backBuffers.Current(texture,game,image.ready,image.readyValue)&&!Encoding()) {
+            image.texture=texture;
+            image.state=D3D12_RESOURCE_STATE_PRESENT;
+            image.width=game.Width;
+            image.height=game.Height;
+            image.format=game.Format;
+        }
+        // Even when encoding, another queue must wait for the proxy's draw. A failed
+        // copy sends an empty image, which blocks the feed for this present.
+        scene_feed::live::PresentImage(original.Get(),copied?&image:nullptr);
+    }
 #endif
 
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID Name, UINT DataSize, const void *pData) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain>(0)->SetPrivateData(Name,DataSize,pData); }
@@ -1153,15 +2015,131 @@ public:
 #endif
         return interfaces.As<IDXGISwapChain>(0)->GetBuffer(Buffer,riid,ppSurface);
     }
-    HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain>(0)->SetFullscreenState(Fullscreen,pTarget); }
-    HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL *pFullscreen, IDXGIOutput **ppTarget) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain>(0)->GetFullscreenState(pFullscreen,ppTarget); }
-    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC *pDesc) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain>(0)->GetDesc(pDesc); }
-    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *pNewTargetParameters) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain>(0)->ResizeTarget(pNewTargetParameters); }
+    HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) override {
+        Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
+        if (!scene_feed::live::Resizing(original.Get())) return DXGI_ERROR_WAS_STILL_DRAWING;
+#if MFG_UNLOCK_XESS
+        // xemfgseat.1: never XeFG's own SetFullscreenState (it switches generation off); the window instead.
+        if (emulateFullscreen) {
+            const HRESULT emulated=EmulateFullscreen(Fullscreen,pTarget);
+            scene_feed::live::Resized(original.Get(),emulated);
+            return emulated;
+        }
+#endif
+        const HRESULT hr=interfaces.As<IDXGISwapChain>(0)->SetFullscreenState(Fullscreen,pTarget);
+        scene_feed::live::Resized(original.Get(),hr);
+        // eldenfps.2: which mode the display is in after the game's fullscreen change (Elden Ring only).
+        if (fromsoft_fps::FullscreenRefresh()&&FullscreenLine()) {
+            DXGI_SWAP_CHAIN_DESC desc{};
+            const HWND window=SUCCEEDED(interfaces.As<IDXGISwapChain>(0)->GetDesc(&desc))?desc.OutputWindow:nullptr;
+            wchar_t mode[80]{},line[260]{};
+            DisplayMode(window,mode,std::size(mode));
+            swprintf_s(line,L"MFG_PROXY_UI SetFullscreenState(%d) on the %s chain: hr=0x%08lX; display now %s",
+                static_cast<int>(Fullscreen),ChainLabel(),static_cast<unsigned long>(hr),mode);
+            single_module::Log(line);
+        }
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL *pFullscreen, IDXGIOutput **ppTarget) override {
+        Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
+#if MFG_UNLOCK_XESS
+        if (emulateFullscreen) {   // xemfgseat.1: what the game asked for, not the windowed chain's state
+            ComPtr<IDXGIOutput> output;
+            const bool fullscreen=EmulatedFullscreen(&output);
+            if (pFullscreen) *pFullscreen=fullscreen?TRUE:FALSE;
+            if (ppTarget) *ppTarget=output.Detach();
+            return S_OK;
+        }
+#endif
+        return interfaces.As<IDXGISwapChain>(0)->GetFullscreenState(pFullscreen,ppTarget);
+    }
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC *pDesc) override {
+        Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
+        const HRESULT hr=interfaces.As<IDXGISwapChain>(0)->GetDesc(pDesc);
+#if MFG_UNLOCK_XESS
+        if (SUCCEEDED(hr)&&pDesc&&emulateFullscreen)   // xemfgseat.1
+            pDesc->Windowed=scene_feed::fullscreen_policy::ReportedWindowed(true,EmulatedFullscreen(),pDesc->Windowed!=FALSE);
+        DXGI_SWAP_CHAIN_DESC1 game{};
+        if (SUCCEEDED(hr)&&pDesc&&ScaledDesc(game)) {   // d3d12dlss.1: the game's own size
+            pDesc->BufferDesc.Width=game.Width;
+            pDesc->BufferDesc.Height=game.Height;
+            pDesc->BufferDesc.Format=game.Format;   // optigaps.1: FP16 while encoding
+        }
+#endif
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *pNewTargetParameters) override {
+        Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
+#if MFG_UNLOCK_XESS
+        if (emulateFullscreen&&EmulatedFullscreen()) return EmulateResizeTarget();   // xemfgseat.1: no display mode change
+        // d3d12dlss.1: a mode below the display's that the game renders at while its chain presents at the display's
+        // size (PlanOutput): the display keeps its size.
+        DXGI_MODE_DESC kept{};
+        if (pNewTargetParameters&&(sceneSeat||optiScaled)&&scaleOutput) {
+            HWND hwnd=nullptr;
+            if (auto* chain1=interfaces.As<IDXGISwapChain1>(1)) chain1->GetHwnd(&hwnd);
+            BOOL exclusive=FALSE;
+            interfaces.As<IDXGISwapChain>(0)->GetFullscreenState(&exclusive,nullptr);
+            const auto output=SceneOutput(true,hwnd,exclusive!=FALSE,pNewTargetParameters->Width,pNewTargetParameters->Height);
+            if (output.scaled) {
+                kept=*pNewTargetParameters;
+                kept.Width=output.width;
+                kept.Height=output.height;
+                if (FullscreenLine()) {
+                    wchar_t line[200]{};
+                    swprintf_s(line,L"MFG_PROXY_UI ResizeTarget %ux%u on SceneFeed's DLSS-G chain: the display keeps %ux%u (the game's frame is upscaled to it)",
+                        pNewTargetParameters->Width,pNewTargetParameters->Height,kept.Width,kept.Height);
+                    single_module::Log(line);
+                }
+                pNewTargetParameters=&kept;
+            }
+        }
+#endif
+        // eldenfps.2: a 60 Hz or unspecified target mode gets the display's rate (Elden Ring only), logged.
+        if (!pNewTargetParameters||!fromsoft_fps::FullscreenRefresh())
+            return interfaces.As<IDXGISwapChain>(0)->ResizeTarget(pNewTargetParameters);
+        DXGI_MODE_DESC mode=*pNewTargetParameters;
+        const bool raised=RaiseFullscreenRate(mode.RefreshRate);
+        const HRESULT hr=interfaces.As<IDXGISwapChain>(0)->ResizeTarget(raised?&mode:pNewTargetParameters);
+        if (FullscreenLine()) {
+            DXGI_SWAP_CHAIN_DESC desc{};
+            const HWND window=SUCCEEDED(interfaces.As<IDXGISwapChain>(0)->GetDesc(&desc))?desc.OutputWindow:nullptr;
+            wchar_t display[80]{},line[300]{};
+            DisplayMode(window,display,std::size(display));
+            swprintf_s(line,L"MFG_PROXY_UI ResizeTarget on the %s chain: %ux%u refresh %u/%u -> %u/%u hr=0x%08lX; display now %s",
+                ChainLabel(),
+                pNewTargetParameters->Width,pNewTargetParameters->Height,pNewTargetParameters->RefreshRate.Numerator,
+                pNewTargetParameters->RefreshRate.Denominator,mode.RefreshRate.Numerator,mode.RefreshRate.Denominator,
+                static_cast<unsigned long>(hr),display);
+            single_module::Log(line);
+        }
+        return hr;
+    }
     HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput **ppOutput) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain>(0)->GetContainingOutput(ppOutput); }
     HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS *pStats) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain>(0)->GetFrameStatistics(pStats); }
     HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT *pLastPresentCount) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain>(0)->GetLastPresentCount(pLastPresentCount); }
-    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1 *pDesc) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain1>(1)->GetDesc1(pDesc); }
-    HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pDesc) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain1>(1)->GetFullscreenDesc(pDesc); }
+    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1 *pDesc) override {
+        Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
+        const HRESULT hr=interfaces.As<IDXGISwapChain1>(1)->GetDesc1(pDesc);
+#if MFG_UNLOCK_XESS
+        DXGI_SWAP_CHAIN_DESC1 game{};
+        if (SUCCEEDED(hr)&&pDesc&&ScaledDesc(game)) {   // d3d12dlss.1: the game's own size
+            pDesc->Width=game.Width;
+            pDesc->Height=game.Height;
+            pDesc->Format=game.Format;   // optigaps.1: FP16 while encoding
+        }
+#endif
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pDesc) override {
+        Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
+        const HRESULT hr=interfaces.As<IDXGISwapChain1>(1)->GetFullscreenDesc(pDesc);
+#if MFG_UNLOCK_XESS
+        if (SUCCEEDED(hr)&&pDesc&&emulateFullscreen)   // xemfgseat.1
+            pDesc->Windowed=scene_feed::fullscreen_policy::ReportedWindowed(true,EmulatedFullscreen(),pDesc->Windowed!=FALSE);
+#endif
+        return hr;
+    }
     HRESULT STDMETHODCALLTYPE GetHwnd(HWND *pHwnd) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain1>(1)->GetHwnd(pHwnd); }
     HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID refiid, void **ppUnk) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain1>(1)->GetCoreWindow(refiid,ppUnk); }
     BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override { Method lease(this); if (!lease.valid) return 0; return interfaces.As<IDXGISwapChain1>(1)->IsTemporaryMonoSupported(); }
@@ -1201,7 +2179,17 @@ public:
 #endif
         return interfaces.As<IDXGISwapChain3>(3)->GetCurrentBackBufferIndex();
     }
-    HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE ColorSpace, UINT *pColorSpaceSupport) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain3>(3)->CheckColorSpaceSupport(ColorSpace,pColorSpaceSupport); }
+    HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE ColorSpace, UINT *pColorSpaceSupport) override {
+        Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
+#if MFG_UNLOCK_XESS
+        // optigaps.1: scRGB is presented (encoded as HDR10) while the game's FP16 frames go into the HDR10 chain.
+        if (Encoding()&&ColorSpace==DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709&&pColorSpaceSupport) {
+            *pColorSpaceSupport=DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT;
+            return S_OK;
+        }
+#endif
+        return interfaces.As<IDXGISwapChain3>(3)->CheckColorSpaceSupport(ColorSpace,pColorSpaceSupport);
+    }
     HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void *pMetaData) override {
         Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
         // GTA may call this method on the creation-return pointer before it
@@ -1234,8 +2222,6 @@ bool Wrapped(IUnknown* object,REFIID iid) noexcept {
     return !base||own.Get()==object;
 }
 
-// The API of a swapchain creation's device argument; anything unknown takes the D3D12 session (dx11menu.1).
-enum class CreationApi { eOther, eD3D12, eD3D11, eD3D10 };
 CreationApi DeviceApi(IUnknown* queue) noexcept {
     static constexpr GUID kD3D11Device{0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}};
     static constexpr GUID kD3D10Device{0x9b7e4c0f,0x342c,0x4106,{0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0}};
@@ -1247,10 +2233,125 @@ CreationApi DeviceApi(IUnknown* queue) noexcept {
     return CreationApi::eOther;
 }
 
-// dx11menu.1: a DirectX 11 game's swapchain gets the DirectX 11 session (DLSS 5, its keys and the general settings).
-// Beside OptiScaler, which wraps DirectX 11 swap chains itself, the chain stays as it is: OptiScaler's menu serves it.
+// An ordinary top-level game chain with no host FG callbacks. No menu session,
+// input publication, provider creation or replacement of the host's swap chain.
+#if MFG_UNLOCK_XESS
+void WrapOptiNgx(IDXGISwapChain** output, IUnknown* creator, IDXGIFactory* parent, bool game11) noexcept {
+    if (!output||!*output||!creator||native::InsideLoader()||liveChains.load()>=64) return;
+    const auto& settings=scene_feed::live::Config();
+    if (game11?(!settings.bridgeD3D11||!graphics_api::D3D11Application()):!settings.takeD3D12) return;
+    Capacity capacity(liveChains); if(!capacity.held)return;
+    InternalScope internal;
+    if (!native::PinInterface(*output,2)||Wrapped(*output,chainId)) return;
+    ComPtr<IDXGISwapChain3> chain;
+    if (FAILED((*output)->QueryInterface(IID_PPV_ARGS(&chain)))||!chain||!native::PinInterface(chain.Get(),chainLast[3])) return;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    DWORD pid=0;
+    if (FAILED(chain->GetDesc(&desc))||!desc.OutputWindow||!IsWindow(desc.OutputWindow)
+        ||!GetWindowThreadProcessId(desc.OutputWindow,&pid)||pid!=GetCurrentProcessId()
+        ||(GetWindowLongPtrW(desc.OutputWindow,GWL_STYLE)&WS_CHILD)||desc.SampleDesc.Count!=1
+        ||!(desc.BufferUsage&DXGI_USAGE_RENDER_TARGET_OUTPUT)||!desc.BufferCount
+        ||(desc.Flags&(DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED|DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT))) return;
+    ComPtr<IDXGISwapChain> base=chain;
+    auto* proxy=new(std::nothrow) SwapchainProxy(std::move(base),parent,nullptr,3);
+    if (!proxy) return;
+    proxy->ngxOnly=true;
+    proxy->creationQueue=creator; // a D3D11 device or the actual D3D12 presenting queue
+    if (!game11) proxy->OptiScaledChain();
+    capacity.Transfer();
+    auto* old=*output;
+    *output=proxy;
+    old->Release();
+    single_module::Log(L"MFG_PROXY_UI observing OptiScaler game presents for NGX upscaling only");
+}
+
+// DXVK applications can obtain the host's own factory through the adapter
+// before our D3D11 device callback. Its CreateSwapChain then bypasses both
+// our factory proxy and the native adapter-parent callback. Never reach into
+// OptiScaler for a private chain, or replace a native DXGI interface table.
+using LegacyCreate = HRESULT (STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+using WindowCreate = HRESULT (STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+scene_feed::opti_factory::Method<LegacyCreate,10> hostLegacy;
+scene_feed::opti_factory::Method<WindowCreate,15> hostWindow;
+
+template<class T>
+bool DirectApplication(void* caller, IDXGIFactory* factory, const T& binding) noexcept {
+    if (!factory || gInsideOverlay || native::InsideLoader() || creationDepth) return false;
+    return scene_feed::opti_factory::Direct(!swapchainCreations, slots::ImageEntry(GetModuleHandleW(nullptr),caller),
+        scene_feed::live::OptiUpscaleOnly(), graphics_api::Seen()==graphics_api::kD3D11,
+        binding.Matches(*reinterpret_cast<void***>(factory)));
+}
+void ReturnedHostChain(IDXGIFactory* factory, IUnknown* creator, HWND window,
+                       IDXGISwapChain** output, void* caller) noexcept {
+    if (!window || !creator || !output || !*output || !native::PinInterface(*output,12)
+        || !native::PinInterface(creator,2) || DeviceApi(creator)!=CreationApi::eD3D11) return;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    ComPtr<ID3D11Device> actual;
+    if (FAILED((*output)->GetDesc(&desc)) || desc.OutputWindow!=window
+        || FAILED((*output)->GetDevice(IID_PPV_ARGS(&actual))) || !actual || !SameObject(actual.Get(),creator)) return;
+    LogSwapchainCreation("OptiScaler parent factory",caller,factory,S_OK,*output,true);
+    if (scene_feed::live::Config().discovery && scene_feed::live::Wanted()) {
+        DXGI_SWAP_CHAIN_DESC1 d{desc.BufferDesc.Width,desc.BufferDesc.Height,desc.BufferDesc.Format,FALSE,
+            desc.SampleDesc,desc.BufferUsage,desc.BufferCount,DXGI_SCALING_STRETCH,desc.SwapEffect,DXGI_ALPHA_MODE_UNSPECIFIED,desc.Flags};
+        scene_feed::discovery::OnChain("d3d11",window,d);
+    }
+    WrapOptiNgx(output,creator,factory,true);
+}
+HRESULT STDMETHODCALLTYPE DirectLegacy(IDXGIFactory* factory,IUnknown* creator,DXGI_SWAP_CHAIN_DESC* desc,IDXGISwapChain** out) {
+    const auto original=hostLegacy.Original();
+    if (!original) return E_UNEXPECTED;
+    void* caller=_ReturnAddress();
+    if (!desc || !DirectApplication(caller,factory,hostLegacy))
+        return original(factory,creator,desc,out);
+    SwapchainCreation creation;
+    const HWND window=desc->OutputWindow;
+    const HRESULT hr=original(factory,creator,desc,out);
+    if (SUCCEEDED(hr) && creation.outer) ReturnedHostChain(factory,creator,window,out,caller);
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE DirectWindow(IDXGIFactory2* factory,IUnknown* creator,HWND window,
+    const DXGI_SWAP_CHAIN_DESC1* desc,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* full,IDXGIOutput* monitor,IDXGISwapChain1** out) {
+    const auto original=hostWindow.Original();
+    if (!original) return E_UNEXPECTED;
+    void* caller=_ReturnAddress();
+    if (!desc || !DirectApplication(caller,factory,hostWindow))
+        return original(factory,creator,window,desc,full,monitor,out);
+    SwapchainCreation creation;
+    const HRESULT hr=original(factory,creator,window,desc,full,monitor,out);
+    if (SUCCEEDED(hr) && creation.outer && out && *out) {
+        IDXGISwapChain* result=*out;
+        ReturnedHostChain(factory,creator,window,&result,caller);
+        *out=static_cast<IDXGISwapChain1*>(result);
+    }
+    return hr;
+}
+void ObserveOptiFactory(IDXGIFactory* factory, unsigned version) noexcept {
+    if (!factory || !optiscaler_host::RunningUnderWine()
+        || !graphics_api::D3D11Application() || !scene_feed::live::OptiUpscaleOnly()) return;
+    auto** methods=*reinterpret_cast<void***>(factory);
+    HMODULE host=nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(methods),&host) || !optiscaler_host::IsHostModule(host)) return;
+    const bool legacy=hostLegacy.Observe(host,methods,&DirectLegacy);
+    const bool hwnd=version>=2 && hostWindow.Observe(host,methods,&DirectWindow);
+    static std::atomic<unsigned> reported{0};
+    const unsigned report=version>=2 ? 2u : 1u;
+    if (!(reported.fetch_or(report)&report)) {
+        wchar_t line[160]{};
+        swprintf_s(line,L"MFG_PROXY_UI Wine OptiScaler parent factory: revision=%u legacy=%u hwnd=%u",version,unsigned(legacy),unsigned(hwnd));
+        single_module::Log(line);
+    }
+}
+#endif
+
+// A DirectX 11 game normally gets the menu's D3D11 session. OptiScaler
+// keeps its own menu on both plugin routes.
 void WrapD3D11Swapchain(IDXGISwapChain** output,IUnknown* device,IDXGIFactory* parent) noexcept {
     if (optiscaler_host::Detected()) {
+#if MFG_UNLOCK_XESS
+        if (scene_feed::live::OptiUpscaleOnly()) { WrapOptiNgx(output,device,parent,true); return; }
+#endif
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true))
             single_module::Log(L"MFG_PROXY_UI DirectX 11 swap chain beside OptiScaler: left to OptiScaler's own swap chain and menu; no MFG Unlocker menu");
@@ -1281,6 +2382,7 @@ void WrapD3D11Swapchain(IDXGISwapChain** output,IUnknown* device,IDXGIFactory* p
     auto* proxy=new(std::nothrow) SwapchainProxy(std::move(base),parent,nullptr,version);
     if (!proxy) { dx11::DestroySession(session); return; }
     proxy->renderer11=session;
+    scene_feed::census::Attach(proxy->original.Get(),device);
     auto* old=*output;
     capacity.Transfer();
     *output=proxy;
@@ -1292,6 +2394,12 @@ void WrapSwapchain(IDXGISwapChain** output,IUnknown* queue,IDXGIFactory* parent)
     if (!output||!*output||!queue||native::InsideLoader()||liveChains.load()>=64) return;
     const auto api=DeviceApi(queue);
     if (api==CreationApi::eD3D11) { WrapD3D11Swapchain(output,queue,parent); return; }
+#if MFG_UNLOCK_XESS
+    if (scene_feed::live::OptiUpscaleOnly()) {
+        if (api==CreationApi::eD3D12) WrapOptiNgx(output,queue,parent,false);
+        return;
+    }
+#endif
     if (api==CreationApi::eD3D12) graphics_api::Note(graphics_api::kD3D12); // dx11menu.1: bookkeeping only
     static std::atomic<bool> olderApiLogged{false};
     if (api==CreationApi::eD3D10 && !olderApiLogged.exchange(true))
@@ -1311,7 +2419,13 @@ void WrapSwapchain(IDXGISwapChain** output,IUnknown* queue,IDXGIFactory* parent)
     if (!proxy) { dx12::DestroySession(session); return; }
 #if MFG_UNLOCK_XESS
     if (api==CreationApi::eD3D12) proxy->PrepareMoves(queue);   // xemfglive.1
+    if (api==CreationApi::eD3D12) proxy->OptiScaledChain();     // optigaps.1
+    if (api==CreationApi::eD3D12) proxy->OptiHdr10Chain();      // optigaps.1
 #endif
+    if (api==CreationApi::eD3D12) {
+        scene_feed::census12::Attach(proxy->original.Get(),queue);
+        scene_feed::camera_only::NotePresentQueue(queue);
+    }
     auto* old=*output;
     capacity.Transfer();
     *output=proxy;
@@ -1377,11 +2491,67 @@ bool WrapHostSwapchain(IDXGISwapChain** output,IUnknown* queue,IDXGIFactory* par
     single_module::Log(L"MFG_PROXY_UI XeMFG standalone chain attached");
     return true;
 }
+void SceneHostChain(IDXGISwapChain* wrapped,bool emulate,bool startFullscreen,IDXGIOutput* output,bool tearing) noexcept {
+    if (!wrapped) return;
+    auto* proxy=static_cast<SwapchainProxy*>(wrapped);   // WrapHostSwapchain's own proxy
+    proxy->sceneHost=true;
+    proxy->emulateFullscreen=emulate;
+    proxy->tearing=tearing;
+    wchar_t line[360]{};
+    swprintf_s(line,L"MFG_PROXY_UI SceneFeed XeMFG seat: V-Sync Off unless chosen; exclusive fullscreen %ls (XeFG generates only in a window)%ls; tearing %ls",
+        emulate?L"emulated":L"not emulated ([SceneFeed] FullscreenEmulation=0)",
+        emulate&&startFullscreen?L", the chain asked for in fullscreen starts as a borderless window over the display":L"",
+        tearing?L"on":L"off");
+    single_module::Log(line);
+    if (emulate&&startFullscreen) proxy->EmulateFullscreen(TRUE,output);
+}
+// V1.8 SceneFeed: a proxy over the chain the private Streamline returned for the game's window (scene_feed/
+// seat_dlssg.h). It carries the feed's present calls and the game's release. No menu session: the menu sits beneath
+// Streamline, on the chain DLSS-G presents every output frame on (WrapStreamlineBase). It never moves to XeMFG.
+bool WrapSceneSeatSwapchain(IDXGISwapChain** output,IUnknown* queue,IDXGIFactory* parent) noexcept {
+    const auto refuse=[](const wchar_t* step) {
+        wchar_t line[128]{}; swprintf_s(line,L"MFG_PROXY_UI SceneFeed DLSS-G chain not wrapped: %s",step);
+        single_module::Log(line); return false;
+    };
+    if (!output||!*output||!queue) return false;
+    if (native::InsideLoader()) return refuse(L"loader_lock");
+    Capacity capacity(liveChains); if(!capacity.held) return refuse(L"capacity");
+    InternalScope internal;
+    // No AlreadyWrapped test: Streamline's proxy passes unknown interfaces to its base chain, which carries our
+    // menu proxy, and this chain is the one Streamline just returned.
+    if (!native::PinInterface(*output,2)) return refuse(L"pin");
+    ComPtr<IDXGISwapChain3> chain3;
+    if (FAILED((*output)->QueryInterface(IID_PPV_ARGS(&chain3)))||!chain3) return refuse(L"swapchain3");
+    ComPtr<IDXGISwapChain> base=chain3;
+    if (!native::PinInterface(base.Get(),chainLast[3])) return refuse(L"pin_swapchain3");
+    auto* proxy=new(std::nothrow) SwapchainProxy(std::move(base),parent,nullptr,3);
+    if (!proxy) return refuse(L"allocation");
+    proxy->sceneSeat=true;
+    proxy->creationQueue=queue;   // the feed's presenting queue; `window` stays empty, so no live move is ever asked
+    // xemfgseat.1: a switch change after this prepares XeFG behind the seat's Streamline instead (AskSceneRoute).
+    proxy->askedGeneration=xess_d3d12::SwitchGeneration();
+    capacity.Transfer();
+    auto* old=*output;
+    *output=proxy;
+    old->Release(); // The creation's reference moves to the proxy.
+    return true;
+}
+void SceneSeatOutput(IDXGISwapChain* wrapped,bool capable,const DXGI_SWAP_CHAIN_DESC1* game,bool hdr10) noexcept {
+    if (!wrapped) return;
+    auto* proxy=static_cast<SwapchainProxy*>(wrapped);   // WrapSceneSeatSwapchain's own proxy
+    proxy->scaleOutput=capable;
+    proxy->hdr10=hdr10;   // optigaps.1
+    if ((capable||hdr10)&&game) proxy->StartScaled(*game);
+}
+bool Hdr10Chain(DXGI_FORMAT gameFormat) noexcept {
+    try { return gameFormat==DXGI_FORMAT_R16G16B16A16_FLOAT&&scene_feed::live::Config().hdr10; } catch (...) { return false; }
+}
 #endif
 
 void WrapFactory(REFIID iid,void** output) noexcept {
     if (output&&*output) stage::Note(stage::eFactoryReturns);
-    if (!output||!*output||!single_module::OverlayAllowed()||Version(iid,factoryIids)<0||liveFactories.load()>=64) return;
+    if (!output||!*output||(!single_module::OverlayAllowed()&&!scene_feed::live::OptiUpscaleOnly())
+        ||Version(iid,factoryIids)<0||liveFactories.load()>=64) return;
     Capacity capacity(liveFactories); if(!capacity.held)return;
     InternalScope internal;
     auto* returned=static_cast<IUnknown*>(*output);
@@ -1389,6 +2559,9 @@ void WrapFactory(REFIID iid,void** output) noexcept {
     const unsigned version=static_cast<unsigned>(Version(iid,factoryIids));
     ComPtr<IDXGIFactory> base=static_cast<IDXGIFactory*>(returned);
     if(!native::PinInterface(base.Get(),factoryLast[version])||slots::Fault("proxy-factory")) return;
+#if MFG_UNLOCK_XESS
+    ObserveOptiFactory(base.Get(),version);
+#endif
     auto* proxy=new(std::nothrow) FactoryProxy(std::move(base),version);
     if (!proxy) return;
     capacity.Transfer();
@@ -1398,14 +2571,32 @@ void WrapFactory(REFIID iid,void** output) noexcept {
     stage::Note(stage::eFactoriesWrapped);
     install::FactoryReady();
 }
-// [Overlay] MenuOnOutputFrames=0 in RTX40MFG-UI.ini (beside the game) keeps
+// V1.8 SceneFeed (scene_feed/live_host.h): the presentation chain of a bridged DirectX 11 game, created as a
+// DirectX 12 game's own creation on this factory would be. The bridge runs inside the game's DirectX 11 creation, so
+// the creation bookkeeping starts again for the DirectX 12 side: this one is its outer creation.
+HRESULT ScenePresentChain(IDXGIFactory2* factory,IUnknown* queue,HWND window,const DXGI_SWAP_CHAIN_DESC1& desc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,IDXGISwapChain1** chain) noexcept {
+    struct Outer {
+        const uint32_t depth=creationDepth,chains=swapchainCreations; const bool inside=gInsideOverlay;
+        Outer() noexcept { creationDepth=0; swapchainCreations=0; gInsideOverlay=false; }
+        ~Outer() { creationDepth=depth; swapchainCreations=chains; gInsideOverlay=inside; }
+    } outer;
+    void* wrapped=factory;
+    factory->AddRef();
+    WrapFactory(__uuidof(IDXGIFactory2),&wrapped);
+    ComPtr<IDXGIFactory2> owner;
+    owner.Attach(static_cast<IDXGIFactory2*>(wrapped));
+    // Without the menu's factory proxy no seat and no menu would reach the chain.
+    if (wrapped==factory) return E_NOINTERFACE;
+    return owner->CreateSwapChainForHwnd(queue,window,&desc,fullscreen,nullptr,chain);
+}
+// [Overlay] MenuOnOutputFrames=0 in RTX40MFG-UI.ini (MFG-Unlocker\ beside the game) keeps
 // the menu above Streamline, on the game's frames.
 bool MenuOnOutputFrames() noexcept {
-    wchar_t path[MAX_PATH]{};
-    const DWORD length=GetModuleFileNameW(nullptr,path,MAX_PATH);
-    wchar_t* slash=length&&length<MAX_PATH?wcsrchr(path,L'\\'):nullptr;
-    if (!slash||wcscpy_s(slash+1,MAX_PATH-static_cast<size_t>(slash+1-path),L"RTX40MFG-UI.ini")) return true;
-    return GetPrivateProfileIntW(L"Overlay",L"MenuOnOutputFrames",1,path)!=0;
+    std::wstring path;
+    try { path=mod_folder::Path(L"RTX40MFG-UI.ini"); } catch (...) { return true; }
+    if (path.empty()) return true;
+    return GetPrivateProfileIntW(L"Overlay",L"MenuOnOutputFrames",1,path.c_str())!=0;
 }
 // menuout.1: DLSS-G's chain is created on the factory Streamline's proxy wraps, so our proxy goes there through
 // Streamline's public calls only (base IID, then slUpgradeInterface); anything unexpected keeps the returned proxy.
@@ -1419,9 +2610,9 @@ void Skipped(unsigned reason,const wchar_t* text,const void* where=nullptr) noex
         text,where?L" at ":L"",module);
     single_module::Log(line);
 }
-void UnderStreamline(REFIID iid,void** output) noexcept {
+void UnderStreamline(REFIID iid,void** output,HMODULE manualInterposer=nullptr) noexcept {
     static const bool wanted=MenuOnOutputFrames();
-    const HMODULE interposer=GetModuleHandleW(L"sl.interposer.dll");
+    const HMODULE interposer=manualInterposer?manualInterposer:GetModuleHandleW(L"sl.interposer.dll");
     if (!output||!*output||!interposer||!single_module::OverlayAllowed()) return;
     const int version=Version(iid,factoryIids);
     if (!wanted) return Skipped(0,L"[Overlay] MenuOnOutputFrames=0");
@@ -1440,6 +2631,18 @@ void UnderStreamline(REFIID iid,void** output) noexcept {
     ComPtr<IUnknown> wrapped;
     if (returned->QueryInterface(native::kStreamlineBase,reinterpret_cast<void**>(wrapped.GetAddressOf()))!=S_OK||!wrapped)
         return Skipped(6,L"Streamline's base query");
+    // Manual upgrades carry no IID. The highest revision the interposer exposes
+    // need not be the interface it originally received. Acquire that revision
+    // from the base, never infer its vtable length from the upgraded object.
+    if (manualInterposer) {
+        ComPtr<IUnknown> revision,originalId,revisionId;
+        if (!native::PinInterface(wrapped.Get(),2)
+            ||wrapped->QueryInterface(iid,reinterpret_cast<void**>(revision.GetAddressOf()))!=S_OK||!revision
+            ||!native::PinInterface(revision.Get(),2)
+            ||wrapped.As(&originalId)!=S_OK||!originalId||revision.As(&revisionId)!=S_OK||revisionId.Get()!=originalId.Get())
+            return Skipped(7,L"manual factory base revision");
+        wrapped=std::move(revision);
+    }
     // menuout.2: the base is whatever Streamline wraps; ours only forwards to it.
     void** const baseTable=*reinterpret_cast<void***>(wrapped.Get());
     if (!native::PinInterface(wrapped.Get(),factoryLast[version])||AlreadyWrapped(wrapped.Get(),factoryId))
@@ -1457,12 +2660,18 @@ void UnderStreamline(REFIID iid,void** output) noexcept {
     void* upgraded=ours;
     const int result=upgrade(&upgraded);
     auto* proxy=static_cast<IUnknown*>(upgraded);
-    ComPtr<IUnknown> base;
+    ComPtr<IUnknown> base,typedBase;
     void* typed=nullptr;
     const bool placed=result==0&&proxy&&proxy!=ours&&native::PinInterface(proxy,2)
         &&slots::ImageSlot(interposer,*reinterpret_cast<void***>(proxy))
         &&proxy->QueryInterface(native::kStreamlineBase,reinterpret_cast<void**>(base.GetAddressOf()))==S_OK&&base.Get()==ours
-        &&proxy->QueryInterface(iid,&typed)==S_OK&&typed;
+        &&proxy->QueryInterface(iid,&typed)==S_OK&&typed
+        &&(!manualInterposer||typed==proxy||(
+            native::PinInterface(static_cast<IUnknown*>(typed),factoryLast[version])
+            &&slots::ImageSlot(interposer,*reinterpret_cast<void***>(typed))
+            &&static_cast<IUnknown*>(typed)->QueryInterface(native::kStreamlineBase,reinterpret_cast<void**>(typedBase.GetAddressOf()))==S_OK
+            &&typedBase.Get()==ours));
+    typedBase.Reset();
     base.Reset();
     if (!placed) {
         if (typed) static_cast<IUnknown*>(typed)->Release();
@@ -1523,7 +2732,39 @@ HRESULT D3D11ChainCall(PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN original,void* cal
     const DXGI_SWAP_CHAIN_DESC* desc,IDXGISwapChain** chain,ID3D11Device** device,D3D_FEATURE_LEVEL* level,
     ID3D11DeviceContext** context) noexcept {
     Creation creation;
-    const HRESULT hr=original(adapter,type,software,flags,levels,count,sdk,desc,chain,device,level,context);
+    HRESULT hr=E_FAIL;
+    bool created=false;
+    // V1.8 SceneFeed: when the DirectX 12 bridge may take the game's chain, the device is created first and the chain
+    // after it: by the bridge, or, refused, on the device's own factory as this call would have made it.
+    if (creation.outer&&desc&&chain&&!native::InsideLoader()&&scene_feed::live::WouldBridgeD3D11()) {
+        ComPtr<ID3D11Device> made; ComPtr<ID3D11DeviceContext> madeContext; D3D_FEATURE_LEVEL madeLevel{};
+        if (SUCCEEDED(original(adapter,type,software,flags,levels,count,sdk,nullptr,nullptr,&made,&madeLevel,&madeContext))&&made) {
+            const DXGI_SWAP_CHAIN_DESC1 d1{desc->BufferDesc.Width,desc->BufferDesc.Height,desc->BufferDesc.Format,FALSE,desc->SampleDesc,
+                desc->BufferUsage,desc->BufferCount,DXGI_SCALING_STRETCH,desc->SwapEffect,DXGI_ALPHA_MODE_UNSPECIFIED,desc->Flags};
+            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC f{desc->BufferDesc.RefreshRate,desc->BufferDesc.ScanlineOrdering,desc->BufferDesc.Scaling,desc->Windowed};
+            IDXGISwapChain* made11=nullptr;
+            HRESULT chainHr=E_FAIL;
+            const bool bridged=scene_feed::live::CreateD3D11(nullptr,made.Get(),desc->OutputWindow,d1,&f,&made11,chainHr)&&made11;
+            if (!bridged) {
+                InternalScope internal;
+                ComPtr<IDXGIDevice> dxgiDevice; ComPtr<IDXGIAdapter> parentAdapter; ComPtr<IDXGIFactory> factory;
+                DXGI_SWAP_CHAIN_DESC copy=*desc;
+                made11=nullptr;
+                chainHr=SUCCEEDED(made.As(&dxgiDevice))&&SUCCEEDED(dxgiDevice->GetAdapter(&parentAdapter))&&parentAdapter
+                    &&SUCCEEDED(parentAdapter->GetParent(IID_PPV_ARGS(&factory)))&&factory
+                    ?factory->CreateSwapChain(made.Get(),&copy,&made11):E_FAIL;
+            }
+            if (SUCCEEDED(chainHr)&&made11) {
+                *chain=made11;
+                if (device) *device=made.Detach();
+                if (level) *level=madeLevel;
+                if (context) *context=madeContext.Detach();
+                if (bridged) { gDxgiHooked.store(true); return S_OK; }   // the bridge's chain is the game's, as it is
+                hr=chainHr; created=true;
+            } else if (made11) made11->Release();
+        }
+    }
+    if (!created) hr=original(adapter,type,software,flags,levels,count,sdk,desc,chain,device,level,context);
     if (FAILED(hr)||!creation.outer||!chain||!*chain) return hr;
     const DWORD error=GetLastError();
     LogSwapchainCreation("D3D11CreateDeviceAndSwapChain",caller,nullptr,hr,*chain,true);
@@ -1593,8 +2834,8 @@ void Describe(IUnknown* object,wchar_t* text,size_t count) noexcept {
     ModuleAt((*reinterpret_cast<void***>(object))[0],table,160);
     swprintf_s(text,count,L"%p %hs ours=%u queryInterface=%s",static_cast<void*>(object),kind,static_cast<unsigned>(ours),table);
 }
-bool WrapUpgraded(void** output) noexcept {
-    if (!output||!*output||native::InsideLoader()) return false;
+static bool WrapManualUpgrade(void** output,HMODULE interposer) noexcept {
+    if (!output||!*output||gInsideOverlay) return false;
     auto* upgraded=static_cast<IUnknown*>(*output);
     if (!native::PinInterface(upgraded,2)||Owned(upgraded)) return false;
     {
@@ -1621,14 +2862,48 @@ bool WrapUpgraded(void** output) noexcept {
                 continue;
             }
         }
+        // The First Descendant upgrades an existing factory. Its application
+        // Present surrounds an entire DLSS-G batch. Observe each native output
+        // beneath Streamline just as FactoryCall does. The existing placement
+        // checks and InternalScope also apply to the nested public upgrade.
+        const auto gpu=ampere_provider_arch::Read();
         void* wrapped=typed;
+        if (interposer&&!creationDepth&&gpu.armed
+            &&ampere_provider_arch::IsAmpereRtx(gpu.gpuArchitecture,gpu.gpuImplementation)
+            &&(!ampere_flip_metering::Configured()||ampere_flip_metering::OptIn()))
+            UnderStreamline(factoryIids[version],&wrapped,interposer);
+        // UnderStreamline can replace and release the temporary QI reference.
+        // Keep the game's original until the outer proxy is ready too.
+        void* const staged=wrapped;
         WrapFactory(factoryIids[version],&wrapped);
-        if (wrapped==typed) { static_cast<IUnknown*>(typed)->Release(); return false; }
+        if (wrapped==staged) { static_cast<IUnknown*>(staged)->Release(); return false; }
         *output=wrapped;
         upgraded->Release(); // The application's reference moves to the proxy.
         return true;
     }
     return false;
+}
+bool WrapUpgraded(void** output) noexcept {
+    if (native::InsideLoader()) return false;
+    return WrapManualUpgrade(output,GetModuleHandleW(L"sl.interposer.dll"));
+}
+}
+
+namespace scene_feed::live_host {
+using Microsoft::WRL::ComPtr;
+namespace proxy=single_overlay::proxy;
+HRESULT CreatePresentChain(IDXGIFactory2* factory,IUnknown* queue,HWND window,const DXGI_SWAP_CHAIN_DESC1& desc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,IDXGISwapChain1** chain) noexcept {
+    if (!factory||!queue||!chain) return E_INVALIDARG;
+    *chain=nullptr;
+    return proxy::ScenePresentChain(factory,queue,window,desc,fullscreen,chain);
+}
+HRESULT CreateHiddenChain(IDXGIFactory2* factory,IUnknown* device,HWND hidden,const DXGI_SWAP_CHAIN_DESC1& desc,
+    IDXGISwapChain1** chain) noexcept {
+    if (!factory||!device||!hidden||!chain) return E_INVALIDARG;
+    *chain=nullptr;
+    single_overlay::InternalScope internal;   // beneath every layer of the mod: no menu, no census, no bridge
+    return factory->CreateSwapChainForHwnd(device,hidden,&desc,nullptr,nullptr,chain);
 }
 }
 
@@ -1708,14 +2983,18 @@ const char* AttachOutputSwapchain(IDXGISwapChain1** chain, IUnknown* queue, HWND
     single_module::Log(L"MFG_PROXY_UI XeFG output swapchain attached (OptiScaler host route) with exact generation and queue");
     return nullptr;
 }
-bool AboveStreamlineBase(IUnknown* chain) noexcept
+StreamlineLayer StreamlineLayerOf(IUnknown* chain) noexcept
 {
-    if (!chain) return false;
+    if (!chain) return StreamlineLayer::None;
     ComPtr<IUnknown> base, owned;
-    if (chain->QueryInterface(native::kStreamlineBase, reinterpret_cast<void**>(base.GetAddressOf())) != S_OK || !base
+    const HRESULT result = chain->QueryInterface(native::kStreamlineBase, reinterpret_cast<void**>(base.GetAddressOf()));
+    if (result == E_NOINTERFACE && !base) return StreamlineLayer::None;
+    if (result != S_OK || !base
         || !native::PinInterface(base.Get(), 2)
-        || base->QueryInterface(proxy::chainId, reinterpret_cast<void**>(owned.GetAddressOf())) != S_OK || !owned) return false;
-    return static_cast<proxy::SwapchainProxy*>(owned.Get())->streamlineBase;
+        || base->QueryInterface(proxy::chainId, reinterpret_cast<void**>(owned.GetAddressOf())) != S_OK || !owned
+        || !static_cast<proxy::SwapchainProxy*>(owned.Get())->streamlineBase)
+        return StreamlineLayer::Application;
+    return StreamlineLayer::AboveOurBase;
 }
 bool RetireOutputSwapchain(IDXGISwapChain* chain, uint64_t generation) noexcept
 {

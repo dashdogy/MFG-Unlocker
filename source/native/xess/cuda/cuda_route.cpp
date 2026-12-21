@@ -1,5 +1,6 @@
 #include "cuda_route.h"
 #include "cuda_layers.h"
+#include "wrapped_list.h"
 #include "pipeline_blob_cache.h"
 #include "../../adapter_discovery.h"
 #include "../../sha256_util.h"
@@ -184,7 +185,7 @@ std::atomic<bool> gActive{};
 IUnknown* gDeviceIdentity{};     // held reference; the route's kernels belong to this device
 ID3D12Device* gDevice{};
 uintptr_t gProviderBegin{}, gProviderEnd{};
-uintptr_t gWrapperBegin{}, gWrapperEnd{};   // the image of the wrapper the provider's device came through, if any
+wrapped::DeviceWrappers gWrappers;          // pinned during the successful walk to the installed device
 uintptr_t gRuntimeBegin{}, gRuntimeEnd{};   // the image of the runtime's device table (its D3D12Core.dll)
 UINT gIncrement{};
 std::atomic<uint64_t> gLaunches{}, gFallbacks{};
@@ -646,14 +647,38 @@ bool RuntimeDevice(ID3D12Device* device, std::string& owner) noexcept
 // written and the provider's lists are not created through it. (Patching ReShade's device table and re-creating the
 // lists through it ends in a double free in ReShade's descriptor-heap bookkeeping during XeFG's initialization, and
 // every list it returns carries ReShade's table and is refused anyway.)
-bool ResolveNative(ID3D12Device* device, ComPtr<ID3D12Device>& native, std::string& owner, const char*& how) noexcept
+bool ProviderRange(HMODULE module, uintptr_t& begin, uintptr_t& end);
+bool ResolveNative(ID3D12Device* device, ComPtr<ID3D12Device>& native, std::string& owner, const char*& how,
+                   wrapped::DeviceWrappers* wrappers = nullptr) noexcept
 {
     how = "runtime";
     if (RuntimeDevice(device, owner)) { native = device; return true; }
     std::string ignored;
     ComPtr<ID3D12Device> candidate;
-    if (single_overlay::native::Unwrap(device, candidate) && candidate && RuntimeDevice(candidate.Get(), ignored))
-    { how = "unwrap"; native = std::move(candidate); return true; }
+    wrapped::DeviceWrappers chain;
+    bool valid = true;
+    const auto observe = [&](IUnknown* layer) noexcept {
+        if (!wrappers || !valid) return;
+        // WalkBases already pinned this interface. The table and the public
+        // unwrap call must belong to the same image to admit it as a caller.
+        auto** table = *reinterpret_cast<void***>(layer);
+        HMODULE image{};
+        wrapped::DeviceWrappers::Range range;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(table), &image) ||
+            !single_overlay::slots::ImageEntry(image, table[0]) || !ProviderRange(image, range.begin, range.end))
+        { valid = false; return; }
+        if (chain.Index(table) >= 0) return;
+        if (chain.count == chain.images.size()) { valid = false; return; }
+        chain.images[chain.count++] = range;
+    };
+    if (single_overlay::native::WalkBases(device, candidate, observe,
+            [](IUnknown*, ComPtr<ID3D12Device>&) noexcept { return false; }) &&
+        candidate && RuntimeDevice(candidate.Get(), ignored))
+    {
+        if (wrappers && valid) *wrappers = chain;
+        how = "unwrap"; native = std::move(candidate); return true;
+    }
     ComPtr<ID3D12Fence> fence;
     candidate.Reset();
     if (SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))
@@ -848,8 +873,7 @@ bool FromProvider(const void* address) noexcept
 }
 bool FromWrapper(const void* address) noexcept
 {
-    const auto at = reinterpret_cast<uintptr_t>(address);
-    return at >= gWrapperBegin && at < gWrapperEnd;
+    return gWrappers.Index(address) >= 0;
 }
 
 // A runtime device call the provider made. Directly (caller in its image), or through the wrapper of the device it
@@ -862,10 +886,7 @@ bool ProviderCall(const void* caller) noexcept
     if (!FromWrapper(caller)) return false;
     std::array<void*, 16> frames{};
     const USHORT count = RtlCaptureStackBackTrace(0, USHORT(frames.size()), frames.data(), nullptr);
-    size_t i = 0;
-    while (i < count && !FromWrapper(frames[i])) ++i;  // this module's frames, up to the wrapper's call
-    while (i < count && FromWrapper(frames[i])) ++i;   // the wrapper's frames
-    return i < count && FromProvider(frames[i]);
+    return gWrappers.ProviderCaller(caller, std::span<void* const>(frames.data(), count), FromProvider);
 }
 
 // Where a pipeline state call came from. A module that hooks pipeline creation between the provider and the wrapper
@@ -1264,7 +1285,7 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
         }
         if (state != State::NotAttempted) { reason = gReason; return false; }
         if (!device) { MarkUnavailable("no_device"); reason = gReason; return false; }
-        if (!ResolveNative(device, native, owner, how))
+        if (!ResolveNative(device, native, owner, how, &gWrappers))
         {
             Log("cuda_route_device", "\"owner\":\"" + owner + "\",\"native\":\"unresolved\"");
             MarkUnavailable("wrapped_device");
@@ -1273,13 +1294,20 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
         }
         if (native.Get() != device)
         {
-            // The provider's runtime calls arrive from the wrapper's image (kept mapped: its device lives on).
-            HMODULE wrapper{};
-            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                    static_cast<LPCWSTR>(*reinterpret_cast<void**>(device)), &wrapper)
-                || !ProviderRange(wrapper, gWrapperBegin, gWrapperEnd))
-            { MarkUnavailable("wrapper_image"); reason = gReason; return false; }
-            Log("cuda_route_device", "\"owner\":\"" + owner + "\",\"native\":\"" + how + "\"");
+            // A fence identifies only the native device. In that case retain the
+            // original single-wrapper rule. Never infer intermediate modules.
+            if (!gWrappers.count)
+            {
+                HMODULE wrapper{};
+                auto& outer = gWrappers.images[0];
+                if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                        static_cast<LPCWSTR>(*reinterpret_cast<void**>(device)), &wrapper)
+                    || !ProviderRange(wrapper, outer.begin, outer.end))
+                { MarkUnavailable("wrapper_image"); reason = gReason; return false; }
+                gWrappers.count = 1;
+            }
+            Log("cuda_route_device", "\"owner\":\"" + owner + "\",\"native\":\"" + how +
+                "\",\"wrappers\":" + std::to_string(gWrappers.count));
         }
         device = native.Get(); // from here on, the runtime's device
         // The runtime's image (kept mapped: the device lives on), whose class tables a list may keep.
@@ -1325,8 +1353,9 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
             gKernels[i] = handle;
         }
         ComPtr<IUnknown> identity;
-        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&identity)))) { MarkUnavailable("device_identity"); reason = gReason; return false; }
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&identity))) || !identity) { MarkUnavailable("device_identity"); reason = gReason; return false; }
         gIncrement = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (!gIncrement) { MarkUnavailable("descriptor_increment"); reason = gReason; return false; }
         // The hooks check the device identity: it is published before they are installed.
         gDeviceIdentity = identity.Detach();
         gDevice = device;
@@ -1440,7 +1469,9 @@ ID3D12GraphicsCommandList* NativeList(ID3D12GraphicsCommandList* list) noexcept
     try
     {
         ComPtr<ID3D12GraphicsCommandList> native;
-        if (!list || !single_overlay::native::Unwrap(list, native) || !native || native.Get() == list) return nullptr;
+        if (!list || !gActive.load(std::memory_order_acquire) ||
+            !wrapped::UnwrapList(list, reinterpret_cast<HMODULE>(gRuntimeBegin), native) ||
+            !native || native.Get() == list) return nullptr;
         return native.Detach();
     }
     catch (...) { return nullptr; }
@@ -1450,7 +1481,11 @@ ID3D12DescriptorHeap* NativeHeap(ID3D12DescriptorHeap* heap) noexcept
     try
     {
         ComPtr<ID3D12DescriptorHeap> native;
-        if (!heap || !single_overlay::native::Unwrap(heap, native) || !native) return nullptr;
+        ComPtr<IUnknown> owner;
+        if (!heap || !gActive.load(std::memory_order_acquire) ||
+            !single_overlay::native::Unwrap(heap, native) || !native ||
+            FAILED(native->GetDevice(IID_PPV_ARGS(&owner))) || !owner || owner.Get() != gDeviceIdentity)
+            return nullptr;
         return native.Detach();
     }
     catch (...) { return nullptr; }

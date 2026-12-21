@@ -7,9 +7,9 @@ struct ManifestEntry { std::string_view key; Tier tier; };
 
 // Source: https://www.nvidia.com/content/dam/en-zz/Solutions/geforce/news/nvidia-rtx-games-engines-apps/dlss-rt-games-apps-overrides.json
 // NoMfgOverride: native FG listed, MFG cell blank; 2x is the mod fallback, not a published maximum.
-inline constexpr char kManifestFetchedDate[] = "2026-11-22";
-inline constexpr char kManifestSha256[] = "600FAF87372D8AEC47BDE823079C54C789AD0A20D8993BE81A1233BB6F2BA69A";
-inline constexpr std::array<ManifestEntry, 414> kManifest = {{
+inline constexpr char kManifestFetchedDate[] = "2026-12-22";
+inline constexpr char kManifestSha256[] = "0456C9CC33C3D6449D10AEF4FD7512899665A551F8D1F2A9752C2B43404A9279";
+inline constexpr std::array<ManifestEntry, 420> kManifest = {{
     {"007firstlight", Tier::eSixX}, // 007 First Light
     {"171", Tier::eSixX}, // 171
     {"3dmark", Tier::eFourX}, // 3D Mark
@@ -24,6 +24,7 @@ inline constexpr std::array<ManifestEntry, 414> kManifest = {{
     {"alienrogueincursionpartoneevolvededition", Tier::eSixX}, // Alien: Rogue Incursion - Part One: Evolved Edition
     {"ambulancelifeaparamedicsimulator", Tier::eSixX}, // Ambulance Life: A Paramedic Simulator
     {"aniimo", Tier::eSixX}, // Aniimo
+    {"anno117paxromana", Tier::eSixX}, // Anno 117: Pax Romana
     {"aplaguetalerequiem", Tier::eNoMfgOverride}, // A Plague Tale: Requiem
     {"aquietplacetheroadahead", Tier::eSixX}, // A Quiet Place: The Road Ahead
     {"arcraiders", Tier::eFourX}, // ARC Raiders
@@ -33,6 +34,7 @@ inline constexpr std::array<ManifestEntry, 414> kManifest = {{
     {"ashesofcreation", Tier::eSixX}, // Ashes Of Creation
     {"assassinscreedblackflagresynced", Tier::eSixX}, // Assassin's Creed Black Flag Resynced
     {"assassinscreedshadows", Tier::eFourX}, // Assassin's Creed Shadows
+    {"assettocorsaevo", Tier::eFourX}, // Assetto Corsa EVO
     {"assettocorsarally", Tier::eSixX}, // Assetto Corsa Rally
     {"astraltracks", Tier::eNoMfgOverride}, // Astral Tracks
     {"astrometica", Tier::eSixX}, // Astrometica
@@ -124,6 +126,7 @@ inline constexpr std::array<ManifestEntry, 414> kManifest = {{
     {"dyinglightthebeast", Tier::eFourX}, // Dying Light: The Beast
     {"dynastywarriorsorigins", Tier::eSixX}, // DYNASTY WARRIORS: ORIGINS
     {"echoesoftheendenhancededition", Tier::eSixX}, // Echoes of the End: Enhanced Edition
+    {"edgeofmemories", Tier::eFourX}, // Edge of Memories
     {"eldegardeformerlylegacysteelsorcery", Tier::eSixX}, // Eldegarde (Formerly 'Legacy: Steel & Sorcery')
     {"electronicmarketsimulator", Tier::eSixX}, // Electronic Market Simulator
     {"empireoftheants", Tier::eSixX}, // Empire of the Ants
@@ -177,6 +180,7 @@ inline constexpr std::array<ManifestEntry, 414> kManifest = {{
     {"grayzonewarfare", Tier::eSixX}, // Gray Zone Warfare
     {"greedland", Tier::eSixX}, // Greedland
     {"groundbranch", Tier::eSixX}, // Ground Branch
+    {"gunsofeschaton", Tier::eSixX}, // Guns of Eschaton
     {"halflife2rtxdemo", Tier::eSixX}, // Half-Life 2 RTX Demo
     {"halfsword", Tier::eSixX}, // Half Sword
     {"halloweenthegame", Tier::eSixX}, // Halloween: The Game
@@ -190,6 +194,7 @@ inline constexpr std::array<ManifestEntry, 414> kManifest = {{
     {"hogwartslegacy", Tier::eSixX}, // Hogwarts Legacy
     {"horizonforbiddenwestcompleteedition", Tier::eNoMfgOverride}, // Horizon Forbidden West Complete Edition
     {"horizonzerodawnremastered", Tier::eNoMfgOverride}, // Horizon Zero Dawn Remastered
+    {"hunger", Tier::eFourX}, // HUNGER
     {"huntingsimulator3", Tier::eSixX}, // Hunting Simulator 3
     {"iamjesuschrist", Tier::eSixX}, // I Am Jesus Christ
     {"icarus", Tier::eSixX}, // ICARUS
@@ -295,6 +300,7 @@ inline constexpr std::array<ManifestEntry, 414> kManifest = {{
     {"prologuegowayback", Tier::eSixX}, // Prologue: Go Wayback!
     {"proton", Tier::eNoMfgOverride}, // Proton
     {"ratchetclankriftapart", Tier::eNoMfgOverride}, // Ratchet & Clank: Rift Apart
+    {"raymanlegendsretold", Tier::eSixX}, // Rayman Legends Retold
     {"readyornot", Tier::eSixX}, // Ready or Not
     {"reallife", Tier::eFourX}, // Real Life
     {"reaperactual", Tier::eSixX}, // Reaper Actual

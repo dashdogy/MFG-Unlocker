@@ -19,8 +19,12 @@ inline constexpr size_t kOptiScalerRoute=64;
 inline constexpr size_t kD3D11Route=65;
 void GameCreated(size_t route,const NVSDK_NGX_Handle*,const dlss_sr::CreateKeys&) noexcept;
 bool Owns(size_t route,const NVSDK_NGX_Handle*) noexcept;
-// Logs the caller (module+offset) and the NGX runtime once per process.
+// Logs the caller (module+offset) and the NGX runtime once per process. DLSS 5 then passes through for the rest of the
+// process (dlss5import.2): its features are released as with Off.
 void ForeignCreated(const void* caller=nullptr, HMODULE runtime=nullptr) noexcept;
+// dlss5import.2: another DLSS 5 mod's DLSS 5 is on (dlss5_other_mod.h Mod, 0 none): DLSS 5 passes through, as with
+// Off, until it is set back to 0. The backend's worker sets it as it finds the mod and reads its settings.
+void SetOtherMod(uint32_t mod) noexcept;
 // Render stage: the reconstruction's input color is replaced by our processed
 // copy for exactly one evaluation; AfterEvaluate puts the game's back.
 struct Substitution {
@@ -82,6 +86,9 @@ struct Snapshot {
     // the bridge leaves its evaluations as they are (dlss5_policy.h d3d11::Refusal, 0 none).
     bool d3d11=false;
     uint32_t d3d11Refusal=0;
+    // dlss5import.2: the DLSS 5 mod DLSS 5 passes through to (dlss5_other_mod.h Mod, 0 none), whether or not ours is
+    // on; state is eOtherMod while ours is on.
+    uint32_t otherMod=0;
 };
 Snapshot Read() noexcept;
 // Whether DLSS 5 runs (State::eRunning), without Read()'s provider lookup.

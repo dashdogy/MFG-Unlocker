@@ -1,6 +1,7 @@
 #pragma once
 #include <Windows.h>
 #include "build_variant.h"
+#include "mod_folder.h"
 #include <cstdint>
 #include <cwchar>
 #include <filesystem>
@@ -60,18 +61,13 @@ inline bool CanCreateFiles(const std::wstring& directory) {
     if(file==INVALID_HANDLE_VALUE)return false;
     CloseHandle(file);return true;
 }
-// Logs go in the game folder, beside the executable, where the mod's settings and
-// status file already are. %TEMP% only when the game folder cannot be written
-// (for example a protected install). Decided once, so every diagnostic file of
-// one launch lands in the same folder.
+// Logs go in MFG-Unlocker\ beside the game's executable (mod_folder.h), with the mod's settings and status file.
+// %TEMP% only when that folder cannot be written (for example a protected install). Decided once, so every
+// diagnostic file of one launch lands in the same folder.
 inline const std::wstring& LogDirectory() {
     static const std::wstring directory=[] {
-        const auto executable=Executable();
-        const auto separator=executable.find_last_of(L"\\/");
-        if(separator!=std::wstring::npos) {
-            auto game=executable.substr(0,separator+1);
-            if(CanCreateFiles(game))return game;
-        }
+        const auto& folder=mod_folder::Directory();
+        if(CanCreateFiles(folder))return folder;
         return TempDirectory();
     }();
     return directory;

@@ -109,7 +109,8 @@ inline std::wstring Format(Binding binding)
 }
 
 // The modes a frame generation key may select: the Mode list's enabled entries. lowest is 1 where the list has Off
-// (RTX 30/20 DLSS-G), else 2; highest is the safe maximum. any = false while the list is unavailable.
+// (both the DLSS-G and the XeMFG list since fgoff.1), else 2; highest is the safe maximum. any = false while the list is
+// unavailable.
 struct Offered
 {
     bool any = false, followGame = false, dynamic = false;

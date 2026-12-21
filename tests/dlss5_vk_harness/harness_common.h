@@ -24,6 +24,14 @@ inline std::wstring Directory()
     return value.substr(0, value.find_last_of(L"\\/"));
 }
 
+// V1.8: the candidate keeps its control and status files in MFG-Unlocker beside the executable.
+inline std::wstring ModFolder()
+{
+    const std::wstring folder = Directory() + L"\\MFG-Unlocker";
+    CreateDirectoryW(folder.c_str(), nullptr);
+    return folder;
+}
+
 // extra (dlss5adv.1): more dlss5* keys, from the argument extra=key:value,key:value.
 struct Nr { bool on = false; unsigned stage = 2, passes = 1, model = 1; float scale = 100.0f; std::string extra; };
 
@@ -44,7 +52,7 @@ inline std::string ExtraFields(const char* argument)
 
 inline bool WriteControl(const Nr& nr)
 {
-    const std::wstring path = Directory() + L"\\RTXMFG-Universal.json";
+    const std::wstring path = ModFolder() + L"\\RTXMFG-Universal.json";
     const std::wstring temporary = path + L".tmp";
     char text[1024]{};
     // A strong look (Model B, Structure/Tone 1) so the change is measurable; Auto scale off.
@@ -64,7 +72,7 @@ inline bool WriteControl(const Nr& nr)
 
 inline std::string ReadStatus()
 {
-    std::ifstream file(Directory() + L"\\RTXMFG-Universal.status.json", std::ios::binary);
+    std::ifstream file(ModFolder() + L"\\RTXMFG-Universal.status.json", std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(file), {});
 }
 

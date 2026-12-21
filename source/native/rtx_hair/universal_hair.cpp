@@ -9,6 +9,7 @@
 #include "vk_hair_status.h"                // vkhair.4: the Vulkan side
 
 #include "../dlss5.h"
+#include "../mod_folder.h"
 #include "../overlay_native.h"
 #include "../single_module.h"
 #include "../witcher_dots/gpu_runtime.h"
@@ -207,11 +208,9 @@ bool ReadRequested() noexcept
     wchar_t value[8]{};
     const DWORD length = GetEnvironmentVariableW(L"RTXMFG_RTX_HAIR", value, static_cast<DWORD>(std::size(value)));
     if (length == 1 && (value[0] == L'0' || value[0] == L'1')) return value[0] == L'1';
-    std::wstring path(32768, L'\0');
-    const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!n || n >= path.size()) return true;
-    path.resize(n);
-    const auto ini = (std::filesystem::path(path).parent_path() / L"RTXMFG.RtxHair.ini").wstring();
+    std::wstring ini;
+    try { ini = mod_folder::Path(L"RTXMFG.RtxHair.ini"); } catch (...) { return true; }
+    if (ini.empty()) return true;
     return GetPrivateProfileIntW(L"RtxHair", L"Universal", 1, ini.c_str()) != 0;
 }
 
@@ -447,9 +446,9 @@ nvapi::Status __cdecl Build(ID3D12GraphicsCommandList4* list, const nvapi::Build
     bool recordedHair = false;
     std::string error;
     const bool injected = witcher_dots::InjectCompute(list,
-        [&](ID3D12GraphicsCommandList4* native, const std::function<void()>& restore) {
+        [&](ID3D12GraphicsCommandList4* native, const std::function<void()>& restore, const VertexUse& recording) {
             lssRequested.store(true, std::memory_order_release);
-            status = builder.Build(native, *params, [&](ID3D12GraphicsCommandList4*) { restore(); }, &recordedHair);
+            status = builder.Build(native, *params, [&](ID3D12GraphicsCommandList4*) { restore(); }, &recordedHair, recording);
         },
         error);
     if (injected)
@@ -550,12 +549,18 @@ bool SupportedAdapter(const LUID& luid, int& major, int& minor) noexcept
     return complete && matches == 1 && major == 8 && (minor == 9 || minor == 6);
 }
 
-bool AdapterDescription(ID3D12Device5* device, DXGI_ADAPTER_DESC1& desc) noexcept
+// Retained with the one admitted device. Avoid COM teardown under loader lock.
+ComPtr<IDXGIAdapter3>& MemoryAdapter()
+{
+    static auto* const adapter = new ComPtr<IDXGIAdapter3>;
+    return *adapter;
+}
+
+bool AdapterDescription(ID3D12Device5* device, DXGI_ADAPTER_DESC1& desc, ComPtr<IDXGIAdapter1>& adapter) noexcept
 {
     using FactoryFn = HRESULT(WINAPI*)(REFIID, void**);
     const auto create = reinterpret_cast<FactoryFn>(GetProcAddress(single_module::LoadSystemModule(L"dxgi.dll"), "CreateDXGIFactory1"));
     ComPtr<IDXGIFactory4> factory;
-    ComPtr<IDXGIAdapter1> adapter;
     return create && SUCCEEDED(create(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))
         && SUCCEEDED(adapter->GetDesc1(&desc));
 }
@@ -621,7 +626,8 @@ Outcome Prepare(IUnknown* object, std::string& error)
         return Outcome::NotAdmitted;
     }
     DXGI_ADAPTER_DESC1 adapter{};
-    if (!AdapterDescription(device.Get(), adapter))
+    ComPtr<IDXGIAdapter1> nativeAdapter;
+    if (!AdapterDescription(device.Get(), adapter, nativeAdapter))
     {
         error = "authoritative DXGI adapter lookup failed";
         return Outcome::NotAdmitted;
@@ -725,6 +731,8 @@ Outcome Prepare(IUnknown* object, std::string& error)
         return Outcome::Failed;
     }
     realQuery.store(reinterpret_cast<QueryFn>(trampoline), std::memory_order_release);
+    // Budget reporting is optional and uses the same LUID-selected adapter.
+    nativeAdapter.As(&MemoryAdapter());
     // Admitted before the hook is live, so the game's first query after it is answered.
     admitted.store(true, std::memory_order_release);
     if (MH_EnableHook(reinterpret_cast<void*>(query)) != MH_OK)
@@ -771,6 +779,12 @@ void ObserveDevice(IUnknown* device) noexcept
         if (!device || !Requested() || admitted.load(std::memory_order_acquire) || trackingAttempted.load(std::memory_order_acquire)
             || single_overlay::native::InsideLoader())
             return;
+        // A renderer wrapper can report the same device through both the
+        // public creation and Streamline routes while Prepare loads tools.
+        static thread_local bool preparing = false;
+        if (preparing) return;
+        struct Reset { ~Reset() { preparing = false; } } reset;
+        preparing = true;
         std::lock_guard lock(prepareLock);
         if (admitted.load(std::memory_order_acquire) || trackingAttempted.load(std::memory_order_acquire)) return;
         std::string error;
@@ -802,6 +816,36 @@ void ObserveVulkanDevice() noexcept
 bool CudaAdmits(const LUID& luid, int& major, int& minor) noexcept
 {
     return SupportedAdapter(luid, major, minor);
+}
+
+void CollectVertices() noexcept
+{
+    if (!admitted.load(std::memory_order_acquire) || !lssRequested.load(std::memory_order_acquire)) return;
+    try
+    {
+        // Called only by the backend worker. Keep collection independent of
+        // the menu and the next raytracing build (wolves may have left view).
+        static uint64_t next{}, report{}, lastReleases{};
+        const auto now = GetTickCount64();
+        if (now < next) return;
+        next = now + 500;
+        Builder().Collect(now);
+        if (now < report) return;
+        report = now + 10000;
+        const auto s = Builder().Stats();
+        if (!s.poolBytes && !s.retiredBytes && s.releases == lastReleases) return;
+        lastReleases = s.releases;
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+        const auto& adapter = MemoryAdapter();
+        const bool budget = adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local));
+        wchar_t line[448]{};
+        swprintf_s(line, L"RTX_HAIR D3D12 vertices active=%llu retiring=%llu peak=%llu buffers=%llu pending=%llu "
+            L"evictions=%llu growths=%llu released=%llu localBudgetKnown=%d localBudget=%llu localUsage=%llu",
+            s.poolBytes, s.retiredBytes, s.peakBytes, s.poolBuffers, s.retiredBuffers, s.evictions,
+            s.growths, s.releases, budget, local.Budget, local.CurrentUsage);
+        single_module::Log(line);
+    }
+    catch (...) {}
 }
 
 Snapshot ReadSnapshot() noexcept
@@ -876,6 +920,11 @@ Snapshot ReadSnapshot() noexcept
         s.failures = stats.failures;
         s.poolBuffers = stats.poolBuffers;
         s.poolBytes = stats.poolBytes;
+        s.retiredBytes = stats.retiredBytes;
+        s.retiredBuffers = stats.retiredBuffers;
+        s.peakBytes = stats.peakBytes;
+        s.releases = stats.releases;
+        s.growths = stats.growths;
         s.evictions = stats.evictions;
         s.rebuilds = stats.rebuilds;
         s.hairBlas = Patcher().Size();

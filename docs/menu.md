@@ -1,4 +1,4 @@
-[README](../README.md) · [Install](install.md) · **Using the menu** · [Game compatibility](compatibility.md) · [OptiScaler](optiscaler.md) · [XeMFG](xemfg.md) · [Troubleshooting](troubleshooting.md)
+[README](../README.md) · [Install](install.md) · **Using the menu** · [Game compatibility](compatibility.md) · [Games without DLSS](scene-feed.md) · [OptiScaler](optiscaler.md) · [XeMFG](xemfg.md) · [Troubleshooting](troubleshooting.md)
 
 # Using the menu
 
@@ -11,19 +11,27 @@ The menu has a **Frame generation** tab, a [Keybinds](#keys) tab and, when
 NVIDIA's DLSS 5 dll is present, a [DLSS 5](#dlss-5) tab. Each tab has a **Status** section; check it
 for what is applied, pending changes or restart instructions.
 
-With OptiScaler, OptiScaler's menu owns the frame generation controls, and
-the DLSS presets and DLSS 5 move to an **MFG Unlocker** tab in OptiScaler's
-menu; see [OptiScaler](optiscaler.md#menus).
+The mouse and keyboard stay in the menu while it is open, so the game does not
+react behind it. When the menu is wide enough, **Status** sits in a column
+beside the controls.
 
-The menu also runs in DirectX 11 games.
+With OptiScaler, set frame generation in OptiScaler's menu. Its **MFG Unlocker**
+tab contains the DLSS presets, DLSS 5 and, for games without DLSS, the
+[Scene feed](optiscaler.md#scene-feed) controls.
+
+The menu also runs in DirectX 11 games. In [games without
+DLSS](scene-feed.md) it adds the DLSS quality, texture mip bias, jitter and
+layer view controls described there.
 
 ## Frame generation
 
 **MFG mode** sets the multiplier. The default, **Follow game**, keeps the
-game's requested multiplier; you can also choose a fixed multiplier, or
-**Dynamic** when available. Dynamic's **Dynamic target** is the **Display
-refresh rate** or a custom FPS value. Dynamic MFG is unavailable in Vulkan
-games. On RTX 50 the menu offers the modes the game's DLSS Frame Generation
+game's requested multiplier; you can also choose a fixed multiplier, **Off**
+for no generated frames, or **Dynamic** when available. Dynamic's **Dynamic
+target** is the **Display refresh rate** or a custom FPS value, and **Up to**
+is the highest multiplier it may use. It starts from the limit set in the
+NVIDIA app, and a change applies while the game runs. Dynamic MFG is unavailable
+in Vulkan games. On RTX 50 the menu offers the modes the game's DLSS Frame Generation
 reports, up to NVIDIA's per game maximum.
 
 **XeMFG standalone** runs XeSS Frame Generation instead; see
@@ -70,8 +78,8 @@ Some games remove their DLSS Frame Generation option on RTX 30 and RTX 20 cards 
 though MFG Unlocker supports it (for example Wuthering Waves, where the option
 then appears but Frame Generation does not start yet). To show it, tick
 **Game FG option: Unlock** in the menu's Frame generation section, then restart
-the game. The choice is saved in `RTX40MFG-UI.ini` beside the game executable
-(`GpuNameOverride` under `[Compatibility]`).
+the game. The choice is saved in `MFG-Unlocker\RTX40MFG-UI.ini` beside the
+game executable (`GpuNameOverride` under `[Compatibility]`).
 
 The game then sees an RTX 30 or RTX 20 card (GeForce, or workstation such as the
 RTX A4500 or Quadro RTX 5000) as an NVIDIA GeForce RTX 4090, so its
@@ -108,11 +116,15 @@ Structure** takes the Structure strength, the provider's own default.
 
 **Save as** keeps your DLSS 5 settings under a name to go back to; saved
 presets are listed in **Presets** below the looks (and kept in
-`RTXMFG-Dlss5Presets.txt` beside the game). **Export** copies them to the
+`MFG-Unlocker\RTXMFG-Dlss5Presets.txt` beside the game). **Export** copies them to the
 clipboard as a code starting with `DLSS5-` to share with other players, and
 **Import** applies a pasted code and saves it as a preset. A preset holds the
 look, the Hook Method and every other setting on the tab, not Compare or Debug
 view.
+
+**From mods** adds the DLSS 5 looks that RenoDX or OptiScaler saved for the game
+as presets. MFG Unlocker only reads their files, and its own DLSS 5 stands aside
+while one of them runs it.
 
 **Resolution Scale** is the share of the hook method's resolution that the
 network processes. **Auto** lowers it when DLSS 5 takes more than about a
@@ -149,8 +161,9 @@ cost) and blending.
 ## Keys
 
 The menu key is in the menu's footer (**Change key**). It is saved in
-`RTX40MFG-UI.ini` beside the game executable, so it can also be changed without
-the menu: close the game and set `ToggleKey` under `[Overlay]` to a
+`MFG-Unlocker\RTX40MFG-UI.ini` beside the game executable, so it can also be
+changed without the menu: close the game and set `ToggleKey` under `[Overlay]`
+to a
 [virtual-key code](https://learn.microsoft.com/windows/win32/inputdev/virtual-key-codes)
 in decimal, for example `ToggleKey=45` for Insert or `ToggleKey=119` for F8.
 
@@ -181,16 +194,19 @@ Up). `ShowNote=0` turns the note off.
 The **language** list in the footer, beside the menu key, sets the menu
 language. **Auto** follows the Windows display language. Simplified Chinese
 (简体中文), Ukrainian (Українська), Russian (Русский), Italian (Italiano),
-Swedish (Svenska), Turkish (Türkçe), Vietnamese (Tiếng Việt) and French
-(Français) are included;
-diagnostics stay in English. To add a translation, see
+Swedish (Svenska), Turkish (Türkçe), Vietnamese (Tiếng Việt), French
+(Français), Spanish (Español) and Korean (한국어) are included; diagnostics stay
+in English. To add a translation, see
 [source/native/locale](../source/native/locale/README.md).
 
 ## Settings files
 
-MFG Unlocker keeps its files beside the game's executable.
-`RTXMFG-Universal.json` holds the menu settings; keep it when uninstalling if
-you want to retain them. `RTX40MFG-UI.ini` holds compatibility switches under
+MFG Unlocker keeps its files in an `MFG-Unlocker` folder beside the game's
+executable, which the first launch creates. Files an earlier version kept
+beside the executable are moved into it then, and an `RTX40MFG-UI.ini` put
+beside the executable later is merged into the folder's copy at the next
+launch. `RTXMFG-Universal.json` holds the menu settings; keep the folder when
+uninstalling if you want to retain them. `RTX40MFG-UI.ini` holds compatibility switches under
 `[Compatibility]`, such as `GpuNameOverride` (above) and `Rtx30FlipMetering`
 ([Troubleshooting](troubleshooting.md#rtx-30-pacing)).
 `RTXMFG-<game>-<path-hash>.log` and `RTXMFG-Universal.status.json` are

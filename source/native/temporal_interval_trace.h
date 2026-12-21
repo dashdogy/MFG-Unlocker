@@ -37,6 +37,8 @@ struct Snapshot
     uint32_t lastPositionDenominator = 0;
     std::array<FirstSampleCounter, kFirstSampleHandleCapacity>
         firstSampleCounters{};
+    // dmfgmax.3: QueryPerformanceCounter of the latest valid sample (lastCount's), 0 before the first.
+    int64_t lastValidQpc = 0;
 };
 
 // Initializes a fixed, lock-free event pool. Record() never opens or writes a

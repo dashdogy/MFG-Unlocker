@@ -3,6 +3,7 @@
 #include <string>
 #include <filesystem>
 #include "build_variant.h"
+#include "mod_folder.h"
 
 namespace unified_control_paths
 {
@@ -30,11 +31,14 @@ inline std::wstring Resolve(const std::wstring& directory, const std::wstring& p
         .lexically_normal().wstring();
 }
 
+// MFG-Unlocker\ beside the executable (mod_folder.h), where the first launch moved an earlier version's file; the
+// status file goes beside it. An environment override is still resolved against the executable's folder.
 inline std::wstring Config(const std::wstring& executableDirectory)
 {
     const auto explicitPath = EnvironmentPath(MFG_CONFIG_ENV_W);
-    return explicitPath.empty() ? Beside(executableDirectory, MFG_CONFIG_W)
-        : Resolve(executableDirectory, explicitPath);
+    if (!explicitPath.empty()) return Resolve(executableDirectory, explicitPath);
+    const auto& folder = mod_folder::Directory();
+    return Beside(folder.empty() ? executableDirectory : folder, MFG_CONFIG_W);
 }
 
 inline std::wstring ProcessStatusPath(const std::wstring& path, DWORD processId)

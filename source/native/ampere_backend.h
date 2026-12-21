@@ -102,6 +102,21 @@ bool XefgStandInAvailable() noexcept;
 // genswap30.1: the generated frames the wrapper's ring holds for XeFG's feature on RTX 30/20: what XeFG's last Create
 // read, else the startup maximum (0 when neither is known, and on every other GPU).
 uint32_t XefgRingMaximum() noexcept;
+// xemfgcold.1: DLSS-G's fields in the capability parameters the NGX runtime's D3D12 entry last handed out (Streamline's
+// sl.common asks for them before its plug-ins start; ngx_capability_policy.h says what each case means). Every GPU.
+struct CapabilityEvidence
+{
+    uint32_t calls = 0;            // successful calls read
+    bool readable = false;
+    int32_t availableResult = 0;   // FrameGeneration.Available (NGX's runtime writes it)
+    uint32_t available = 0;
+    int32_t maximumResult = 0;     // DLSSG.MultiFrameCountMax (the DLSS-G provider writes it)
+    uint32_t maximum = 0;
+    int32_t modelResult = 0;       // DLSSG.ModelVersion (the provider writes it first)
+    uint32_t model = 0;
+    uint32_t refusedByMod = 0;     // calls the mod answered NotInitialized (its runtime entry was not current)
+};
+CapabilityEvidence ReadCapabilityEvidence() noexcept;
 void ObserveActiveWrapper(HMODULE, uint64_t generation) noexcept;
 int32_t LastCreateCount() noexcept;
 uint64_t CreatedFeatures() noexcept;

@@ -567,6 +567,11 @@ struct ListState {
     std::array<ResourceState,512> barriers{};
     size_t barrierCursor{};
     std::vector<size_t> leases; // C().lock
+    rtx_hair::VertexUse vertices; // universal converter, this recording only
+    void DetachVertices() noexcept {
+        if(vertices)vertices->Detach();
+        vertices.reset();
+    }
     std::atomic<bool> hasLeases{};
     uint64_t generation{1};
     std::atomic<bool> open{};
@@ -581,7 +586,13 @@ struct ListState {
     ListState(const ListState&)=delete;ListState& operator=(const ListState&)=delete;
     ~ListState() {for(auto& log:dispatchLogs)delete log.load(std::memory_order_relaxed);}
 };
-struct QueueState { ComPtr<ID3D12CommandQueue> keep;ComPtr<ID3D12Fence> fence;uint64_t next{}; };
+struct QueueState {
+    ComPtr<ID3D12CommandQueue> keep;
+    ComPtr<ID3D12Fence> fence;uint64_t next{};
+    // The converter's timeline is assigned *after* Execute returns. Even
+    // concurrent submits cannot advance it past work not yet enqueued.
+    ComPtr<ID3D12Fence> vertexFence;uint64_t vertexNext{};
+};
 struct Lease {
     ComPtr<ID3D12Resource> vertices,positions,indices,blas,scratch;
     uint64_t capacity{},fenceValue{},lastUsed{};
@@ -1096,6 +1107,7 @@ HRESULT STDMETHODCALLTYPE Reset(ID3D12GraphicsCommandList* self,ID3D12CommandAll
                 }
             }
         }
+        s->DetachVertices();
         s->leases.clear();s->hasLeases.store(false,std::memory_order_release);s->reclaimed.store(false,std::memory_order_release);
     }
     s->barrierCursor=0;++s->generation;s->open.store(true,std::memory_order_release);
@@ -1294,6 +1306,7 @@ void TakeReleasedLists(std::vector<std::unique_ptr<ListState>>& released) {
             s.keep->AddRef();
             if(s.keep->Release()!=1) {++it;continue;}
         }
+        s.DetachVertices();
         for(auto& lease:ctx.leases)if(lease.list==object) {
             lease.list=nullptr;
             if(Available(lease)) {lease.positions.Reset();lease.indices.Reset();lease.blas.Reset();lease.scratch.Reset();}
@@ -1354,6 +1367,12 @@ void STDMETHODCALLTYPE Execute(ID3D12CommandQueue* self,UINT count,ID3D12Command
     executeCalls.fetch_add(1,std::memory_order_relaxed);executeLists.fetch_add(count,std::memory_order_relaxed);
     const auto original=Original<ExecuteFn>(self,10,Kind::Queue);
     bool have=false;
+    if(count>256&&C().rewrite.load(std::memory_order_acquire)) {
+        // Preserve the bounded input walk. No proof of which closed
+        // recordings were in an oversized batch, so keep their buffers.
+        std::lock_guard lock(C().lock);
+        for(const auto& [key,list]:C().lists)if(list->vertices)list->vertices->MarkUncertain();
+    }
     if(lists&&count<=256)for(UINT i=0;i<count&&!have;++i)
         if(const auto* s=List(lists[i]))have=s->hasLeases.load(std::memory_order_acquire);
     if(!have) {
@@ -1366,13 +1385,35 @@ void STDMETHODCALLTYPE Execute(ID3D12CommandQueue* self,UINT count,ID3D12Command
     // The lock is not held across the runtime call, whose driver may record
     // through instrumented lists of its own.
     auto& ctx=C();uint64_t value{};ID3D12Fence* fence{};
+    std::array<rtx_hair::VertexUse,256> recordings;
+    size_t used{};
+    QueueState* owner{};
+    ID3D12Fence* vertexFence{};
+    bool otherLeases=false;
     {
         std::lock_guard lock(ctx.lock);
         const auto queue=ctx.queues.find(self);
-        if(queue!=ctx.queues.end()) {value=++queue->second.next;fence=queue->second.fence.Get();}
+        if(queue!=ctx.queues.end()) {
+            owner=&queue->second; // entries are retained, rehash does not invalidate references
+            value=++owner->next;fence=owner->fence.Get();
+            vertexFence=owner->vertexFence.Get();
+        }
         for(UINT i=0;i<count;++i) {
             auto* s=List(lists[i]);if(!s||!s->hasLeases.load(std::memory_order_acquire))continue;
-            if(s->open.load(std::memory_order_acquire))Lost("hair recording submitted while its list was still open");
+            const bool open=s->open.load(std::memory_order_acquire);
+            if(s->vertices) {
+                if(open||used==recordings.size()||!vertexFence) {
+                    s->vertices->MarkUncertain();
+                    Lost("hair vertex submission could not be tracked");
+                } else {
+                    recordings[used++]=s->vertices;
+                    s->vertices->Submit(vertexFence,[](void* raw) noexcept {
+                        return static_cast<ID3D12Fence*>(raw)->GetCompletedValue();
+                    });
+                }
+            }
+            otherLeases|=!s->leases.empty();
+            if(open)Lost("hair recording submitted while its list was still open");
             if(s->reclaimed.load(std::memory_order_acquire)) {
                 // Its converted vertices may already serve another recording.
                 static std::atomic_flag logged=ATOMIC_FLAG_INIT;
@@ -1392,7 +1433,15 @@ void STDMETHODCALLTYPE Execute(ID3D12CommandQueue* self,UINT count,ID3D12Command
     const int64_t submit=Qpc();
     original(self,count,lists);
     const int64_t submitted=Qpc();
-    if(fence&&FAILED(self->Signal(fence,value))) {
+    if(used) {
+        uint64_t last{};
+        {std::lock_guard lock(ctx.lock);last=++owner->vertexNext;}
+        const bool signaled=SUCCEEDED(self->Signal(vertexFence,last));
+        std::lock_guard lock(ctx.lock);
+        for(size_t i=0;i<used;++i)recordings[i]->Finish(last,signaled);
+        if(!signaled)Lost("hair vertex queue fence signal failed");
+    }
+    if(otherLeases&&fence&&FAILED(self->Signal(fence,value))) {
         std::lock_guard lock(ctx.lock);
         for(auto& lease:ctx.leases)if(lease.queue==self&&lease.fenceValue==value)lease.poisoned=true;
         Lost("queue fence signal failed");
@@ -1420,6 +1469,8 @@ bool TrackQueue(ID3D12CommandQueue* queue) noexcept try {
     }
     QueueState state;state.keep=queue;
     if(FAILED(ctx.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&state.fence)))||!Publish(queue,10,reinterpret_cast<void*>(&Execute),Kind::Queue))return false;
+    if(ctx.rewrite.load(std::memory_order_acquire)
+        &&FAILED(ctx.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&state.vertexFence))))return false;
     ctx.queues.emplace(queue,std::move(state));
     if(queueLogs.fetch_add(1,std::memory_order_relaxed)<kMaxQueues) {
         wchar_t line[128]{};
@@ -1986,7 +2037,9 @@ bool InjectCompute(ID3D12GraphicsCommandList4* supplied,const ComputeInjection& 
     injecting=true;
     struct Injection {~Injection(){injecting=false;}} injection;
     const auto* bindings=list->bindings.get();auto* const target=native.Get();
-    inject(target,[target,bindings,bound] {Restore(target,*bindings,bound);});
+    if(!list->vertices)list->vertices=std::make_shared<rtx_hair::VertexRecording>();
+    list->hasLeases.store(true,std::memory_order_release);
+    inject(target,[target,bindings,bound] {Restore(target,*bindings,bound);},list->vertices);
     ++ctx.stats.builds;ctx.stats.lastBuildTick=GetTickCount64();
     return true;
 } catch(...) {

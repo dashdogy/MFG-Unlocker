@@ -1,6 +1,7 @@
 // pacerfix.1: the flip queue's CPU pieces (source/native/xess/sdk_pacing_meter.h). "mirror" numbers below come from an
 // offline Python model of the same clock; the bounds leave room around them.
 #include "xess/sdk_pacing_meter.h"
+#include "xess/queue_failure.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +22,27 @@ void Check(bool condition, const char* what, int line)
     if (!condition) { ++gFailures; std::printf("FAIL line %d: %s\n", line, what); }
 }
 #define CHECK(x) Check((x), #x, __LINE__)
+
+void FirstQueueFailure()
+{
+    using namespace sdk_pacing;
+    QueueFailure first;
+    CHECK(!first.Record({}) && !first.HasResult()); // cancellation or a counted timeout alone
+    int signals = 0, waits = 0;
+    const auto signal = SubmitGate(22491, [&] { ++signals; return -7; }, [&] { ++waits; return 0; });
+    CHECK(signals == 1 && !waits && signal.operation == QueueOperation::eReadySignal);
+    CHECK(first.Record(signal) && first.result == -7 && first.HasResult() && first.fence == 22491);
+    const auto wait = SubmitGate(22492, [&] { ++signals; return 0; }, [&] { ++waits; return -8; });
+    CHECK(signals == 2 && waits == 1 && wait.operation == QueueOperation::eGateWait && wait.result == -8);
+    CHECK(!first.Record(wait) && !first.Record({QueueOperation::eRelease, 22496, -1}) && first.result == -7);
+    QueueFailure another;
+    CHECK(another.Record({QueueOperation::eReadyRemoved, 22491}) && !another.HasResult());
+    CHECK(!another.Record({QueueOperation::eWatchdog, 22496}) && another.fence == 22491);
+    CHECK(std::strcmp(OperationName(another.operation), "ready_fence_removed") == 0);
+    CHECK(SubmitGate(1, [] { return 0; }, [] { return 0; }).operation == QueueOperation::eNone);
+    QueueFailure next;
+    CHECK(next.Record({QueueOperation::eGateSignal, 1, -9}) && next.HasResult() && next.result == -9);
+}
 
 constexpr int64_t kMs = 1000000;
 
@@ -45,6 +67,21 @@ int64_t Committed(const JitterBufferClock& clock, bool first, int64_t ready)
 // 8 (OptiScaler without the menu fix, XeMFG standalone) or 16 buffers.
 void SmallChainRule()
 {
+    // 1440p RGBA8, 3 to 10 buffers. Keep the game's count when even the
+    // pixel payload of the larger chain would exceed the remaining budget.
+    constexpr uint64_t payload = BufferPayload(2560, 1440, 4, 10);
+    CHECK(payload == 147456000);
+    CHECK(BufferPayload(3840, 2160, 8, 16) == 1061683200);
+    CHECK(!BufferPayload(0, 1440, 4, 10) && !BufferPayload(2560, 1440, 0, 10));
+    CHECK(!BufferPayload(UINT32_MAX, UINT32_MAX, 8, 16) && !BufferPayload(64, 64, 4, 17));
+    CHECK(SkipBufferRaise(true, 3, 10, payload, payload+99, 100));
+    CHECK(SkipBufferRaise(true, 3, 10, payload, 10, 11));
+    CHECK(!SkipBufferRaise(true, 3, 10, payload, payload+100, 100));
+    CHECK(!SkipBufferRaise(false, 3, 10, payload, 10, 11));
+    CHECK(!SkipBufferRaise(true, 3, 10, payload, 0, 11));
+    CHECK(!SkipBufferRaise(true, 3, 10, 0, 10, 11));
+    CHECK(!SkipBufferRaise(true, 10, 10, payload, 10, 11));
+    CHECK(!SkipBufferRaise(true, 3, 0, payload, 10, 11));
     CHECK(ChainCapacity(3, 3) == 3);
     CHECK(ChainCapacity(4, 3) == 3);
     CHECK(ChainCapacity(5, 3) == 4);
@@ -114,6 +151,33 @@ void PassLatencySpacing()
     clock.SetPassLatency(300000);
     clock.Reset();
     CHECK(clock.PassLatency() == 300000);
+    CHECK(!clock.HasSlotSample() && clock.FirstFlipDelay() < 0);
+
+    // The clock starts with a first flip estimate even before it has learned a slot.
+    int64_t submit = 1000 * kMs;
+    for (unsigned i = 0; i < 12; ++i, submit += 20*kMs) {
+        const auto first = clock.Plan(submit+5*kMs, submit, true, 2);
+        const auto expected = first.ns-submit+(first.held ? 0 : clock.PassLatency());
+        CHECK(clock.FirstFlipDelay() == expected);
+        if (!i) CHECK(!clock.HasSlotSample() && expected == 5*kMs+300000);
+        clock.Plan(first.ns+kMs, 0, false, 2);
+        CHECK(clock.FirstFlipDelay() == expected);
+    }
+    // A hitch leaves the old slot in the past. It must not turn into negative elapsed time.
+    submit += 100*kMs;
+    const auto late = clock.Plan(submit+5*kMs, submit, true, 2);
+    CHECK(!late.held && clock.HasSlotSample() && late.latency < 0);
+    CHECK(clock.FirstFlipDelay() == 5*kMs+300000);
+    clock.AdvanceUngated(1);
+    CHECK(clock.FirstFlipDelay() == 5*kMs+300000);
+    clock.Plan(submit+8*kMs, submit+6*kMs, true, 2, 0, false, false, -1, submit+10*kMs);
+    CHECK(clock.FirstFlipDelay() == 4*kMs);
+    clock.Plan(submit+20*kMs, 0, true, 2);
+    CHECK(!clock.HasSlotSample() && clock.Latency() == 0 && clock.FirstFlipDelay() < 0);
+    clock.Plan(submit+30*kMs, submit+31*kMs, true, 2);
+    CHECK(!clock.HasSlotSample() && clock.FirstFlipDelay() < 0);
+    clock.Reset();
+    CHECK(!clock.HasSlotSample() && clock.FirstFlipDelay() < 0);
 }
 
 // The gate lead and the pass latency the clock gets.
@@ -631,6 +695,7 @@ int main(int argc, char** argv)
     const char* only = argc > 1 ? argv[1] : nullptr;
     const auto run = [&](const char* name, void (*test)()) { if (!only || std::strcmp(only, name) == 0) test(); };
     run("small", SmallChainRule);
+    run("failure", FirstQueueFailure);
     run("pass", PassLatencySpacing);
     run("lead", GateLead);
     run("margin", Margin);

@@ -2,6 +2,7 @@
 #include "d3d12_provider.h"
 #include "d3d12_host.h"
 #include "optiscaler_host.h"
+#include "overlay_native.h"
 #include "ngx_provider.h"
 #include "ngx_provider_policy.h"
 #include "standalone_policy.h"
@@ -50,13 +51,23 @@ struct Device
     bool ready = false;   // XeFG's internal entry points on the route's pair (unlocked, ported model)
     std::string reason = "not_initialized";
     ComPtr<ID3D12Device> device;
+    ngx_provider::ProviderAdapter adapter;
     xefg_internal::Api api;
+    bool tensorCores = false;   // per provider device, independent of any other active CUDA route
     uint32_t liveFeatures = 0;
     // pluginprov.2: the timestamp frequency of a direct queue on `device`, read once (0: no GPU timing).
     uint64_t timestampFrequency = 0;
     bool frequencyRead = false;
 };
-Device gDevice;
+// The last cached device can be an OptiScaler or ReShade proxy. Its Release can call into
+// a driver already shutting down at CRT detach (Wuthering Waves on AMD). As on Vulkan, retain
+// one device for the pinned module's lifetime. Normal device replacement and feature retirement
+// still release their resources while the runtime is live. Allocate only on the first API call.
+Device& ProcessDevice()
+{
+    static auto* device = new Device;
+    return *device;
+}
 
 // pluginprov.2: one evaluation's three timestamps in the feature's query heap (ngx_provider::GpuTiming).
 struct TimingRecord
@@ -141,7 +152,15 @@ struct Feature
     uint32_t lastIndex = 0;                     // the previous evaluation's DLSSG.MultiFrameIndex
     uint32_t batchCount = 0;
     bool batchReady = false;
+
+    void DiscardBatch() noexcept
+    {
+        havePrevious = batchReady = false;
+        generatedThrough = batchCount = lastIndex = 0;
+    }
+
     bool cameraLogged = false, realSkippedLogged = false;
+    uint64_t invalidOutputs = 0;
     ngx_provider::DepthMotionRects loggedRects;  // d3d12_provider_rects: the last one logged
     uint32_t rectLogs = 0;
     bool broken = false;                        // creation failed for these inputs: no retry until they change
@@ -173,16 +192,30 @@ template <class T> T Number(NVSDK_NGX_Parameter* parameters, const char* name, T
     return NVSDK_NGX_SUCCEED(parameters->Get(name, &value)) ? value : fallback;
 }
 
+// A Streamline/ReShade wrapper can give GetDevice a different interface for the same device.
+// Two devices on the same adapter still cannot exchange ordinary resources or command lists.
+bool OnDevice(ID3D12DeviceChild* object, ID3D12Device* device)
+{
+    ComPtr<ID3D12Device> owner;
+    if (!object || !device || FAILED(object->GetDevice(IID_PPV_ARGS(&owner))) || !owner) return false;
+    if (owner.Get() == device) return true;
+    ComPtr<ID3D12Device> a, b;
+    return single_overlay::native::Unwrap(owner.Get(), a) && single_overlay::native::Unwrap(device, b) &&
+           a && b && a.Get() == b.Get();
+}
+
 // A 2D texture, one sample. OptiScaler sets some (its depth copy) as void*, Streamline as ID3D12Resource*.
-ID3D12Resource* Texture(NVSDK_NGX_Parameter* parameters, const char* name, D3D12_RESOURCE_DESC& desc)
+ID3D12Resource* Texture(NVSDK_NGX_Parameter* parameters, const char* name, D3D12_RESOURCE_DESC& desc, bool* supplied = nullptr)
 {
     void* value = nullptr;
     ID3D12Resource* resource = nullptr;
     if (NVSDK_NGX_SUCCEED(parameters->Get(name, &value)) && value) resource = static_cast<ID3D12Resource*>(value);
     else if (NVSDK_NGX_FAILED(parameters->Get(name, &resource))) resource = nullptr;
+    if (supplied) *supplied = resource != nullptr;
     if (!resource) return nullptr;
     desc = resource->GetDesc();
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || !desc.Width || !desc.Height)
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1 ||
+        !desc.Width || !desc.Height)
         return nullptr;
     return resource;
 }
@@ -293,6 +326,16 @@ bool PairMixedInputs() noexcept
 // A context is released 2 s after its last use (Retire). More than four in that time would pile them up.
 constexpr uint64_t kContextWindowMs = 2000;
 
+ngx_provider::ProviderAdapter AdapterOf(ID3D12Device* device)
+{
+    const LUID luid = device->GetAdapterLuid();
+    ngx_provider::ProviderAdapter adapter{};
+    static_assert(sizeof(luid) == sizeof(adapter.luid));
+    std::memcpy(&adapter.luid, &luid, sizeof(luid));
+    adapter.nodes = device->GetNodeCount();
+    return adapter;
+}
+
 bool PrepareDevice(Device& d)
 {
     std::string why;
@@ -302,10 +345,11 @@ bool PrepareDevice(Device& d)
     // (Cyberpunk's libxess_fg 1.1.0.19), and the route admits one pair per process: refusing that copy here also cost
     // the takeover that followed the newer pair (runtime_route_rejected).
     const HMODULE fg = optiscaler_host::Detected() ? xess_vulkan::ProviderRuntime(why) : xess_d3d12::ProviderRuntime(why);
-    if (!fg) { d.reason = "runtime_" + why; return false; }
-    if (!xess_mod::PrepareProvider(d.device.Get(), why)) { d.reason = "route_" + why; return false; }
+    if (!fg) { d.reason = ngx_provider::RuntimeReason(why); return false; }
     if (!xefg_internal::Resolve(fg, d.api, why)) { d.reason = "xefg_" + why; return false; }
-    xess_mod::InstallProviderTensorCores(fg, d.device.Get());
+    if (!xess_mod::PrepareProvider(d.device.Get(), fg, why)) { d.reason = "route_" + why; return false; }
+    d.adapter = AdapterOf(d.device.Get());
+    d.tensorCores = xess_mod::InstallProviderTensorCores(fg, d.device.Get());
     d.ready = true;
     d.reason.clear();
     Log("d3d12_provider_ready", std::string("\"xefg\":\"") + d.api.family + "\",\"generated\":" + std::to_string(kMaxGenerated) +
@@ -416,16 +460,24 @@ std::string TimingFields(const Device& d, Feature& f)
     return text;
 }
 
-// XeFG's internal entry points for `device`. Under gDevice.mutex. A refusal is final and, the game having one device,
-// noted for the process (the shim's Refusal and MaxGeneratedFrames). Another device is taken once no feature lives
-// on the first; the unlock and the ported model are image-wide.
+// XeFG's internal entry points for `device`. Under the provider device mutex. A refusal is final and, the game having one device,
+// noted for the process (the shim's Refusal and MaxGeneratedFrames). A replacement device cannot inherit the
+// prepared model on a different adapter. ActiveSdkPair publishes one immutable pair per process.
 bool EnsureDevice(Device& d, ID3D12Device* device)
 {
     if (!device) return false;
     if (d.ready) {
-        if (d.device.Get() == device) return true;
+        if (d.device.Get() == device) { d.reason.clear(); return true; }
         if (d.liveFeatures) { d.reason = "second_device"; return false; }
+        HMODULE fg{}, ll{};
+        const bool samePair = xess_mod::ActiveSdkPair(fg, ll) && fg == d.api.module;
+        if (!d.adapter.Accepts(AdapterOf(device), samePair)) {
+            d.reason = samePair ? "provider_adapter_changed" : "provider_pair_changed";
+            return false;
+        }
+        d.reason.clear();
         d.device = device;
+        d.tensorCores = xess_mod::InstallProviderTensorCores(d.api.module, device);
         d.frequencyRead = false;
         Log("d3d12_provider_device", "\"changed\":true");
         return true;
@@ -551,7 +603,8 @@ bool EnsureFeature(Device& d, Feature& f, const Inputs& in, bool inverted)
     }
     f.context = context;
     f.contextTimes[f.contexts++ % f.contextTimes.size()] = now;
-    if (xefg_cuda::Snapshot().state == xefg_cuda::State::Active) f.proxy = std::make_unique<xefg_cuda::ProviderList>();
+    if (d.tensorCores && xefg_cuda::Snapshot().state == xefg_cuda::State::Active)
+        f.proxy = std::make_unique<xefg_cuda::ProviderList>();
     Log("d3d12_provider_feature", "\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) +
         ",\"format\":" + std::to_string(int(format)) + ",\"backbuffer_format\":" + std::to_string(int(bb.Format)) +
         ",\"depth\":[" + std::to_string(in.depthDesc.Width) + "," + std::to_string(in.depthDesc.Height) + "," +
@@ -590,7 +643,7 @@ bool EnsureSlotInputs(Device& d, Feature& f, Slot& slot, const Inputs& in)
     const bool sameHudless = slot.hudlessFormat == hudlessFormat && slot.hudlessWidth == hudlessWidth &&
                              slot.hudlessHeight == hudlessHeight;
     if (slot.inputsFailed && SameDesc(slot.depth.source, in.depthDesc) && SameDesc(slot.motion.source, in.motionDesc) &&
-        (!hudlessFormat || sameHudless)) {
+        sameHudless) {
         f.fault = "input_textures";
         return false;
     }
@@ -691,14 +744,18 @@ bool RecordOutputs(Device& d, Feature& f, ID3D12GraphicsCommandList* list, const
 // The batch's first evaluation: the frame's inputs into the current slot, XeFG's call for the batch, then the outputs
 // `range` names (ngx_provider::ExecuteRange).
 bool GenerateBatch(Device& d, Feature& f, ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* parameters, uint32_t count,
-                   const ngx_provider::OutputRange& range)
+                   const ngx_provider::OutputRange& range, ID3D12Resource* backbuffer, const D3D12_RESOURCE_DESC& backbufferDesc)
 {
     Inputs in;
-    in.backbuffer = Texture(parameters, "DLSSG.Backbuffer", in.backbufferDesc);
+    in.backbuffer = backbuffer;
+    in.backbufferDesc = backbufferDesc;
     in.depth = Texture(parameters, "DLSSG.Depth", in.depthDesc);
     in.motion = Texture(parameters, "DLSSG.MVecs", in.motionDesc);
-    in.hudless = Texture(parameters, "DLSSG.HUDLess", in.hudlessDesc);
+    // Sample once per batch. SameInputKinds prevents pairing pictures across a change.
+    if (!xess_d3d12::BlockHudless()) in.hudless = Texture(parameters, "DLSSG.HUDLess", in.hudlessDesc);
     if (!in.backbuffer || !in.depth || !in.motion) { f.fault = "inputs_missing"; return false; }
+    if (!OnDevice(in.depth, d.device.Get()) || !OnDevice(in.motion, d.device.Get())) { f.fault = "input_device"; return false; }
+    if (in.hudless && !OnDevice(in.hudless, d.device.Get())) in.hudless = nullptr;
     in.depthSubrect = Subrect(parameters, "DLSSG.DepthSubrect");
     in.motionSubrect = Subrect(parameters, "DLSSG.MVecsSubrect");
     in.rects = ngx_provider::ChooseDepthMotionRects(in.depthSubrect, in.motionSubrect, uint32_t(in.depthDesc.Width), in.depthDesc.Height,
@@ -780,7 +837,7 @@ bool GenerateBatch(Device& d, Feature& f, ID3D12GraphicsCommandList* list, NVSDK
     // provkey.1: likewise a pair whose depth, motion or HUD-less copies are of two descriptions (the game switched
     // textures between the frames): XeFG is not known to read such a pair correctly, so the batch starts from this
     // frame alone, as it did when the switch made a new context.
-    const bool sameKinds = SameInputKinds(prior, slot) || PairMixedInputs();
+    const bool sameKinds = prior.hasHudless == slot.hasHudless && (SameInputKinds(prior, slot) || PairMixedInputs());
     if (f.havePrevious && !reset && sameAreas && !sameKinds) ++f.unpaired;
     const Slot& previous = f.havePrevious && !reset && sameAreas && sameKinds ? prior : slot;
     // The batch's call, kept for its later evaluations (the slots it names stay until the next batch).
@@ -799,15 +856,15 @@ bool GenerateBatch(Device& d, Feature& f, ID3D12GraphicsCommandList* list, NVSDK
     return RecordOutputs(d, f, list, range);
 }
 
-// `source` (back buffer, NON_PIXEL_SHADER_RESOURCE) into `target` (UNORDERED_ACCESS), the top-left region both cover.
-void CopyFromBackbuffer(ID3D12GraphicsCommandList* list, ID3D12Resource* target, const D3D12_RESOURCE_DESC& targetDesc,
+// ValidOutputs checked both full display images before recording commands.
+void CopyFromBackbuffer(ID3D12GraphicsCommandList* list, ID3D12Resource* target,
                         ID3D12Resource* source, const D3D12_RESOURCE_DESC& sourceDesc)
 {
     Barriers barriers;
     barriers.Add(source, kBackbufferState, D3D12_RESOURCE_STATE_COPY_SOURCE);
     barriers.Add(target, kOutputState, D3D12_RESOURCE_STATE_COPY_DEST);
     barriers.Record(list);
-    CopyRegion(list, target, source, uint32_t(std::min(sourceDesc.Width, targetDesc.Width)), std::min(sourceDesc.Height, targetDesc.Height));
+    CopyRegion(list, target, source, uint32_t(sourceDesc.Width), sourceDesc.Height);
     barriers.Add(source, D3D12_RESOURCE_STATE_COPY_SOURCE, kBackbufferState);
     barriers.Add(target, D3D12_RESOURCE_STATE_COPY_DEST, kOutputState);
     barriers.Record(list);
@@ -819,11 +876,12 @@ int32_t Init(ID3D12Device* device)
 {
     if (!device) return Ngx(NVSDK_NGX_Result_FAIL_InvalidParameter);
     try {
-        std::lock_guard lock(gDevice.mutex);
-        if (gDevice.reason == "not_initialized") gDevice.reason = "pending";
-        const bool ready = EnsureDevice(gDevice, device);
+        Device& d = ProcessDevice();
+        std::lock_guard lock(d.mutex);
+        if (d.reason == "not_initialized") d.reason = "pending";
+        const bool ready = EnsureDevice(d, device);
         Log("d3d12_provider_init", std::string("\"ready\":") + (ready ? "true" : "false") +
-            (ready ? std::string() : ",\"reason\":\"" + Escape(gDevice.reason) + "\""));
+            (ready ? std::string() : ",\"reason\":\"" + Escape(d.reason) + "\""));
         return Ngx(ready ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_FAIL_FeatureNotSupported);
     } catch (...) {
         return Ngx(NVSDK_NGX_Result_Fail);
@@ -836,15 +894,18 @@ int32_t CreateFeature(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter*, voi
     *feature = nullptr;
     try {
         ComPtr<ID3D12Device> device;
-        if (list) list->GetDevice(IID_PPV_ARGS(&device));
-        std::lock_guard lock(gDevice.mutex);
-        if (gDevice.reason == "not_initialized") gDevice.reason = "pending";
-        if (!EnsureDevice(gDevice, device ? device.Get() : gDevice.device.Get())) {
-            Log("d3d12_provider_refused", "\"reason\":\"" + Escape(gDevice.reason) + "\"");
+        if (list && (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !device)) return Ngx(NVSDK_NGX_Result_FAIL_InvalidParameter);
+        Device& d = ProcessDevice();
+        std::lock_guard lock(d.mutex);
+        if (d.reason == "not_initialized") d.reason = "pending";
+        if (!EnsureDevice(d, device ? device.Get() : d.device.Get())) {
+            static ngx_provider::RefusalLog refused;
+            if (refused.Record(d.reason))
+                Log("d3d12_provider_refused", "\"reason\":\"" + Escape(d.reason) + "\",\"calls\":" + std::to_string(refused.calls));
             return Ngx(NVSDK_NGX_Result_FAIL_FeatureNotSupported);
         }
         *feature = new Feature();   // XeFG's context comes with the first evaluation, once the inputs are known
-        ++gDevice.liveFeatures;
+        ++d.liveFeatures;
         return Ngx(NVSDK_NGX_Result_Success);
     } catch (...) {
         return Ngx(NVSDK_NGX_Result_Fail);
@@ -856,32 +917,56 @@ int32_t Evaluate(ID3D12GraphicsCommandList* list, void* handle, NVSDK_NGX_Parame
     if (!list || !handle || !parameters) return Ngx(NVSDK_NGX_Result_FAIL_InvalidParameter);
     Feature& f = *static_cast<Feature*>(handle);
     try {
-        std::lock_guard lock(gDevice.mutex);
-        Device& d = gDevice;
+        Device& d = ProcessDevice();
+        std::lock_guard lock(d.mutex);
         if (!d.ready) return Ngx(NVSDK_NGX_Result_FAIL_NotInitialized);
-        const uint32_t count = std::clamp<uint32_t>(Number<unsigned int>(parameters, "DLSSG.MultiFrameCount", 1u), 1u, kMaxGenerated);
-        const uint32_t index = std::clamp<uint32_t>(Number<unsigned int>(parameters, "DLSSG.MultiFrameIndex", 1u), 1u, count);
+        const bool interpolate = Number<int>(parameters, "DLSSG.EnableInterp", 1) != 0;
+        const uint32_t count = interpolate ? Number<unsigned int>(parameters, "DLSSG.MultiFrameCount", 1u) : 1u;
+        const uint32_t index = interpolate ? Number<unsigned int>(parameters, "DLSSG.MultiFrameIndex", 1u) : 1u;
         D3D12_RESOURCE_DESC outputDesc{}, realDesc{}, backbufferDesc{};
+        bool hasReal = false;
         ID3D12Resource* output = Texture(parameters, "DLSSG.OutputInterpolated", outputDesc);
-        if (!output) return Ngx(NVSDK_NGX_Result_FAIL_InvalidParameter);
-        ID3D12Resource* real = Texture(parameters, "DLSSG.OutputReal", realDesc);
+        ID3D12Resource* real = Texture(parameters, "DLSSG.OutputReal", realDesc, &hasReal);
         ID3D12Resource* backbuffer = Texture(parameters, "DLSSG.Backbuffer", backbufferDesc);
+        const ngx_provider::ColorImage source{backbuffer, backbufferDesc.Width, backbufferDesc.Height, backbufferDesc.Format};
+        const ngx_provider::ColorImage target{output, outputDesc.Width, outputDesc.Height, outputDesc.Format};
+        const ngx_provider::ColorImage realTarget{real, realDesc.Width, realDesc.Height, realDesc.Format};
+        if (!ngx_provider::ValidOutputIndex(index, count) ||
+            !ngx_provider::ValidOutputs(source, target, hasReal ? &realTarget : nullptr, interpolate) ||
+            (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && list->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
+            !OnDevice(list, d.device.Get()) || !OnDevice(backbuffer, d.device.Get()) || !OnDevice(output, d.device.Get()) ||
+            (real && !OnDevice(real, d.device.Get()))) {
+            f.DiscardBatch();
+            if (hasReal && !f.realSkippedLogged && (!source.image ||
+                !ngx_provider::FullColorCopy(realTarget, source.width, source.height, source.format) ||
+                (interpolate && realTarget.image == target.image))) {
+                f.realSkippedLogged = true;
+                Log("d3d12_provider_real_skipped", "\"backbuffer_format\":" + std::to_string(int(backbufferDesc.Format)) +
+                    ",\"real_format\":" + std::to_string(int(realDesc.Format)));
+            }
+            if (++f.invalidOutputs <= 8 || f.invalidOutputs % 600 == 0)
+                Log("d3d12_provider_output_refused", "\"index\":" + std::to_string(index) + ",\"count\":" + std::to_string(count) +
+                    ",\"interpolate\":" + (interpolate ? "true" : "false") + ",\"backbuffer\":[" +
+                    std::to_string(source.width) + "," + std::to_string(source.height) + "," + std::to_string(int(source.format)) +
+                    "],\"output\":[" + std::to_string(target.width) + "," + std::to_string(target.height) + "," +
+                    std::to_string(int(target.format)) + "],\"real\":[" + std::to_string(realTarget.width) + "," +
+                    std::to_string(realTarget.height) + "," + std::to_string(int(realTarget.format)) + "]");
+            return Ngx(NVSDK_NGX_Result_FAIL_InvalidParameter);
+        }
         ++f.evaluations;
         Stamp(d, f, list, 0);
         // pluginprov.2: DLSSG.EnableInterp 0 pauses generation for this frame (a menu, a loading screen): no XeFG work, the
         // real frame fills the output below, and the next batch starts without a previous frame.
-        const bool interpolate = Number<int>(parameters, "DLSSG.EnableInterp", 1) != 0;
         if (!interpolate) {
-            f.batchReady = false;
-            f.havePrevious = false;
-            f.generatedThrough = 0;
+            f.DiscardBatch();
             ++f.paused;
-        } else if (ngx_provider::NewBatch(index, f.lastIndex, count, f.batchCount, f.batches)) {
+        } else if (!f.batchReady || !ngx_provider::FullColorCopy(source, f.width, f.height, f.format) ||
+                   ngx_provider::NewBatch(index, f.lastIndex, count, f.batchCount, f.batches)) {
             f.batchCount = count;
             f.fault.clear();
             f.generatedThrough = 0;
             f.batchReady = GenerateBatch(d, f, list, parameters, count,
-                                         ngx_provider::ExecuteRange(true, index, count, ngx_provider::WholeBatch()));
+                                         ngx_provider::ExecuteRange(true, index, count, ngx_provider::WholeBatch()), backbuffer, backbufferDesc);
             ++f.batches;
             xess_mod::NoteProviderBatch(f.batchReady);
             // A failure is logged when its reason changes, and the first 16 times.
@@ -912,30 +997,25 @@ int32_t Evaluate(ID3D12GraphicsCommandList* list, void* handle, NVSDK_NGX_Parame
         }
         f.lastIndex = index;
         const bool copied = f.batchReady && index <= f.generatedThrough && index <= f.batchCount && f.outputs[index - 1] &&
-                            ngx_provider::SameColorGroup(outputDesc.Format, f.format);
+                            ngx_provider::FullColorCopy(target, f.width, f.height, f.format);
         if (copied) {
             Barriers barriers;
             barriers.Add(output, kOutputState, D3D12_RESOURCE_STATE_COPY_DEST);
             barriers.Record(list);
-            CopyRegion(list, output, f.outputs[index - 1].Get(), std::min(uint32_t(outputDesc.Width), f.width),
-                       std::min(outputDesc.Height, f.height));
+            CopyRegion(list, output, f.outputs[index - 1].Get(), f.width, f.height);
             barriers.Add(output, D3D12_RESOURCE_STATE_COPY_DEST, kOutputState);
             barriers.Record(list);
-        } else if (backbuffer && backbuffer != output && ngx_provider::SameColorGroup(outputDesc.Format, backbufferDesc.Format)) {
-            // No generated frame for this index: the real frame takes its place, never the output's stale content.
-            CopyFromBackbuffer(list, output, outputDesc, backbuffer, backbufferDesc);
-            ++f.realInPlace;
-        }
-        // Streamline presents DLSSG.OutputReal as the real frame after the generated ones (vkprov.3).
-        if (real && backbuffer && real != backbuffer) {
-            if (ngx_provider::SameColorGroup(realDesc.Format, backbufferDesc.Format)) {
-                CopyFromBackbuffer(list, real, realDesc, backbuffer, backbufferDesc);
-                ++f.realCopies;
-            } else if (!f.realSkippedLogged) {
-                f.realSkippedLogged = true;
-                Log("d3d12_provider_real_skipped", "\"backbuffer_format\":" + std::to_string(int(backbufferDesc.Format)) +
-                    ",\"real_format\":" + std::to_string(int(realDesc.Format)));
+        } else {
+            f.DiscardBatch();
+            if (backbuffer != output) {
+                CopyFromBackbuffer(list, output, backbuffer, backbufferDesc);
+                ++f.realInPlace;
             }
+        }
+        // Streamline presents OutputReal after the generated frames. A paused alias was already filled above.
+        if (real && real != backbuffer && real != output) {
+            CopyFromBackbuffer(list, real, backbuffer, backbufferDesc);
+            ++f.realCopies;
         }
         Stamp(d, f, list, 2);
         return Ngx(copied || !interpolate ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_Fail);
@@ -949,10 +1029,11 @@ int32_t ReleaseFeature(void* handle)
     if (!handle) return Ngx(NVSDK_NGX_Result_FAIL_InvalidParameter);
     auto* f = static_cast<Feature*>(handle);
     try {
-        std::lock_guard lock(gDevice.mutex);
-        Retire(TakeResources(gDevice, *f));
+        Device& d = ProcessDevice();
+        std::lock_guard lock(d.mutex);
+        Retire(TakeResources(d, *f));
         delete f;
-        if (gDevice.liveFeatures) --gDevice.liveFeatures;
+        if (d.liveFeatures) --d.liveFeatures;
         return Ngx(NVSDK_NGX_Result_Success);
     } catch (...) {
         return Ngx(NVSDK_NGX_Result_Fail);

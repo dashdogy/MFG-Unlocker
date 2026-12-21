@@ -7,6 +7,7 @@
 #include "../overlay_native.h"
 #include "../single_module.h"
 #include "../diagnostic_paths.h"
+#include "../mod_folder.h"
 #include "../dlss5.h"
 #include "../rtx_hair/universal_hair.h"
 #include <MinHook.h>
@@ -303,7 +304,7 @@ void Preferences() {
     const DWORD n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size()));
     if(!n||n>=path.size())return;path.resize(n);
     state.executable=path;state.directory=std::filesystem::path(path).parent_path().wstring();
-    state.control=(std::filesystem::path(state.directory)/L"RTXMFG.WitcherDOTS.ini").wstring();
+    state.control=mod_folder::Path(L"RTXMFG.WitcherDOTS.ini");
     state.snapshot.applicable=_wcsicmp(std::filesystem::path(path).filename().c_str(),L"witcher3.exe")==0;
     if(!state.snapshot.applicable)return;
     state.game=GetModuleHandleW(nullptr);state.snapshot.processId=GetCurrentProcessId();

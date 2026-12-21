@@ -6,6 +6,29 @@ void Check(bool ok, const char* text)
 { ++checks; failures += !ok; std::cout << (ok ? "PASS " : "FAIL ") << text << '\n'; }
 int main()
 {
+    ampere_diagnostics::Snapshot snapshot{};
+    Check(ampere_status_fields::Startup(snapshot) == ",\"ampereStartupState\":\"never observed\"",
+        "an initial zero mask does not report ready or invent a failure");
+    snapshot.startup = ampere_diagnostics::Startup::eReady;
+    snapshot.firstCreateRefusal = {ampere_diagnostics::CreateBlock::eStartup, 2,
+        {ampere_diagnostics::Startup::eRejected, 12}};
+    const auto startup = std::string("{\"version\":41") + ampere_status_fields::Startup(snapshot) + "}";
+    Check(ui_status_json::CompleteObject(startup) && startup.find("\"ampereStartupState\":\"ready\"") != std::string::npos
+        && startup.find("\"ampereFirstCreate120Api\":\"Vulkan\"") != std::string::npos
+        && startup.find("\"ampereFirstCreate120Reason\":\"startup incomplete\"") != std::string::npos
+        && startup.find("\"ampereFirstCreate120Startup\":\"rejected\"") != std::string::npos
+        && startup.find("\"ampereFirstCreate120Mask\":12") != std::string::npos,
+        "flat status keeps the original refusal after recovery");
+    ampere_flip_metering::Delivery delivery{};
+    delivery.generation = 9; delivery.succeeded = 4; delivery.failed = 2;
+    delivery.statsPresentCount = 55; delivery.disjoint = 1;
+    const auto presentation = std::string("{\"version\":41") + ampere_status_fields::Delivery(delivery) + "}";
+    Check(ui_status_json::CompleteObject(presentation)
+        && presentation.find("\"amperePresentGeneration\":9") != std::string::npos
+        && presentation.find("\"amperePresentSucceeded\":4") != std::string::npos
+        && presentation.find("\"amperePresentFailures\":2") != std::string::npos
+        && presentation.find("\"ampereFrameStatsPresentCount\":0") != std::string::npos,
+        "presentation fields stay flat and discard a disjoint sample");
     // The menu rejects an RTX 30 status whole when these two blocks are nested
     // objects, so they stay flat.
     ampere_provider_arch::Snapshot declaration{};

@@ -306,5 +306,16 @@ struct MfgUnlockReShadeSnapshot
     uint32_t latencyState=0, latencyFrames=0, latencyExactPermille=0;
     uint32_t latencyMeanUs=0, latencyP99Us=0, latencyRealUs=0, latencyGameUs=0, latencyFgUs=0, latencyDisplayUs=0;
     uint64_t latencyAgeMs=UINT32_MAX;
+    // vsyncdefault.1: the player chose vsyncMode in the menu (control "vsyncChosen"), and the game's Presents run
+    // V-Sync Off by the default for a chain whose frame generation the mod adds (status "vsyncDefaultOff").
+    BOOL vsyncChosen=FALSE;
+    BOOL vsyncDefaultOff=FALSE;
+    // dlss5import.2: the DLSS 5 mod DLSS 5 passes through to (status "dlss5OtherMod", dlss5_other_mod.h Mod, 0 none):
+    // the DLSS 5 tab locks its settings and names the mod.
+    uint32_t dlss5OtherMod=0;
+    // Optional diagnostics from flat status. Keep the first blocked Create separate from current setup.
+    char ampereStartupState[24]{}, ampereFirstCreate120Api[12]{};
+    char ampereFirstCreate120Reason[48]{}, ampereFirstCreate120Startup[24]{};
+    uint32_t ampereFirstCreate120Mask = 0;
 };
 

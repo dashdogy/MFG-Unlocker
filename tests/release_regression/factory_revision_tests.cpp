@@ -7,26 +7,45 @@
 #include <vector>
 
 namespace single_module { void Log(const wchar_t*) noexcept {} bool OverlayAllowed() noexcept { return true; } }
-namespace optiscaler_host { bool Detected() noexcept { return false; } }
+namespace optiscaler_host {
+bool detected=false;
+bool Detected() noexcept { return detected; }
+bool RunningUnderWine() noexcept { return false; }
+}
+namespace ampere_provider_arch {
+Snapshot gpu{};
+Snapshot Read() noexcept { return gpu; }
+}
+namespace ampere_flip_metering {
+bool enabled=true;
+bool Configured() noexcept { return true; }
+bool OptIn() noexcept { return enabled; }
+}
 // latmon.2: the latency monitor never records here (its recorder is latency_probe.cpp).
 namespace latency_probe {
 bool Recording() noexcept { return false; }
 int64_t Now() noexcept { return 0; }
 void GamePresent(const void*,int64_t,int64_t,HRESULT,UINT,UINT,uint16_t) noexcept {}
-void OutputPresent(const void*,IDXGISwapChain*,int64_t,int64_t,HRESULT,UINT,UINT,uint16_t) noexcept {}
+DisplaySample OutputPresent(const void*,IDXGISwapChain*,int64_t,int64_t,HRESULT,UINT,UINT,uint16_t) noexcept { return {}; }
+DisplaySample DisplayStatistics(IDXGISwapChain*) noexcept { return {}; }
 }
 namespace single_overlay::install {
 void FactoryReady() noexcept {}
 void D3D11Ready() noexcept {}
 bool PrepareInput() noexcept { return false; }
 }
+// noslfactory.3: no deferred factory route here, so the proxy's adapters never arm the adapter-parent route.
+namespace single_overlay { bool DeferredFactoryRouteArmed() noexcept { return false; } }
+namespace single_overlay::adapter_parent { void ObserveEnumerated(IUnknown*) noexcept {} }
+// eldenfps.2: not Elden Ring here, so no fullscreen refresh is raised or logged.
+namespace fromsoft_fps { unsigned FullscreenRefresh() noexcept { return 0; } }
 namespace single_overlay::dx12 {
 Session* CreateSession(IDXGISwapChain*,IUnknown*,HMODULE,bool,bool) noexcept { return nullptr; }
 bool WindowSession(HWND) noexcept { return false; }
 bool OutputSwapchainWanted() noexcept { return false; }
 bool RetireSession(Session*) noexcept { return true; }
 void DestroySession(Session*) noexcept {}
-bool BeginPresent(Session*,UINT,bool) noexcept { return false; }
+bool BeginPresent(Session*,UINT,bool,uint64_t&) noexcept { return false; }
 bool IsPrincipal(Session*) noexcept { return false; }
 void EndPresent(Session*,HRESULT,UINT) noexcept {}
 bool BeginResize(Session*) noexcept { return false; }
@@ -43,8 +62,47 @@ bool BeginResize(Session*) noexcept { return true; }
 void EndResize(Session*,HRESULT) noexcept {}
 void ObserveColorSpace(Session*,DXGI_COLOR_SPACE_TYPE) noexcept {}
 }
+// SceneFeed Step 0: off here; the proxy's calls do nothing.
+namespace scene_feed::census {
+void Attach(IDXGISwapChain*,IUnknown*) noexcept {}
+void Detach(IDXGISwapChain*) noexcept {}
+void BeforePresent(IDXGISwapChain*) noexcept {}
+void AfterPresent(IDXGISwapChain*) noexcept {}
+}
+namespace scene_feed::census12 {
+void Attach(IDXGISwapChain*,IUnknown*) noexcept {}
+void Detach(IDXGISwapChain*) noexcept {}
+void BeforePresent(IDXGISwapChain*) noexcept {}
+void AfterPresent(IDXGISwapChain*) noexcept {}
+}
+namespace scene_feed::camera_only {
+void NotePresentQueue(IUnknown*) noexcept {}
+void BeforePresent() noexcept {}
+}
+// V1.8 SceneFeed live: off here; no bridge and no seat, and the proxy's calls do nothing.
+namespace scene_feed::live {
+bool Wanted() noexcept { return false; }
+bool OptiUpscaleOnly() noexcept { return false; }
+live_policy::Seat SeatForD3D12(IUnknown*,HWND,const DXGI_SWAP_CHAIN_DESC1&) noexcept { return live_policy::Seat::eNone; }
+bool CreateD3D11(IDXGIFactory*,IUnknown*,HWND,const DXGI_SWAP_CHAIN_DESC1&,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
+    IDXGISwapChain**,HRESULT&) noexcept { return false; }
+bool WouldBridgeD3D11() noexcept { return false; }
+void BeforePresent(IDXGISwapChain*,IUnknown*,live_policy::Seat) noexcept {}
+void AfterPresent(IDXGISwapChain*,HRESULT) noexcept {}
+bool Resizing(IDXGISwapChain*) noexcept { return true; }
+void Resized(IDXGISwapChain*,HRESULT) noexcept {}
+void Detach(IDXGISwapChain*) noexcept {}
+void ColorSpace(IDXGISwapChain*,DXGI_COLOR_SPACE_TYPE) noexcept {}
+void OnAdapterEnumerated() noexcept {}
+void PartialPresent(IDXGISwapChain*) noexcept {}
+}
+namespace scene_feed::seat_dlssg {
+IUnknown* CreationQueue(IUnknown* queue) noexcept { return queue; }
+bool UpgradeFactory(IDXGIFactory2**) noexcept { return false; }
+void ChainCreated(IDXGISwapChain*,uint32_t,uint32_t) noexcept {}
+}
 namespace vsync_control {
-Submission BeforeApplicationPresent(uint32_t interval,uint32_t,bool) noexcept {
+Submission BeforeApplicationPresent(uint32_t interval,uint32_t,bool,bool) noexcept {
     Submission result{}; result.interval=result.originalInterval=interval; return result;
 }
 void AfterApplicationPresent(const Submission&,HRESULT) noexcept {}
@@ -69,12 +127,21 @@ public:
     std::atomic<UINT> adapterIndex{0};
     unsigned maximum=7;
     unsigned malformed=0;
+    ComPtr<IUnknown> base; // A manual interposer proxy holds its own reference.
     std::barrier<>* rendezvous=nullptr;
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
-    ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left=--refs;
+        if (!left) base.Reset();
+        return left;
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** output) override {
         if (!output) return E_POINTER;
         *output=nullptr;
+        if (base&&iid==single_overlay::native::kStreamlineBase) {
+            *output=base.Get(); base->AddRef(); return S_OK;
+        }
+        if (base&&iid==single_overlay::proxy::factoryId) return base->QueryInterface(iid,output);
         if (iid==__uuidof(IUnknown)||iid==__uuidof(IDXGIObject)) {
             *output=static_cast<IDXGIFactory7*>(this); AddRef(); return S_OK;
         }
@@ -98,7 +165,14 @@ public:
     HRESULT STDMETHODCALLTYPE EnumAdapters(UINT,IDXGIAdapter**) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE MakeWindowAssociation(HWND,UINT) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetWindowAssociation(HWND*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown*,DXGI_SWAP_CHAIN_DESC*,IDXGISwapChain**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown* queue,DXGI_SWAP_CHAIN_DESC* desc,IDXGISwapChain** out) override {
+        ++creations;
+        if (!base) return E_NOTIMPL;
+        ComPtr<IDXGIFactory> factory;
+        if (FAILED(base.As(&factory))) return E_NOINTERFACE;
+        return factory->CreateSwapChain(queue,desc,out);
+    }
+    unsigned creations=0;
     HRESULT STDMETHODCALLTYPE CreateSoftwareAdapter(HMODULE,IDXGIAdapter**) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown*,HWND,const DXGI_SWAP_CHAIN_DESC1*,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,IDXGIOutput*,IDXGISwapChain1**) override { return Track(0); }
     HRESULT STDMETHODCALLTYPE CreateSwapChainForCoreWindow(IUnknown*,IUnknown*,const DXGI_SWAP_CHAIN_DESC1*,IDXGIOutput*,IDXGISwapChain1**) override { return Track(1); }
@@ -176,6 +250,78 @@ int64_t Expected(unsigned method,bool available) {
 bool NoHigherQueries(const Fixture& fixture,unsigned requested=0) {
     for(unsigned v=1;v<8;++v)if(v!=requested&&fixture.queries[v])return false;
     return true;
+}
+
+// The test executable owns both the exported upgrade and its proxy's vtable.
+// Exercise the production image checks, base IID, nested call and COM transfers.
+enum class Upgrade { Success, Refuse, WrongBase, MissingRevision, Full, Disabled, OtherGpu, OptiScaler, ShallowBase };
+Fixture* replacement=nullptr;
+Upgrade scenario{};
+unsigned upgradeCalls=0;
+}
+extern "C" __declspec(dllexport) int slUpgradeInterface(void** object) {
+    using namespace single_overlay;
+    ++upgradeCalls;
+    Check(gInsideOverlay&&!proxy::WrapManualUpgrade(object,GetModuleHandleW(nullptr)),
+        "the nested upgrade cannot recursively wrap its input");
+    if (scenario==Upgrade::Refuse) return -1;
+    if (scenario!=Upgrade::WrongBase) replacement->base=static_cast<IUnknown*>(*object);
+    if (scenario==Upgrade::MissingRevision) replacement->maximum=2;
+    replacement->AddRef();
+    *object=static_cast<IDXGIFactory7*>(replacement);
+    return 0;
+}
+namespace {
+void ManualFactory(Upgrade mode) {
+    using namespace single_overlay;
+    using namespace single_overlay::proxy;
+    Fixture nativeFactory,gameFactory,second;
+    gameFactory.base=static_cast<IDXGIFactory7*>(&nativeFactory);
+    second.refs=0;
+    replacement=&second;
+    scenario=mode;
+    upgradeCalls=0;
+    auto& gpu=ampere_provider_arch::gpu;
+    gpu.armed=true;
+    gpu.gpuArchitecture=mode==Upgrade::OtherGpu?0x190:0x170;
+    gpu.gpuImplementation=4;
+    ampere_flip_metering::enabled=mode!=Upgrade::Disabled;
+    optiscaler_host::detected=mode==Upgrade::OptiScaler;
+    if (mode==Upgrade::ShallowBase) nativeFactory.maximum=2;
+    if (mode==Upgrade::Full) liveFactories=63; // lower fits but upper cannot be published
+    void* const original=static_cast<IDXGIFactory7*>(&gameFactory);
+    void* output=original;
+    const bool wrapped=WrapManualUpgrade(&output,GetModuleHandleW(nullptr));
+    const bool lower=mode==Upgrade::Success;
+    const bool called=lower||mode==Upgrade::Full||mode==Upgrade::Refuse
+        ||mode==Upgrade::WrongBase||mode==Upgrade::MissingRevision;
+    Check(upgradeCalls==unsigned(called),"manual base upgrade limited to eligible RTX 30 factories");
+    Check(wrapped==(mode!=Upgrade::Full)&&wrapped==(output!=original),
+        "a failed outer allocation preserves the game's original reference");
+    if (wrapped) {
+        auto* outer=static_cast<FactoryProxy*>(output);
+        Check(!outer->streamlineBase&&outer->version==7
+            &&outer->original.Get()==(lower?&second:&gameFactory),"correct factory and interface revision above Streamline");
+        if (lower&&second.base) {
+            auto* inner=static_cast<FactoryProxy*>(second.base.Get());
+            Check(inner->streamlineBase&&inner->original.Get()==&nativeFactory,
+                "DLSS-G creates its output chain through the lower proxy");
+        } else Check(!lower,"no partial lower layer on fallback");
+        Check(!WrapManualUpgrade(&output,GetModuleHandleW(nullptr))&&output==outer,
+            "repeated upgrade of our proxy is inert");
+        IDXGISwapChain* unused=nullptr;
+        Check(outer->CreateSwapChain(nullptr,nullptr,&unused)==E_NOTIMPL&&nativeFactory.creations==1
+            &&second.creations==unsigned(lower)&&gameFactory.creations==unsigned(!lower),
+            "legacy CreateSwapChain forwarded once through the selected factory");
+    }
+    static_cast<IUnknown*>(output)->Release();
+    Check(nativeFactory.refs==1&&!gameFactory.refs&&!second.refs&&!second.base
+        &&liveFactories==(mode==Upgrade::Full?63u:0u),"manual factory cleanup balances all references and slots");
+    liveFactories=0;
+    optiscaler_host::detected=false;
+    ampere_flip_metering::enabled=true;
+    gpu={};
+    replacement=nullptr;
 }
 }
 
@@ -256,6 +402,24 @@ int main() {
         Check(!Wrapped(static_cast<IDXGIFactory7*>(&fixture),factoryId),"a foreign factory is not wrapped");
         lower->Release();
         Check(fixture.refs==1,"base proxy retirement releases its factory");
+    }
+    for (auto mode : {Upgrade::Success,Upgrade::Refuse,Upgrade::WrongBase,Upgrade::MissingRevision,
+                      Upgrade::Full,Upgrade::Disabled,Upgrade::OtherGpu,Upgrade::OptiScaler,Upgrade::ShallowBase})
+        ManualFactory(mode);
+    {
+        using namespace single_overlay;
+        using namespace single_overlay::dx12;
+        Fixture direct,application;
+        Check(StreamlineLayerOf(&direct)==StreamlineLayer::None,"direct chain has no Streamline proxy");
+        application.base=static_cast<IDXGIFactory7*>(&direct);
+        Check(StreamlineLayerOf(&application)==StreamlineLayer::Application,
+            "missing lower observer never promotes the outer application Present");
+        ++proxy::liveChains;
+        auto* lower=new proxy::SwapchainProxy({},nullptr,nullptr,3);
+        lower->streamlineBase=true;
+        application.base.Attach(static_cast<IDXGISwapChain4*>(lower));
+        Check(StreamlineLayerOf(&application)==StreamlineLayer::AboveOurBase,
+            "Streamline above our native output remains an application layer");
     }
     MfgSingleModuleStatus status{}; single_overlay::proxy::ReadStatus(status);
     Check(status.liveFactoryWrappers==0&&status.liveSwapchainWrappers==0,"all fixture proxies retired");

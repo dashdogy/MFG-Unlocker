@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace
@@ -459,6 +460,168 @@ void Resync()
     CHECK(stats.state == State::eLive);
     CHECK(stats.meanFirst == 3 * kVblank);
 }
+
+// seatlatency.2: the game window's message pumps (Kind::eInputPump) beside the seat's frames.
+enum class Pumps
+{
+    eNone,
+    eSame,      // on the presenting thread, 200 ticks after each Present returned
+    eAhead,     // on a game thread a frame ahead: frame N's pump 300 ticks after Present N-2 returned
+    eAheadLate, // as eAhead, every even frame's pump after the Present before it began (a game-thread-bound game)
+    eDouble,    // as eAhead plus a second pump 10 ms into each frame: not one per Present
+};
+constexpr uint32_t kWindow = 40;
+constexpr int64_t kPeriod = 4 * kVblank;
+// Frame N's pump in RunSeat (frames from 1).
+int64_t PumpOf(Pumps pumps, int frame)
+{
+    switch (pumps)
+    {
+    case Pumps::eSame: return frame * kPeriod + 210;
+    case Pumps::eAheadLate: if (frame % 2 == 0) return (frame - 1) * kPeriod + 51'000; return (frame - 1) * kPeriod + 310;
+    case Pumps::eAhead:
+    case Pumps::eDouble: return (frame - 1) * kPeriod + 310;
+    default: return 0;
+    }
+}
+
+// seatlatency.1: SceneFeed's DLSS-G seat sets the markers of a game with no Reflex (scene_feed/seat_dlssg.cpp), all on
+// the game's presenting thread and inside its Present into frame generation: the present-start marker after the call
+// began; then, once Streamline's Present returned, the Reflex sleep and the next frame's simulation start, so the call
+// returns after the next frame started. The first frame's simulation start comes at its first submit.
+// seatlatency.2: `source` the markers' (kSourcePcl: a game's own, which the pumps never replace), `pumps` the game
+// window's.
+std::vector<Event> RunSeat(int frames, Pumps pumps = Pumps::eNone, uint32_t source = kSourceSeat)
+{
+    std::vector<Timed> timed;
+    const auto push = [&](int64_t at, const Event& event) { timed.push_back({at, timed.size(), event}); };
+    uint32_t count = 0;
+    std::vector<std::pair<uint32_t, int64_t>> flips;
+    const int64_t period = kPeriod;
+    push(period, Make(Kind::eMarker, period, kGame, 0, 1, source, 0, 0));
+    const uint32_t pumpThread = pumps == Pumps::eSame ? kGame : kWindow;
+    for (int frame = 1; pumps != Pumps::eNone && frame <= frames + 1; ++frame)
+    {
+        const int64_t at = PumpOf(pumps, frame);
+        push(at, Make(Kind::eInputPump, at, pumpThread, 0, 0, 0, 0, 0));
+        if (pumps == Pumps::eDouble)
+            push(at + 100'000, Make(Kind::eInputPump, at + 100'000, pumpThread, 0, 0, 0, 0, 0));
+    }
+    for (int frame = 1; frame <= frames; ++frame)
+    {
+        const int64_t start = frame * period, handOver = start + 50'000, mark = handOver + 100;
+        const int64_t next = start + period, returned = next + 10;
+        push(mark, Make(Kind::eMarker, mark, kGame, 4, uint64_t(frame), source, 0, 0));
+        const int64_t firstVblank = (handOver + 40'000) / kVblank + 1;
+        for (int index = 0; index < 4; ++index)
+        {
+            const int64_t present = handOver + 40'000 + index * kVblank;
+            push(present + 500, Make(Kind::eOutputPresent, present, kPresenter, kRoleStreamlineBase,
+                uint64_t(present + 500), 0, kChain, 0));
+            flips.push_back({++count, (firstVblank + index) * kVblank});
+            push(present + 600, StatsAfter(present + 600, kPresenter, count, flips, kVblank));
+        }
+        push(next, Make(Kind::eMarker, next, kGame, 0, uint64_t(frame + 1), source, 0, 0));
+        push(returned, Make(Kind::eGamePresent, handOver, kGame, 0, uint64_t(returned), 0, 77, 0));
+    }
+    return Sorted(timed);
+}
+
+// seatlatency.1: each Present pairs with its own present-start marker (set inside the call) and its frame's simulation
+// start (set inside the previous call), never the next frame's.
+void SeatFrames()
+{
+    const auto estimator = Fed(RunSeat(240));
+    const auto stats = estimator->Read((240 + 1) * 4 * kVblank, kFrequency);
+    const auto counters = estimator->ReadCounters();
+    CHECK(stats.state == State::eLive);
+    CHECK(stats.frames >= 55 && stats.frames <= 61);
+    CHECK(stats.meanFirst == 3 * kVblank);
+    CHECK(stats.meanReal == 6 * kVblank);
+    CHECK(stats.meanGame == 50'000);
+    CHECK(counters.frames >= 230);
+    CHECK(counters.noStart == 0);
+    CHECK(counters.implausible == 0);
+    CHECK(stats.inputPermille == 0);
+    CHECK(counters.inputStarts == 0);
+    std::printf("seat: %u frames, first %.3f ms, real %.3f ms\n", stats.frames,
+        double(stats.meanFirst) * 1000.0 / kFrequency, double(stats.meanReal) * 1000.0 / kFrequency);
+}
+
+// seatlatency.2: the seat's frames start at the game window's pump that took their input in. The first flip of frame N
+// is at N * kPeriod + 3 vblanks (as in SeatFrames).
+void SeatInput()
+{
+    const int64_t end = (240 + 1) * kPeriod;
+    const auto measure = [&](Pumps pumps, uint32_t source = kSourceSeat) {
+        const auto estimator = Fed(RunSeat(240, pumps, source));
+        return std::make_pair(estimator->Read(end, kFrequency), estimator->ReadCounters());
+    };
+
+    // The game pumps on the thread it presents from: the frame's own pump, after the previous Present returned.
+    auto [same, sameCounters] = measure(Pumps::eSame);
+    CHECK(same.state == State::eLive);
+    CHECK(same.inputPermille == 1000);
+    CHECK(same.meanFirst == 3 * kVblank - 210);
+    CHECK(same.meanGame == 50'000 - 210);
+    CHECK(sameCounters.inputSame > 150);   // after 32 hand-overs of counting
+    CHECK(sameCounters.inputAhead == 0);
+    CHECK(sameCounters.implausible == 0);
+
+    // A game thread a frame ahead of the presenting thread: the frame's pump is the one before the newest, a frame
+    // earlier than the seat's marker.
+    auto [ahead, aheadCounters] = measure(Pumps::eAhead);
+    CHECK(ahead.state == State::eLive);
+    CHECK(ahead.inputPermille == 1000);
+    CHECK(ahead.meanFirst == kPeriod + 3 * kVblank - 310);
+    CHECK(ahead.meanGame == kPeriod + 50'000 - 310);
+    CHECK(aheadCounters.inputAhead > 150);
+    CHECK(aheadCounters.inputBumped == 0);
+    CHECK(aheadCounters.inputUneven == 0);
+    CHECK(aheadCounters.implausible == 0);
+
+    // Every other pump comes after the Present before it began: the pick moves on to the next pump, never repeats one.
+    auto [late, lateCounters] = measure(Pumps::eAheadLate);
+    CHECK(late.state == State::eLive);
+    CHECK(late.inputPermille == 1000);
+    CHECK(late.meanFirst >= kPeriod + 3 * kVblank - 51'000 && late.meanFirst <= kPeriod + 3 * kVblank - 310);
+    CHECK(lateCounters.inputBumped > 75);
+    CHECK(lateCounters.inputUneven == 0);
+    CHECK(lateCounters.implausible == 0);
+
+    // Two pumps a frame: not one per Present, so the seat's marker stays.
+    auto [twice, twiceCounters] = measure(Pumps::eDouble);
+    CHECK(twice.state == State::eLive);
+    CHECK(twice.inputPermille == 0);
+    CHECK(twice.meanFirst == 3 * kVblank);
+    CHECK(twiceCounters.inputUneven > 150);
+
+    // A game's own markers are never replaced.
+    auto [own, ownCounters] = measure(Pumps::eAhead, kSourcePcl);
+    CHECK(own.inputPermille == 0);
+    CHECK(own.meanFirst == 3 * kVblank);
+    CHECK(ownCounters.inputStarts == 0);
+
+    // A gap in the events starts the one-to-one count again.
+    {
+        auto estimator = std::make_unique<Estimator>();
+        estimator->SetFrequency(kFrequency);
+        const auto events = RunSeat(240, Pumps::eAhead);
+        for (size_t index = 0; index < events.size(); ++index)
+        {
+            if (index == events.size() / 2) estimator->Resync();
+            estimator->Feed(events[index]);
+        }
+        const auto stats = estimator->Read(end, kFrequency);
+        CHECK(stats.state == State::eLive);
+        CHECK(stats.inputPermille == 1000);
+        CHECK(stats.meanFirst == kPeriod + 3 * kVblank - 310);
+    }
+    std::printf("seat input: same %.3f ms, ahead %.3f ms (seat marker %.3f ms), late %.3f ms, %llu bumped\n",
+        double(same.meanFirst) * 1000.0 / kFrequency, double(ahead.meanFirst) * 1000.0 / kFrequency,
+        double(3 * kVblank) * 1000.0 / kFrequency, double(late.meanFirst) * 1000.0 / kFrequency,
+        static_cast<unsigned long long>(lateCounters.inputBumped));
+}
 }
 
 int main()
@@ -474,6 +637,8 @@ int main()
     Gap();
     ReusedIds();
     Resync();
+    SeatFrames();
+    SeatInput();
     std::printf("%d checks, %d failures\n", gChecks, gFailures);
     return gFailures ? 1 : 0;
 }

@@ -23,7 +23,7 @@ inline constexpr size_t kNearNames = 4; // per folder
 // oldruntime.1: the SDK the menu points to for a newer pair (xess_runtime.h kSdk302, README step 1).
 inline constexpr char kTestedSdk[] = "3.0.2";
 
-enum class Order { eD3D12, eVulkan };
+enum class Order { eD3D12, eVulkan, eOptiScaler };
 
 // The folders of MFG Unlocker's module and of the process EXE. A path of MAX_PATH characters or more is skipped, as
 // the hosts' MAX_PATH reads did.
@@ -74,6 +74,15 @@ inline Bases ReadBases(const std::wstring& modulePath, const std::wstring& gameP
     return bases;
 }
 
+// D3D12 and Vulkan providers share the Vulkan loader under OptiScaler. Match the identified
+// host directory used by SDK discovery (PreferHostCopy). A stray OptiScaler folder or
+// an unknown host must not change the standalone order or introduce a new search root.
+inline Order ProviderOrder(const Bases& bases, const std::filesystem::path& host)
+{
+    return host.is_absolute() && !bases.game.empty() && !_wcsicmp(host.parent_path().c_str(), bases.game.c_str())
+        ? Order::eOptiScaler : Order::eVulkan;
+}
+
 // D3D12: every base's RTXMFG-XeSS folder first (a game's own older copy beside it stays the game's), then the bases,
 // then their OptiScaler folders. Vulkan: the module's folder, its RTXMFG-XeSS and OptiScaler folders, then the game's.
 // Duplicates (case-insensitive) are searched once.
@@ -96,8 +105,21 @@ inline std::vector<Folder> Folders(const Bases& bases, Order order)
         for (const wchar_t* sub : d3d12) { add(bases.module, L"module", sub); add(bases.game, L"game", sub); }
     else
     {
-        for (const wchar_t* sub : vulkan) add(bases.module, L"module", sub);
-        for (const wchar_t* sub : vulkan) add(bases.game, L"game", sub);
+        // Keep a separate plugin's local overrides. Before adopting the only pair the
+        // process can own, prefer an explicit SDK and the host's full pair to the game's
+        // adjacent legacy DLLs. Never combine files from two folders.
+        const bool same = !_wcsicmp(bases.module.c_str(), bases.game.c_str());
+        if (!same || order != Order::eOptiScaler)
+            for (const wchar_t* sub : vulkan) add(bases.module, L"module", sub);
+        if (order == Order::eOptiScaler)
+        {
+            const wchar_t* label = same ? L"module" : L"game";
+            add(bases.game, label, L"RTXMFG-XeSS");
+            add(bases.game, label, L"OptiScaler");
+            add(bases.game, label, L"");
+        }
+        else
+            for (const wchar_t* sub : vulkan) add(bases.game, L"game", sub);
     }
     return folders;
 }

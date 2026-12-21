@@ -48,6 +48,26 @@ constexpr bool GeneratorRoute(bool nativeProgram, bool translatedRoute) noexcept
     return nativeProgram || translatedRoute;
 }
 
+// xemfgcold.1: NVAPI's GPU architectures for the native branch: RTX 40 (AD100) and RTX 50 (GB200).
+inline constexpr uint32_t kAdaArchitecture = 0x190;
+inline constexpr uint32_t kBlackwellArchitecture = 0x1B0;
+
+// xemfgcold.1: the scene feed's DLSS-G seat asks whether XeFG can run behind its private Streamline at the game's first
+// swap chain, before that Streamline's slInit. Selecting the GPU family there (xemfgseat.1) puts the RTX 40/50 hooks
+// into the Streamline plug-ins, the NGX runtime and the DLSS-G provider while slInit still loads and probes them. With
+// the driver-cache plug-ins the seat runs since slota.1, its DLSS-G plug-in then started without
+// DLSSG.MultiFrameCountMax among NGX's capability parameters, so Streamline held DLSS-G at one generated frame and
+// refused every count above it (Elden Ring, 6 Dec, XeMFG on at a cold start); the same plug-ins had 5 when the family was
+// selected at the seat's slSetD3DDevice (XeMFG off at the start). Until a device has selected the family, NVAPI's
+// inventory says whether the native branch will apply: exactly one NVIDIA GPU, an RTX 40 or RTX 50. The family is then
+// selected where it is without XeMFG, at the seat's slSetD3DDevice, and the route is decided for good once the seat has
+// started (PrepareBehindStreamline).
+constexpr bool EarlyNativeProgram(bool inventoried, uint32_t physicalGpus, uint32_t architecture) noexcept
+{
+    return inventoried && physicalGpus == 1
+        && (architecture == kAdaArchitecture || architecture == kBlackwellArchitecture);
+}
+
 // genswap.1: the control key xemfgStreamline. Auto and on are the same: the route runs wherever it can; off keeps XeMFG
 // standalone on its own swap chain everywhere (the way back for a game the route does not suit).
 enum class Key : uint32_t { eAuto = 0, eOn = 1, eOff = 2 };
@@ -140,6 +160,23 @@ constexpr SwapAction DecideSwap(const SwapInputs& in) noexcept
     return SwapAction::eBegin;
 }
 
+// Only an explicit XeMFG Off selects 1. Clearing the setting follows the native fixed count or defaults to 2.
+constexpr uint32_t RequestedFrames(uint32_t saved, bool followGame, uint32_t multiplier) noexcept
+{
+    if (saved == 1) return 1;
+    const uint32_t frames = saved ? saved : followGame ? 2u : multiplier;
+    return frames < 2 ? 2 : frames > 6 ? 6 : frames;
+}
+
+// The game may submit options only once. A state call can carry a later count on its behalf only for the
+// sole tracked XeFG feature, or after exact teardown (including an explicit Off) before the next Create.
+// The caller has already bounded the submitted count by the wrapper, provider ring and plug-in limits.
+constexpr bool Recount(const SwapInputs& in, uint32_t accepted, uint32_t submitted) noexcept
+{
+    return accepted && accepted != submitted && in.wantedXefg && in.gameWantsOn && in.exact
+        && !in.createsInFlight && in.liveTotal == in.liveXefg && in.liveXefg <= 1;
+}
+
 // The menu's XeMFG frame count (2..6 presented per game frame) as DLSS-G's numFramesToGenerate, within what the
 // Streamline wrapper takes (its compiled maximum of generated frames; 0 when unknown keeps the game's own count).
 constexpr uint32_t GeneratedFrames(uint32_t xemfgFrames, uint32_t wrapperMaximum, uint32_t gameCount) noexcept
@@ -148,6 +185,10 @@ constexpr uint32_t GeneratedFrames(uint32_t xemfgFrames, uint32_t wrapperMaximum
     const uint32_t wanted = xemfgFrames > 1 ? xemfgFrames - 1 : 1;
     return wanted < wrapperMaximum ? wanted : wrapperMaximum;
 }
+
+// fgoff.1: the menu's XeMFG Off is the frame count 1. XeMFG's DLSS-G options then ask for Off (GeneratedFrames keeps
+// its count of one generated frame), and the swap-chain hosts keep XeFG disabled.
+constexpr bool XemfgOff(uint32_t xemfgFrames) noexcept { return xemfgFrames == 1; }
 
 // The features created here, found by the address Streamline holds. Compares addresses only, so any NGX handle can be
 // asked about without reading it.

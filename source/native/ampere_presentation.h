@@ -1,0 +1,289 @@
+#pragma once
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+
+namespace ampere_flip_metering
+{
+// Identity only. DXGI owns the referenced queue/device for the registered
+// session. No untyped argument to SetFlipConfig is ever dereferenced.
+struct Presenter
+{
+    uint64_t chain{}, luid{};
+    uintptr_t queue{}, applicationQueue{}, device{};
+};
+struct Feature
+{
+    uintptr_t device{}, wrapper{}, handle{}, runtime{}, swapchain{};
+    uint64_t luid{}, wrapperGeneration{}, lifetime{}, generation{}, publication{}, attempt{};
+    bool operator==(const Feature&) const = default;
+    bool Valid() const noexcept
+    {
+        return device && wrapper && handle && runtime && swapchain && luid && wrapperGeneration && lifetime
+            && generation && publication && attempt;
+    }
+};
+struct Delivery
+{
+    uint64_t generation{}, chain{}, lifetime{}, wrapperGeneration{}, luid{}, frame{}, submitted{}, completed{}, completedFrame{};
+    uint64_t forwarded{}, succeeded{}, occluded{}, failed{}, other{}, mismatches{}, refusedRepeats{};
+    uint64_t stateFrame{}, stateAtSuccess{}, stateCalls{}, unmatched{}, disjoint{};
+    int index{}, count{};
+    int32_t lastResult{}, stateResult{};
+    uint32_t stateFrames{}, statsPresentCount{};
+    bool stateMatched{}, statsValid{};
+};
+struct Config
+{
+    uint64_t generation{}, serial{};
+};
+struct Evaluation
+{
+    uint64_t generation{}, serial{};
+    bool reuse{};
+};
+struct Present
+{
+    uint64_t generation{}, serial{}, submission{};
+};
+enum class Outcome { Success, Occluded, Failure, Other };
+struct StateQuery
+{
+    uint64_t generation{}, submission{}, forwarded{}, successes{};
+    bool betweenPresents{};
+};
+
+// Short bookkeeping sections only. Never hold this lock over a driver,
+// Streamline, NGX, COM or logging call. All tickets die with their generation.
+class Presentation
+{
+    std::mutex mutex;
+    std::array<Presenter, 64> sessions{}; // overlay_dx12's session bound
+    std::atomic<uint64_t> selected{};
+    Feature feature{};
+    Presenter owner{};
+    Delivery data{};
+    uint64_t generation{}, serial{}, configuring{}, activePresent{}, statsTicket{}, completedAt{};
+    uint32_t configs{}, presents{};
+    bool metered{}, awaiting{}, ordered{}, enabled{true}, overflow{};
+
+    void Rebind() noexcept
+    {
+        selected.store(0, std::memory_order_release);
+        owner = {};
+        configuring = activePresent = statsTicket = 0;
+        configs = presents = 0;
+        completedAt = 0;
+        metered = awaiting = ordered = false;
+        data = {};
+        if (overflow || !enabled || !feature.Valid()) return;
+        for (const auto& entry : sessions)
+        {
+            if (!entry.chain || entry.device != feature.device || entry.luid != feature.luid) continue;
+            // Without a unique presenter there is no supported attribution.
+            if (owner.chain) { owner = {}; return; }
+            owner = entry;
+        }
+        if (!owner.chain) return;
+        data.generation = ++generation;
+        data.chain = owner.chain;
+        data.lifetime = feature.lifetime;
+        data.wrapperGeneration = feature.wrapperGeneration;
+        data.luid = feature.luid;
+        selected.store(owner.chain, std::memory_order_release);
+    }
+public:
+    void Register(Presenter entry) noexcept
+    {
+        if (!entry.chain || !entry.luid || !entry.queue || !entry.device) return;
+        std::lock_guard lock(mutex);
+        for (auto& slot : sessions)
+        {
+            if (slot.chain) continue;
+            slot = entry;
+            if (feature.device == entry.device) Rebind();
+            return;
+        }
+        // Do not make an ambiguous presentation look unique on overflow.
+        overflow = true;
+        Rebind();
+    }
+    void Retire(uint64_t chain) noexcept
+    {
+        if (!chain) return;
+        std::lock_guard lock(mutex);
+        for (auto& slot : sessions)
+        {
+            if (slot.chain != chain) continue;
+            const bool relevant = feature.device == slot.device;
+            slot = {};
+            if (relevant) Rebind();
+            return;
+        }
+    }
+    void Bind(Feature value) noexcept
+    {
+        std::lock_guard lock(mutex);
+        feature = value;
+        Rebind();
+    }
+    void Enable(bool on) noexcept
+    {
+        std::lock_guard lock(mutex);
+        if (enabled == on) return;
+        enabled = on;
+        Rebind();
+    }
+    Config BeginConfig(uintptr_t queue, uintptr_t wrapper) noexcept
+    {
+        if (!selected.load(std::memory_order_acquire)) return {};
+        std::lock_guard lock(mutex);
+        if (!owner.chain) return {};
+        metered = ordered = false;
+        const auto id = ++serial;
+        ++configs;
+        if (!queue || (queue != owner.queue && queue != owner.applicationQueue)
+            || wrapper != feature.wrapper || configs != 1 || presents)
+        {
+            configuring = 0;
+            ++data.mismatches;
+        }
+        else configuring = id;
+        return {data.generation, id};
+    }
+    void EndConfig(Config ticket, bool accepted) noexcept
+    {
+        if (!ticket.generation) return;
+        std::lock_guard lock(mutex);
+        if (data.generation != ticket.generation) return;
+        if (configs) --configs;
+        metered = configuring == ticket.serial && accepted && !configs && !presents;
+        configuring = 0;
+    }
+    Evaluation BeginEvaluation(const Feature& key, uint64_t frame, int count, int index, bool repeat) noexcept
+    {
+        if (!selected.load(std::memory_order_acquire)) return {};
+        std::lock_guard lock(mutex);
+        if (!owner.chain) return {};
+        if (feature != key)
+        {
+            ++data.mismatches;
+            metered = ordered = awaiting = false;
+            return {};
+        }
+        const bool sequential = metered && ordered && !presents && !configs
+            && data.frame == frame && data.count == count && data.index + 1 == index;
+        if (repeat && !sequential) ++data.refusedRepeats;
+        if ((index > 1 && !sequential) || awaiting || presents || configs) metered = false;
+        ordered = awaiting = false; // a successful return buys at most one subsequent index
+        return {data.generation, ++serial, repeat && sequential};
+    }
+    bool StillCurrent(Evaluation ticket) noexcept
+    {
+        std::lock_guard lock(mutex);
+        return ticket.reuse && ticket.generation == data.generation && serial == ticket.serial
+            && !presents && !configs && metered;
+    }
+    void Submitted(Evaluation ticket, uint64_t frame, int count, int index) noexcept
+    {
+        if (!ticket.generation) return;
+        std::lock_guard lock(mutex);
+        if (data.generation != ticket.generation) return;
+        data.frame = frame;
+        data.count = count;
+        data.index = index;
+        ++data.submitted;
+        awaiting = index < count;
+        if (!awaiting)
+        {
+            ++data.completed;
+            data.completedFrame = frame;
+            completedAt = data.succeeded;
+            metered = false;
+        }
+    }
+    Present Forward(uint64_t chain) noexcept
+    {
+        if (!chain || chain != selected.load(std::memory_order_acquire)) return {};
+        std::lock_guard lock(mutex);
+        if (chain != owner.chain) return {};
+        ++data.forwarded;
+        statsTicket = 0;
+        if (presents++ || configs || ordered)
+        {
+            ++data.mismatches;
+            ordered = metered = false;
+            configuring = 0;
+        }
+        const auto id = ++serial;
+        activePresent = presents == 1 ? id : 0;
+        return {data.generation, id, data.submitted};
+    }
+    void Returned(Present ticket, Outcome result, int32_t status) noexcept
+    {
+        if (!ticket.generation) return;
+        std::lock_guard lock(mutex);
+        if (ticket.generation != data.generation) return;
+        data.lastResult = status;
+        data.statsValid = false;
+        switch (result)
+        {
+        case Outcome::Success: ++data.succeeded; break;
+        case Outcome::Occluded: ++data.occluded; break;
+        case Outcome::Failure: ++data.failed; break;
+        case Outcome::Other: ++data.other; break;
+        }
+        const bool exact = activePresent == ticket.serial && presents == 1 && data.submitted == ticket.submission;
+        if (presents) --presents;
+        activePresent = 0;
+        if (!exact || result != Outcome::Success)
+        {
+            metered = ordered = awaiting = false;
+            return;
+        }
+        statsTicket = ticket.serial;
+        ordered = metered && awaiting;
+        if (!awaiting) metered = false;
+        awaiting = false;
+    }
+    void Statistics(Present ticket, bool valid, bool disjoint, uint32_t presentCount) noexcept
+    {
+        if (!ticket.generation) return;
+        std::lock_guard lock(mutex);
+        if (ticket.generation != data.generation || statsTicket != ticket.serial) return;
+        statsTicket = 0;
+        if (disjoint) ++data.disjoint;
+        data.statsValid = valid && !disjoint;
+        data.statsPresentCount = data.statsValid ? presentCount : 0;
+    }
+    StateQuery Query() noexcept
+    {
+        if (!selected.load(std::memory_order_acquire)) return {};
+        std::lock_guard lock(mutex);
+        return {data.generation, data.submitted, data.forwarded, data.succeeded, !presents};
+    }
+    void State(StateQuery ticket, int32_t result, bool available, uint32_t frames) noexcept
+    {
+        if (!ticket.generation) return;
+        std::lock_guard lock(mutex);
+        if (ticket.generation != data.generation) return;
+        ++data.stateCalls;
+        data.stateResult = result;
+        data.stateFrames = available ? frames : 0;
+        data.stateMatched = available && ticket.betweenPresents && data.completed && data.index == data.count && !presents
+            && data.succeeded > completedAt
+            && ticket.submission == data.submitted && ticket.forwarded == data.forwarded
+            && ticket.successes == data.succeeded;
+        if (!data.stateMatched) ++data.unmatched;
+        data.stateFrame = data.stateMatched ? data.completedFrame : 0;
+        data.stateAtSuccess = data.stateMatched ? ticket.successes : 0;
+    }
+    Delivery Read() noexcept
+    {
+        std::lock_guard lock(mutex);
+        return data;
+    }
+};
+inline Presentation gPresentation;
+}

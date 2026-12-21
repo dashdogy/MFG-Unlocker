@@ -12,11 +12,6 @@ namespace {
 constexpr uint32_t kVerticesPerPrimitive = kTrianglesPerSegment * 3; // three ribbons, one winding (dots_converter.hlsl)
 constexpr uint64_t kBytesPerPrimitive = kVerticesPerPrimitive * 12; // float3 vertices
 constexpr uint64_t kPoolGranularity = 64 * 1024;
-constexpr uint64_t kRetireMilliseconds = 10'000;  // outgrown buffers outlive any build that can still read them
-// A destination BLAS not built for this long gives its vertex buffer back: the converted
-// vertices are read only by the build itself (the BLAS keeps its own copy), so the next
-// build of it simply takes a new buffer.
-constexpr uint64_t kIdleMilliseconds = 5'000;
 constexpr UINT kInactiveVertices = 3 * 1024; // BuildInactive: at most this many NaN vertices per geometry
 
 bool PositionFormat(DXGI_FORMAT format, uint32_t& code, uint32_t& bytes, uint32_t& align)
@@ -280,7 +275,7 @@ nvapi::Status DotsBuilder::Prebuild(const nvapi::BuildInputsEx& inputs, D3D12_RA
 }
 
 nvapi::Status DotsBuilder::Build(ID3D12GraphicsCommandList4* list, const nvapi::BuildParams& params,
-    const std::function<void(ID3D12GraphicsCommandList4*)>& restore, bool* recordedHair)
+    const std::function<void(ID3D12GraphicsCommandList4*)>& restore, bool* recordedHair, const VertexUse& recording)
 {
     if (recordedHair) *recordedHair = false;
     if (!list || !params.pDesc || (params.version & 0xFFFF) < sizeof(nvapi::BuildParams))
@@ -312,17 +307,6 @@ nvapi::Status DotsBuilder::Build(ID3D12GraphicsCommandList4* list, const nvapi::
             return nvapi::kOk;
         }
         if (!update) inactiveBlas_.erase(desc.destAccelerationStructureData);
-        std::erase_if(retired_, [&](const Retired& r) { return now - r.tick > kRetireMilliseconds; });
-        for (auto it = pools_.begin(); it != pools_.end();)
-        {
-            if (it->first != desc.destAccelerationStructureData && now - it->second.lastUse > kIdleMilliseconds)
-            {
-                retired_.push_back({it->second.buffer, now});
-                it = pools_.erase(it);
-                ++evictions_;
-            }
-            else ++it;
-        }
         Pool& pool = pools_[desc.destAccelerationStructureData];
         pool.lastUse = now;
         if (!update)
@@ -345,29 +329,34 @@ nvapi::Status DotsBuilder::Build(ID3D12GraphicsCommandList4* list, const nvapi::
         }
         if (!pool.buffer || pool.bytes < bytes)
         {
-            if (pool.buffer) retired_.push_back({pool.buffer, now});
-            pool.bytes = std::max<uint64_t>((bytes + kPoolGranularity - 1) / kPoolGranularity * kPoolGranularity, kPoolGranularity);
+            const uint64_t capacity = std::max<uint64_t>((bytes + kPoolGranularity - 1) / kPoolGranularity * kPoolGranularity, kPoolGranularity);
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC resource{};
             resource.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            resource.Width = pool.bytes;
+            resource.Width = capacity;
             resource.Height = 1;
             resource.DepthOrArraySize = 1;
             resource.MipLevels = 1;
             resource.SampleDesc.Count = 1;
             resource.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             resource.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            pool.buffer.Reset();
+            ComPtr<ID3D12Resource> replacement;
             if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                    IID_PPV_ARGS(&pool.buffer))))
+                    IID_PPV_ARGS(&replacement))) || !replacement)
             {
-                pools_.erase(desc.destAccelerationStructureData);
+                // A failed growth leaves the prior allocation and its users intact.
+                if (!pool.buffer) pools_.erase(desc.destAccelerationStructureData);
                 ++failures_;
                 lastError_ = "DOTS vertex buffer allocation failed";
                 return nvapi::kError;
             }
+            if (pool.buffer) Retire(pool, true);
+            pool.bytes = capacity;
+            pool.buffer = std::move(replacement);
+            memory_.Allocate(capacity);
         }
+        pool.uses.Record(recording);
         buffer = pool.buffer;
     }
     std::vector<LssLayout> layouts;
@@ -502,6 +491,60 @@ void DotsBuilder::SetRebuildPolicy(uint32_t refits, uint32_t maxPrimitives, uint
     rebuildSpacingMs_ = spacingMs;
 }
 
+void DotsBuilder::Retire(Pool& pool, bool growth)
+{
+    // Allocate a slot before moving any live ownership. Never lose the old
+    // reference on a growth failure, including an allocation exception.
+    auto& item = retired_.emplace_back();
+    item.buffer = std::move(pool.buffer);
+    item.uses = std::move(pool.uses);
+    pool.uses = {};
+    item.bytes = pool.bytes;
+    memory_.Retire(pool.bytes, growth);
+}
+
+void DotsBuilder::Collect(uint64_t now)
+{
+    // One collector, on the backend worker. Never wait on a game recording.
+    std::vector<Retired> release;
+    {
+        std::unique_lock lock(lock_, std::try_to_lock);
+        if (!lock) return;
+        for (auto it = pools_.begin(); it != pools_.end();)
+        {
+            auto& pool = it->second;
+            pool.uses.Drain();
+            if (pool.buffer && IdleVertices(now, pool.lastUse))
+            {
+                Retire(pool, false);
+                it = pools_.erase(it);
+            }
+            else ++it;
+        }
+        release.reserve(retired_.size());
+        size_t keep = 0;
+        for (size_t i = 0; i < retired_.size(); ++i)
+        {
+            auto& item = retired_[i];
+            if (item.uses.Drain()) release.push_back(std::move(item));
+            else
+            {
+                if (keep != i) retired_[keep] = std::move(item);
+                ++keep;
+            }
+        }
+        retired_.resize(keep);
+    }
+    // COM destruction is outside both the builder and tracking locks. Bytes
+    // remain in retiring until the builder actually drops its reference.
+    for (auto& item : release) item.buffer.Reset();
+    if (!release.empty())
+    {
+        std::lock_guard lock(lock_);
+        for (const auto& item : release) memory_.Release(item.bytes);
+    }
+}
+
 BuilderStats DotsBuilder::Stats() const
 {
     BuilderStats s;
@@ -514,11 +557,16 @@ BuilderStats DotsBuilder::Stats() const
     s.failures = failures_;
     s.inactiveBuilds = inactiveBuilds_;
     s.skippedUpdates = skippedUpdates_;
-    s.evictions = evictions_;
     s.rebuilds = rebuilds_;
     std::lock_guard lock(lock_);
     s.poolBuffers = pools_.size();
-    for (const auto& [address, pool] : pools_) s.poolBytes += pool.bytes;
+    s.poolBytes = memory_.active;
+    s.retiredBytes = memory_.retiring;
+    s.retiredBuffers = retired_.size();
+    s.peakBytes = memory_.peak;
+    s.releases = memory_.released;
+    s.evictions = memory_.evictions;
+    s.growths = memory_.growths;
     return s;
 }
 

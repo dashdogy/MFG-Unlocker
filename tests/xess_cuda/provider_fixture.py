@@ -13,7 +13,9 @@ for mode in ('off','on'):
     (folder/'fixture.log').write_text(result.stdout,encoding='utf-8');print(result.stdout)
     assert result.returncode==0,f'{mode} provider fixture failed: {result.returncode}'
     outputs.append((folder/'frame-hashes.txt').read_bytes())
-    logs='\n'.join(path.read_text(encoding='utf-8-sig',errors='replace') for path in folder.glob('*.log'))
+    # V1.8 (mfgfolder.1): the product's log is in MFG-Unlocker beside the executable; the fixture's own beside it.
+    logs='\n'.join(path.read_text(encoding='utf-8-sig',errors='replace')
+        for path in [*folder.glob('*.log'),*(folder/'MFG-Unlocker').glob('*.log')])
     assert 'provider_prepare' in logs and '"ported":true' in logs,'real ported provider preparation was not logged'
     # provkey.1: the alternating-inputs feature kept its XeFG context while a slot's input copy followed the game.
     assert 'd3d12_provider_inputs' in logs and '"context_kept":true' in logs,'an input format change did not keep the XeFG context'

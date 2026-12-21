@@ -350,6 +350,15 @@ msgstr "挂接方式不可用"
 msgid "Waiting for DLSS"
 msgstr "等待 DLSS"
 
+msgid "Restart with other DLSS 5 add-ons disabled to give MFGUnlocker ownership of the provider."
+msgstr "禁用其他 DLSS 5 附加组件后重启游戏，以便由 MFGUnlocker 管理提供程序。"
+
+msgid "%s runs DLSS 5 in this game, so MFG Unlocker passes it through and these settings are locked. Turn DLSS 5 off in %s to use them."
+msgstr "%s 正在此游戏中运行 DLSS 5，因此 MFG Unlocker 将其直通，这些设置已锁定。请在 %s 中关闭 DLSS 5 以使用这些设置。"
+
+msgid "Left to %s"
+msgstr "交由 %s 处理"
+
 msgid "This game evaluates DLSS on a deferred DirectX 11 context. DLSS 5 needs the immediate context, so it leaves the frame as is."
 msgstr "此游戏在 DirectX 11 延迟上下文中运行 DLSS。DLSS 5 需要立即上下文，因此保持画面不变。"
 
@@ -488,15 +497,24 @@ msgstr "最多 %u 个预设。请删除一个后再保存。"
 msgid "The presets file could not be read or written."
 msgstr "无法读取或写入预设文件。"
 
+msgid "Added from other DLSS 5 mods: %s."
+msgstr "已从其他 DLSS 5 模组添加：%s。"
+
+msgid "No DLSS 5 settings from other mods were found beside the game."
+msgstr "在游戏目录中未找到其他模组的 DLSS 5 设置。"
+
+msgid "The DLSS 5 settings from other mods are already in Presets."
+msgstr "其他模组的 DLSS 5 设置已在预设中。"
+
 msgid "Some settings in this code need a newer MFG Unlocker and were left out."
 msgstr "此代码中的部分设置需要更新版本的 MFG Unlocker，已被忽略。"
 
 msgid ""
 "Saves the current DLSS 5 settings as a preset under this name; a preset with the same name is replaced.\n"
-"Presets are kept beside the game."
+"Presets are kept in the MFG-Unlocker folder beside the game."
 msgstr ""
 "将当前 DLSS 5 设置以此名称保存为预设；同名预设会被替换。\n"
-"预设保存在游戏目录中。"
+"预设保存在游戏目录下的 MFG-Unlocker 文件夹中。"
 
 msgid ""
 "Export copies the current settings to the clipboard as a code starting with DLSS5-, to share with other players.\n"
@@ -504,6 +522,13 @@ msgid ""
 msgstr ""
 "导出会将当前设置以 DLSS5- 开头的代码复制到剪贴板，便于与其他玩家分享。\n"
 "导入会应用粘贴的代码并将其保存为预设。输入框为空时，导入会读取剪贴板。"
+
+msgid ""
+"Adds the DLSS 5 settings other mods saved beside the game as presets: RenoDX DLSS and RenoDX DLSS5 (ReShade.ini) and OptiScaler builds with DLSS 5 (OptiScaler.ini).\n"
+"New settings are also added on their own when Presets first show. Settings with no match here keep their defaults."
+msgstr ""
+"将其他模组保存在游戏目录中的 DLSS 5 设置添加为预设：RenoDX DLSS 和 RenoDX DLSS5（ReShade.ini），以及带 DLSS 5 的 OptiScaler 版本（OptiScaler.ini）。\n"
+"首次显示预设时，新的设置也会自动添加。此处没有对应项的设置保持默认值。"
 
 msgid "Subtle"
 msgstr "柔和"
@@ -528,6 +553,9 @@ msgstr "导入"
 
 msgid "Export"
 msgstr "导出"
+
+msgid "From mods"
+msgstr "从其他模组"
 
 msgid "Paste a code"
 msgstr "粘贴代码"
@@ -742,9 +770,6 @@ msgstr "自动分辨率比例保持在 %.0f%%，即其画质下限。此处 DLSS
 
 msgid "Auto Resolution Scale runs at %.0f%% of up to %.0f%% to keep DLSS 5 within its budget, and rises again with headroom."
 msgstr "自动分辨率比例当前为 %.0f%%（最高 %.0f%%），以将 DLSS 5 控制在预算内；有余量时会再提高。"
-
-msgid "Restart with other DLSS 5 add-ons disabled to give MFGUnlocker ownership of the provider."
-msgstr "禁用其他 DLSS 5 附加组件后重启游戏，以便由 MFGUnlocker 管理提供程序。"
 
 msgid "The Present stage does not run with XeMFG standalone. Choose Auto or an upscaling stage."
 msgstr "独立 XeMFG 下“呈现”阶段不会运行。请选择“自动”或某个放大阶段。"
@@ -1068,6 +1093,9 @@ msgstr ""
 "限制 XeMFG 输出的帧率。\n"
 "XeLL 会据此调节游戏帧的节奏。"
 
+msgid "Caps the game's frame rate through Reflex."
+msgstr "通过 Reflex 限制游戏帧率。"
+
 msgid ""
 "Caps the game's frame rate through Reflex.\n"
 "Paused while Dynamic MFG is on; the saved limit is kept."
@@ -1153,8 +1181,8 @@ msgstr "就绪"
 msgid "waiting for game hair"
 msgstr "正在等待游戏毛发"
 
-msgid "Universal hair runs the game's own RTX 50 hair on this GPU. It is on by default; set Universal=0 under [RtxHair] in RTXMFG.RtxHair.ini beside the game to turn it off."
-msgstr "通用毛发会在此 GPU 上运行游戏自带的 RTX 50 毛发。默认开启；在游戏旁 RTXMFG.RtxHair.ini 的 [RtxHair] 下设置 Universal=0 即可关闭。"
+msgid "Universal hair runs the game's own RTX 50 hair on this GPU. It is on by default; set Universal=0 under [RtxHair] in RTXMFG.RtxHair.ini in the MFG-Unlocker folder beside the game to turn it off."
+msgstr "通用毛发会在此 GPU 上运行游戏自带的 RTX 50 毛发。默认开启；在游戏旁 MFG-Unlocker 文件夹中 RTXMFG.RtxHair.ini 的 [RtxHair] 下设置 Universal=0 即可关闭。"
 
 msgid "%s updates"
 msgstr "%s 次更新"
@@ -1225,6 +1253,18 @@ msgstr "请在游戏设置中开启 DLSS 或 XeSS 帧生成。"
 msgid "Game FG"
 msgstr "游戏帧生成"
 
+msgid "XeMFG in its place"
+msgstr "由 XeMFG 代替"
+
+msgid "Off in the game"
+msgstr "游戏中已关闭"
+
+msgid "None"
+msgstr "无"
+
+msgid "XeMFG runs on the scene feed"
+msgstr "XeMFG 使用场景馈送运行"
+
 msgid "GPU"
 msgstr "GPU"
 
@@ -1267,10 +1307,10 @@ msgid "This GPU is not an RTX 30 card; the game sees its real name."
 msgstr "此 GPU 不是 RTX 30 显卡；游戏识别到的是其真实型号。"
 
 msgid ""
-"Writes the MFG Unlocker log beside the game. Bug reports need it.\n"
+"Writes the MFG Unlocker log to the MFG-Unlocker folder beside the game. Bug reports need it.\n"
 "Turn it off to stop writing the log. Applies after a game restart."
 msgstr ""
-"将 MFG Unlocker 日志写入游戏目录。提交错误报告时需要它。\n"
+"将 MFG Unlocker 日志写入游戏目录下的 MFG-Unlocker 文件夹。提交错误报告时需要它。\n"
 "关闭后将不再写入日志。重启游戏后生效。"
 
 msgid "The log setting could not be saved."
@@ -1298,6 +1338,9 @@ msgstr ""
 "MFG Unlocker 自行运行 XeSS 多帧生成，无需 OptiScaler，输入来自游戏的 DLSS 帧生成，或其 DLSS、XeSS 或 FSR 3.1 超分辨率。它会取代游戏自身的帧生成。\n"
 "开启或关闭会立即生效：MFG Unlocker 会短暂调整游戏窗口大小，让游戏交出其交换链。如果游戏忽略此操作，将在游戏下次更改分辨率或窗口模式时生效，或在重启后生效。"
 
+msgid "Dynamic (unavailable)"
+msgstr "动态（不可用）"
+
 msgid "Dynamic"
 msgstr "动态"
 
@@ -1306,6 +1349,9 @@ msgstr "MFG 模式"
 
 msgid "Dynamic changes how many frames XeMFG generates every game frame, so its frame rate follows the target, up to the frames set. The target is not a limit."
 msgstr "“动态”会在每个游戏帧调整 XeMFG 生成的帧数，使其帧率接近目标，最多不超过所设帧数。目标不是帧率上限。"
+
+msgid "Off: no frame generation. Upscaling keeps running."
+msgstr "关闭：不进行帧生成。超分辨率继续运行。"
 
 msgid "Up to"
 msgstr "上限"
@@ -1348,6 +1394,18 @@ msgstr "将目标作为上限"
 
 msgid "Holds XeMFG's frame rate at the target with the FPS limit and uses the fewest frames that reach it, never 1X."
 msgstr "用帧率限制将 XeMFG 的帧率保持在目标，并使用达到目标的最少帧数，从不使用 1X。"
+
+msgid "Use XeMFG's swap chain"
+msgstr "使用 XeMFG 交换链"
+
+msgid "After a restart, XeMFG takes over presentation so Dynamic MFG and the FPS limit can work in DirectX 12 games with DLSS Frame Generation. Use borderless or windowed mode."
+msgstr "重启后，XeMFG 将接管画面呈现，让动态 MFG 和帧率限制在支持 DLSS 帧生成的 DirectX 12 游戏中生效。请使用无边框或窗口模式。"
+
+msgid "Restart needed"
+msgstr "需要重启"
+
+msgid "XeMFG on DirectX 12 interpolates the whole picture, including the HUD. This can smooth menus but may distort text."
+msgstr "在 DirectX 12 下，XeMFG 会对整个画面（包括界面）进行插帧。菜单可能更流畅，但文字可能变形。"
 
 msgid "The game's folder path is too long (260 characters or more) for XeMFG to search it."
 msgstr "游戏文件夹路径过长（不少于 260 个字符），XeMFG 无法在其中查找。"
@@ -1421,6 +1479,9 @@ msgstr "XeMFG 无法启动：%s"
 msgid "Turn on DLSS frame generation in the game's settings. XeMFG replaces it."
 msgstr "请在游戏设置中开启 DLSS 帧生成，XeMFG 会取代它。"
 
+msgid "Dynamic MFG does not apply while XeMFG runs in the scene feed's DLSS frame generation. The frame count above is used."
+msgstr "XeMFG 在场景馈送的 DLSS 帧生成中运行时，动态 MFG 不适用，将使用上方的帧数。"
+
 msgid "Dynamic MFG does not apply while XeMFG runs as the game's DLSS frame generation. The frame count above is used."
 msgstr "XeMFG 作为游戏的 DLSS 帧生成运行时，动态 MFG 不适用，将使用上方的帧数。"
 
@@ -1432,6 +1493,15 @@ msgstr "游戏的运动矢量为显示分辨率，XeMFG 暂时无法使用。"
 
 msgid "Waiting for the game's DLSS, XeSS or FSR 3.1 upscaling, or its DLSS frame generation."
 msgstr "正在等待游戏的 DLSS、XeSS 或 FSR 3.1 超分辨率，或其 DLSS 帧生成。"
+
+msgid "No generated frames"
+msgstr "没有生成帧"
+
+msgid "Waiting"
+msgstr "等待中"
+
+msgid "Not verified"
+msgstr "未验证"
 
 msgid "Dynamic, %ux"
 msgstr "动态，%ux"
@@ -1445,14 +1515,14 @@ msgstr "正在启动"
 msgid "Waiting for a resize"
 msgstr "等待调整大小"
 
-msgid "Waiting"
-msgstr "等待中"
-
-msgid "Restart needed"
-msgstr "需要重启"
-
 msgid "Inputs"
 msgstr "输入"
+
+msgid "Scene feed"
+msgstr "场景馈送"
+
+msgid "through Streamline DLSS-G"
+msgstr "通过 Streamline DLSS-G"
 
 msgid ""
 "Shows the real and XeMFG frame rates in the top-left corner\n"
@@ -1476,6 +1546,12 @@ msgstr "XeMFG 会在游戏读取你的输入之后，把游戏挡在 Present 中
 msgid "The low-latency pacing setting could not be saved."
 msgstr "无法保存低延迟节奏设置。"
 
+msgid "Not used"
+msgstr "未使用"
+
+msgid "Streamline paces XeMFG's frames"
+msgstr "XeMFG 的帧由 Streamline 调节节奏"
+
 msgid "for XeMFG's frames"
 msgstr "XeMFG 的帧"
 
@@ -1494,14 +1570,344 @@ msgstr "提前 %.1f 毫秒"
 msgid "of %.1f ms the game waited in Present"
 msgstr "游戏在 Present 中等待的 %.1f 毫秒中"
 
+msgid "pick the resolution in the game's options"
+msgstr "请在游戏选项中选择分辨率"
+
+msgid "pick the %s quality in the game's options"
+msgstr "请在游戏选项中选择 %s 质量"
+
+msgid "DLSS quality"
+msgstr "DLSS 质量"
+
+msgid "Set in the game"
+msgstr "在游戏中设置"
+
+msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
+msgstr "DLSS 接收游戏交给其自身超分辨率工具的画面，因此 DLSS 放大所依据的分辨率由游戏决定：请在游戏的图形选项中选择其质量（质量、平衡、性能）。游戏的超分辨率工具关闭后，此设置会恢复。"
+
+msgid "Game's resolution"
+msgstr "游戏自身分辨率"
+
+msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
+msgstr "DLSS 放大所用的分辨率，适用于自身没有 DLSS 设置的游戏。通过 DirectX 11 路径全屏运行的 Unity 游戏由本模组直接设置为该分辨率，移除模组后游戏仍会保留：选择 DLAA 可恢复到窗口尺寸。其他游戏自行选择分辨率：请在游戏选项中设置此处显示的分辨率。“游戏自身分辨率”不改变游戏。全屏运行且分辨率低于显示器的 DirectX 12 游戏会被放大到显示器的分辨率。"
+
+msgid "Set the game's resolution to %s"
+msgstr "请将游戏分辨率设为 %s"
+
+msgid "this game picks its own resolution"
+msgstr "此游戏自行选择分辨率"
+
+msgid "Set the game's screen percentage to %s"
+msgstr "请将游戏的屏幕百分比设为 %s"
+
+msgid "Unreal Engine: r.ScreenPercentage in its Engine.ini, with r.TemporalAA.Upsampling=1"
+msgstr "Unreal Engine：在其 Engine.ini 中设置 r.ScreenPercentage，并设 r.TemporalAA.Upsampling=1"
+
+msgid "Applied"
+msgstr "已应用"
+
+msgid "Asking the game for %s"
+msgstr "正在请求游戏使用 %s"
+
+msgid "The game kept its resolution"
+msgstr "游戏保留了自己的分辨率"
+
+msgid "set the game to full screen first"
+msgstr "请先将游戏设为全屏"
+
+msgid "DLAA only in DirectX 12 games"
+msgstr "DirectX 12 游戏仅支持 DLAA"
+
+msgid "Needs DLSS"
+msgstr "需要 DLSS"
+
+msgid "Sharp"
+msgstr "锐利"
+
+msgid "Texture mip bias"
+msgstr "纹理 Mip 偏移"
+
+msgid "Sharpens textures while DLSS upscales, so they keep the detail they have at the output size. Auto matches the output size. Sharp goes one mip level further, as NVIDIA's DLSS guide suggests, and can shimmer on fine patterns. Not used at DLAA, or in games that set their own (Unreal Engine games, and games whose own upscaler DLSS replaces)."
+msgstr "在 DLSS 放大时让纹理更清晰，保持其在输出分辨率下应有的细节。自动与输出分辨率一致。锐利按 NVIDIA DLSS 指南的建议再提高一级 Mip，细密图案上可能闪烁。在 DLAA 下，以及自行设置偏移的游戏（虚幻引擎游戏，以及由 DLSS 取代其自带超分辨率的游戏）中不使用。"
+
+msgid "Runs DLSS on the frame the game finished: DLAA at the game's own size, or upscaling when a DirectX 11 game is set to a lower resolution than its window. It needs the game's depth and proven motion vectors; in a game that draws none, it runs on the camera's motion worked out from the picture, and things that move on their own may smear. Turn the game's own anti-aliasing off for the sharpest picture."
+msgstr "在游戏完成的帧上运行 DLSS：在游戏自身分辨率下为 DLAA；当 DirectX 11 游戏设置的分辨率低于其窗口时为超分辨率。需要游戏的深度和已证实的运动矢量；对于不绘制运动矢量的游戏，则使用从画面推算出的摄像机运动，自行移动的物体可能出现拖影。关闭游戏自带的抗锯齿可获得最清晰的画面。"
+
+msgid "Sub-pixel jitter"
+msgstr "亚像素抖动"
+
+msgid "Moves the game's view by a fraction of a pixel each frame while DLSS runs, so DLSS can resolve fine detail. Turn it off if the picture shakes."
+msgstr "在 DLSS 运行时，每帧将游戏画面偏移不到一个像素，使 DLSS 能还原精细细节。如果画面抖动，请将其关闭。"
+
+msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
+msgstr "DirectX 12：在 DLSS 开始放大之前游戏已设置好的纹理会保留自己的 Mip 偏移，直到游戏重新设置它们，例如读取存档后。"
+
+msgid "DLSS and DLAA need sl.dlss.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder as well. Add them and restart the game."
+msgstr "DLSS 和 DLAA 还需要将 sl.dlss.dll 和 nvngx_dlss.dll 放入 RTXMFG-Streamline 文件夹。添加后请重启游戏。"
+
+msgid "NVIDIA's driver is downloading the files DLSS needs. Restart the game in a minute or two."
+msgstr "NVIDIA 驱动正在下载 DLSS 所需的文件。请在一两分钟后重启游戏。"
+
+msgid "NVIDIA's driver downloaded the files DLSS needs. Restart the game to use them."
+msgstr "NVIDIA 驱动已下载 DLSS 所需的文件。请重启游戏以使用这些文件。"
+
+msgid "DLSS uses files that NVIDIA's driver downloads, and this PC could not get them. Update the NVIDIA driver, check the internet connection, then restart the game."
+msgstr "DLSS 使用 NVIDIA 驱动下载的文件，但这台电脑未能获取这些文件。请更新 NVIDIA 驱动并检查网络连接，然后重启游戏。"
+
+msgid "works with DLSS Frame Generation only"
+msgstr "仅在使用 DLSS Frame Generation 时可用"
+
+msgid "on the camera's motion"
+msgstr "基于摄像机运动"
+
+msgid "Upscaling"
+msgstr "超分辨率"
+
+msgid "Waiting for the game's depth"
+msgstr "正在等待游戏的深度"
+
+msgid "Waiting for proven motion vectors"
+msgstr "正在等待已证实的运动矢量"
+
+msgid "Fixed"
+msgstr "固定"
+
+msgid "the game's samplers could not be reached"
+msgstr "无法访问游戏的采样器"
+
+msgid "Set by the game"
+msgstr "由游戏设置"
+
+msgid "only while DLSS upscales"
+msgstr "仅在 DLSS 放大时"
+
+msgid "the game draws frames ahead"
+msgstr "游戏会提前绘制帧"
+
+msgid "Engine"
+msgstr "引擎"
+
+msgid "tested with scene feed"
+msgstr "已用场景馈送测试"
+
+msgid "new to scene feed: please send your log"
+msgstr "场景馈送尚未测试此引擎：请发送你的日志"
+
+msgid "DirectX 11 on DirectX 12"
+msgstr "DirectX 11 运行于 DirectX 12"
+
+msgid "DirectX 11 game on a DirectX 12 presentation chain"
+msgstr "DirectX 11 游戏运行在 DirectX 12 呈现链上"
+
+msgid "Waiting for a frame generator"
+msgstr "正在等待帧生成器"
+
+msgid "Feeding DLSS Frame Generation"
+msgstr "正在向 DLSS Frame Generation 提供数据"
+
+msgid "Feeding XeMFG"
+msgstr "正在向 XeMFG 提供数据"
+
+msgid "Depth"
+msgstr "深度"
+
+msgid "Found"
+msgstr "已找到"
+
+msgid "reversed"
+msgstr "反向"
+
+msgid "Not found"
+msgstr "未找到"
+
+msgid "generation runs on the picture alone"
+msgstr "帧生成仅依据画面运行"
+
+msgid "Motion vectors"
+msgstr "运动矢量"
+
+msgid "generation runs without scene motion"
+msgstr "帧生成在没有场景运动的情况下运行"
+
+msgid "camera motion only"
+msgstr "仅摄像机运动"
+
+msgid "Proven"
+msgstr "已证实"
+
+msgid "Rejected"
+msgstr "未通过"
+
+msgid "frame pairs compared: %u"
+msgstr "已比较的帧对：%u"
+
+msgid "Learning"
+msgstr "学习中"
+
+msgid "From the picture"
+msgstr "来自画面"
+
+msgid "Zero vectors"
+msgstr "零矢量"
+
+msgid "%s, DLSS in its place"
+msgstr "%s，由 DLSS 代替"
+
+msgid "The game's own"
+msgstr "游戏自身的"
+
+msgid "Game frame generation"
+msgstr "游戏帧生成"
+
+msgid "DLSS Frame Generation in its place"
+msgstr "由 DLSS Frame Generation 代替"
+
+msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
+msgstr "NVIDIA 驱动正在下载 DLSS Frame Generation 所需的文件。请在一两分钟后重启游戏。"
+
+msgid "NVIDIA's driver downloaded the files DLSS Frame Generation needs. Restart the game to use them."
+msgstr "NVIDIA 驱动已下载 DLSS Frame Generation 所需的文件。请重启游戏以使用这些文件。"
+
+msgid "DLSS Frame Generation uses files that NVIDIA's driver downloads, and this PC does not have them yet. Play any game with DLSS Frame Generation once, then restart this game."
+msgstr "DLSS Frame Generation 使用 NVIDIA 驱动下载的文件，而这台电脑上还没有这些文件。请先运行任意一款支持 DLSS Frame Generation 的游戏一次，然后重启本游戏。"
+
+msgid "The RTXMFG-Streamline folder that comes with MFG Unlocker is missing. Put it back beside MFG Unlocker and restart the game."
+msgstr "MFG Unlocker 自带的 RTXMFG-Streamline 文件夹不见了。请把它放回 MFG Unlocker 旁边，然后重启游戏。"
+
+msgid "Or turn on XeMFG standalone."
+msgstr "或者开启“独立 XeMFG”。"
+
+msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game. Or turn on XeMFG standalone."
+msgstr "场景馈送需要一个帧生成器。如需使用 DLSS Frame Generation，请将 Streamline 文件放入 MFG Unlocker 旁边的 RTXMFG-Streamline 文件夹，然后重启游戏。或者开启“独立 XeMFG”。"
+
+msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game."
+msgstr "场景馈送需要一个帧生成器。如需使用 DLSS Frame Generation，请将 Streamline 文件放入 MFG Unlocker 旁边的 RTXMFG-Streamline 文件夹，然后重启游戏。"
+
+msgid "Save report to the log"
+msgstr "将报告保存到日志"
+
+msgid "Saved. Attach the RTXMFG log to your report."
+msgstr "已保存。请将 RTXMFG 日志附在你的报告中。"
+
+msgid "Vector check"
+msgstr "矢量校验"
+
+msgid "All four"
+msgstr "全部四项"
+
+msgid "Layer view"
+msgstr "图层视图"
+
+msgid "Draws what frame generation is given over the game: the scene's depth, its motion vectors, or a check of the vectors against how the picture moved. Use it to find why generated frames smear, ghost or tear, and include a screenshot of it in a report. Turn it off to play."
+msgstr "在游戏画面上绘制帧生成所获得的内容：场景深度、运动矢量，或依据画面的实际运动对矢量进行的检查。可用于查找生成帧出现拖影、重影或撕裂的原因，并在报告中附上其截图。游戏时请关闭。"
+
+msgid "Opacity"
+msgstr "不透明度"
+
+msgid "The layer view cannot be drawn here: %s"
+msgstr "无法在此绘制图层视图：%s"
+
+msgid "Red is near, then yellow, green and blue, violet is far away. Black is the sky or nothing drawn. Grey stripes: no depth was found."
+msgstr "红色表示近处，依次为黄色、绿色和蓝色，紫色表示远处。黑色为天空或未绘制的内容。灰色条纹：未找到深度。"
+
+msgid "The colour is the way things move (red right, cyan left, yellow-green up, violet down) and its brightness how fast; black is still. Each needle runs from where a point is now (the dot) back to where it was a frame before."
+msgstr "颜色表示运动方向（红色向右、青色向左、黄绿色向上、紫色向下），亮度表示速度；黑色表示静止。每根指针从某点当前的位置（圆点）指向它在上一帧所在的位置。"
+
+msgid "Green: the motion vectors explain how the picture moved. Red: the picture moved differently from the vectors. Grey: nothing changed. The game's interface shows red where the scene moves under it."
+msgstr "绿色：运动矢量解释了画面的运动。红色：画面的运动与矢量不符。灰色：没有变化。场景在游戏界面下方运动时，界面会显示为红色。"
+
+msgid "Top left the picture, top right the depth, bottom left the motion vectors, bottom right the vector check."
+msgstr "左上为画面，右上为深度，左下为运动矢量，右下为矢量校验。"
+
+msgid "XeMFG generates the view with the rest of the frame, so it moves between real frames."
+msgstr "XeMFG 会将该视图与帧的其余部分一起生成，因此它会在真实帧之间移动。"
+
+msgid "Upscaler"
+msgstr "超分辨率工具"
+
+msgid "Runs OptiScaler's upscaler (FSR or XeSS) on the frame the game finished, at the quality picked below. It needs the game's depth and motion vectors; in a game that draws none, it runs on the camera's motion worked out from the picture. Turn the game's own anti-aliasing off for the sharpest picture."
+msgstr "在游戏完成的帧上以下方所选质量运行 OptiScaler 的超分辨率工具（FSR 或 XeSS）。需要游戏的深度和运动矢量；对于不绘制运动矢量的游戏，则使用从画面推算出的摄像机运动。关闭游戏自带的抗锯齿可获得最清晰的画面。"
+
+msgid "Upscaling quality"
+msgstr "超分辨率质量"
+
+msgid "Auto follows OptiScaler's ratio. Fixed modes request a render size. Some games keep it after exit. Pick DLAA to restore native size."
+msgstr "自动模式沿用 OptiScaler 的缩放比例。固定模式会请求指定的渲染分辨率。有些游戏退出后仍会保留该设置。选择 DLAA 可恢复原生分辨率。"
+
+msgid "Upscaling only (restart required)"
+msgstr "仅超分辨率（需要重启）"
+
+msgid "For games without upscaling inputs. Set FG Input and FG Output to None, then restart. Choose the upscaler in OptiScaler."
+msgstr "适用于没有超分辨率输入的游戏。将 FG Input 和 FG Output 设为 None，然后重启。在 OptiScaler 中选择超分辨率工具。"
+
+msgid "Restart the game to apply this change."
+msgstr "重启游戏以应用此更改。"
+
+msgid "The selected Plugin FG input takes priority."
+msgstr "已选择的 Plugin FG 输入优先。"
+
+msgid "The selection could not be applied or saved."
+msgstr "无法应用或保存所选项。"
+
+msgid "Select Plugin (MFGUnlocker) for frame generation or enable Upscaling only and restart."
+msgstr "请为帧生成选择 Plugin (MFGUnlocker)，或启用“仅超分辨率”并重启。"
+
+msgid "For upscaling without frame generation, enable Upscaling only and restart."
+msgstr "如需不带帧生成的超分辨率，请启用“仅超分辨率”并重启。"
+
+msgid "Set FG Input and FG Output to None in OptiScaler, then restart the game."
+msgstr "在 OptiScaler 中将 FG Input 和 FG Output 设为 None，然后重启游戏。"
+
+msgid "OptiScaler's NGX input is unavailable or already in use."
+msgstr "OptiScaler 的 NGX 输入不可用或已被占用。"
+
+msgid "Upscaling only is enabled. Waiting for a supported game swap chain."
+msgstr "“仅超分辨率”已启用。正在等待受支持的游戏交换链。"
+
+msgid "Feeding OptiScaler's frame generation"
+msgstr "正在向 OptiScaler 的帧生成提供数据"
+
+msgid "Using OptiScaler's NGX input. Select the upscaler in the Upscaling tab."
+msgstr "正在使用 OptiScaler 的 NGX 输入。请在 Upscaling 选项卡中选择超分辨率工具。"
+
+msgid "OptiScaler's FG output is none: frames are presented without frame generation."
+msgstr "OptiScaler 的 FG 输出为无：画面在不生成帧的情况下呈现。"
+
+msgid "This game has its own upscaler inputs. For its frame generation, set FG Input in OptiScaler to the game's own (such as DLSSG via Streamline or XeFG). Plugin is for games without them."
+msgstr "此游戏有自己的超分辨率输入。要使用其帧生成，请在 OptiScaler 中将 FG Input 设为游戏自身的输入（例如 DLSSG via Streamline 或 XeFG）。Plugin 适用于没有这些输入的游戏。"
+
+msgid "the game's own upscaler runs through OptiScaler"
+msgstr "游戏自身的超分辨率工具通过 OptiScaler 运行"
+
+msgid "Native size"
+msgstr "原生分辨率"
+
+msgid "The window's size is presented; DLSS upscales the game's smaller frame to it."
+msgstr "按窗口尺寸呈现；DLSS 将游戏较小的画面放大到该尺寸。"
+
+msgid "Field of view"
+msgstr "视野"
+
+msgid "This OptiScaler build lacks this control. Use the OptiScaler.dll from the MFG Unlocker download."
+msgstr "此 OptiScaler 版本没有此设置。请使用 MFG Unlocker 下载包中的 OptiScaler.dll。"
+
+msgid "Auto runs at native size here: OptiScaler's ratio is 1.0. Pick a quality to upscale."
+msgstr "此处自动模式以原生分辨率运行：OptiScaler 的缩放比例为 1.0。选择一个质量档位即可进行超分辨率。"
+
+msgid "Frame generation"
+msgstr "帧生成"
+
+msgid "DLSS Super Resolution"
+msgstr "DLSS 超分辨率"
+
+msgid "Game and GPU"
+msgstr "游戏与 GPU"
+
 msgid "MFG Unlocker multi-frame port"
 msgstr "MFG Unlocker 多帧移植模型"
 
 msgid "Intel 2x model"
 msgstr "Intel 2x 模型"
-
-msgid "Frame generation"
-msgstr "帧生成"
 
 msgid "XeSS frame generation support is unavailable in this build."
 msgstr "此版本不支持 XeSS 帧生成。"
@@ -1518,6 +1924,9 @@ msgstr "DLSS 多帧生成需要 NVIDIA RTX GPU。"
 msgid "DLSS multi-frame generation is unavailable on this GPU."
 msgstr "此 GPU 不支持 DLSS 多帧生成。"
 
+msgid "DLSS Ray Reconstruction"
+msgstr "DLSS 光线重建"
+
 msgid "Latency and display"
 msgstr "延迟与显示"
 
@@ -1530,20 +1939,14 @@ msgstr "“关闭”会在不开启垂直同步的情况下输出游戏画面。
 msgid "The V-Sync setting could not be saved."
 msgstr "无法保存垂直同步设置。"
 
-msgid "DLSS Ray Reconstruction"
-msgstr "DLSS 光线重建"
+msgid "Frame rate and latency"
+msgstr "帧率与延迟"
 
-msgid "DLSS Super Resolution"
-msgstr "DLSS 超分辨率"
+msgid "XeFG"
+msgstr "XeFG"
 
 msgid "%u generated frames capacity"
 msgstr "可容纳 %u 个生成帧"
-
-msgid "Applied"
-msgstr "已应用"
-
-msgid "Not verified"
-msgstr "未验证"
 
 msgid "Model"
 msgstr "模型"
@@ -1569,8 +1972,8 @@ msgstr "XeSS 诊断"
 msgid "DLSS presets"
 msgstr "DLSS 预设"
 
-msgid "Frame generation is set in OptiScaler's menu. This menu offers the DLSS presets and DLSS 5."
-msgstr "帧生成请在 OptiScaler 菜单中设置。此菜单提供 DLSS 预设和 DLSS 5。"
+msgid "Frame generation is set in OptiScaler's menu."
+msgstr "帧生成请在 OptiScaler 菜单中设置。"
 
 msgid "DLSS 5"
 msgstr "DLSS 5"
@@ -1580,9 +1983,6 @@ msgstr "角色遮罩"
 
 msgid "Present does not run from OptiScaler's menu. Choose Auto, Before upscaling or After upscaling."
 msgstr "“呈现”无法在 OptiScaler 菜单中使用。请选择“自动”、“放大前”或“放大后”。"
-
-msgid "XeFG"
-msgstr "XeFG"
 
 msgid "CUDA port"
 msgstr "CUDA 移植"
@@ -1595,9 +1995,6 @@ msgstr "XMX 移植"
 
 msgid "on the shader cores"
 msgstr "在着色器核心上运行"
-
-msgid "No generated frames"
-msgstr "没有生成帧"
 
 msgid "the provider is failing; see the RTXMFG log"
 msgstr "提供程序运行失败，详见 RTXMFG 日志"
@@ -1765,8 +2162,23 @@ msgstr ""
 "“跟随游戏”使用游戏自身的帧生成设置。\n"
 "“动态”会自动调整帧生成倍率，使帧率接近目标帧率；不会硬性限制帧率。"
 
+msgid "The most frames Dynamic may generate, like the NVIDIA app's Dynamic MFG limit on RTX 50. Changes apply at once."
+msgstr "“动态”最多可生成的帧数，相当于 NVIDIA App 在 RTX 50 上的动态多帧生成上限。更改立即生效。"
+
+msgid "DLSS-G did not load its plug-in during device setup. Frame generation is off for this session."
+msgstr "初始化设备时未加载 DLSS-G 插件。本次运行已关闭帧生成。"
+
+msgid "DLSS-G buffer capacity could not be verified. Frame generation is off for this session."
+msgstr "无法验证 DLSS-G 缓冲区容量。本次运行已关闭帧生成。"
+
+msgid "No DLSS-G provider was ready at startup. Frame generation is off for this session."
+msgstr "启动时没有就绪的 DLSS-G 提供程序。本次运行已关闭帧生成。"
+
 msgid "DLSS frame generation could not start on this GPU, so it stays off for this session. Restart the game to try again."
 msgstr "DLSS 帧生成无法在此 GPU 上启动，本次运行将保持关闭。请重启游戏后重试。"
+
+msgid "The active DLSS-G provider lacks verified multi-frame support. Frame generation is limited to 2x."
+msgstr "当前 DLSS-G 提供程序的多帧生成支持未经验证。帧生成倍率限制为 2x。"
 
 msgid "Frame generation stays under the game's control. This wrapper has no verified MFG override support."
 msgstr "帧生成仍由游戏控制。此封装器没有经过验证的 MFG 覆盖支持。"
@@ -1792,11 +2204,20 @@ msgstr "动态选项已保存；正在等待运行时支持。"
 msgid "Saved MFG request: %dx (unavailable in this session)"
 msgstr "已保存的 MFG 设置：%dx（本次运行不可用）"
 
+msgid "The new Dynamic limit could not be applied while the game runs. Restart the game to apply it; until then Dynamic stays up to %ux."
+msgstr "新的动态上限无法在游戏运行时应用。请重启游戏以应用；在此之前，动态仍最高 %ux。"
+
 msgid "Request accepted, but the configuration was not saved."
 msgstr "请求已接受，但未能保存到配置文件。"
 
-msgid "The selection could not be applied or saved."
-msgstr "无法应用或保存所选项。"
+msgid "%.1f real, %.1f DLSS"
+msgstr "真实 %.1f，DLSS %.1f"
+
+msgid "%.1f real, DLSS unavailable"
+msgstr "真实 %.1f，DLSS 不可用"
+
+msgid "DLSS FG off"
+msgstr "DLSS 帧生成已关闭"
 
 msgid "game intent: unknown"
 msgstr "游戏设置：未知"
@@ -1812,6 +2233,9 @@ msgstr "帧生成状态"
 
 msgid "Requested"
 msgstr "已请求"
+
+msgid "up to %ux"
+msgstr "最高 %ux"
 
 msgid "NVIDIA list unavailable"
 msgstr "NVIDIA 列表不可用"
@@ -1859,15 +2283,6 @@ msgstr "已应用：显示器刷新率"
 msgid "applied: %.2f FPS"
 msgstr "已应用：%.2f FPS"
 
-msgid "%.1f real, %.1f DLSS"
-msgstr "真实 %.1f，DLSS %.1f"
-
-msgid "%.1f real, DLSS unavailable"
-msgstr "真实 %.1f，DLSS 不可用"
-
-msgid "DLSS FG off"
-msgstr "DLSS 帧生成已关闭"
-
 msgid "Latency unavailable"
 msgstr "延迟不可用"
 
@@ -1897,9 +2312,6 @@ msgstr "真实 %.0f | DLSS %.0f"
 
 msgid "Real %.0f | DLSS --"
 msgstr "真实 %.0f | DLSS --"
-
-msgid "Dynamic (unavailable)"
-msgstr "动态（不可用）"
 
 msgid "Dynamic (checking...)"
 msgstr "动态（检查中…）"
