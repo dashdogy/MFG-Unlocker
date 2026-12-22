@@ -18,6 +18,25 @@ that works in your game. Fully close the game before changing any files.
   OptiScaler's menu, or its menu shows beside OptiScaler's only in some cases;
   see [OptiScaler](optiscaler.md#menus).
 
+## The menu keeps waiting for frame generation
+
+**Waiting for the game to request frame generation** means MFG Unlocker has
+found the game's DLSS Frame Generation, but the game has not turned it on yet.
+MFG Unlocker changes the multiplier only once the game asks for frame
+generation.
+
+- Turn on **DLSS Frame Generation** in the game's graphics settings. Some games
+  also need DLSS Super Resolution or DLAA turned on first.
+- Load into the game itself: some games start frame generation only outside
+  their menus.
+- If the game's option is missing or greyed out with MFG Unlocker but present
+  without it, report it with the log and status files.
+
+**Waiting for an active DLSS-G pipeline** means the game's DLSS Frame
+Generation has not started in a way MFG Unlocker can control yet. Check the
+filename in [Game compatibility](compatibility.md#games), restart the game, and
+send the log if it stays.
+
 ## A game without DLSS shows no frame generation
 
 - On an RTX card, check that the `RTXMFG-Streamline` folder itself, not the
