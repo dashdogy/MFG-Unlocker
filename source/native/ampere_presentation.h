@@ -48,6 +48,22 @@ struct Present
     uint64_t generation{}, serial{}, submission{};
 };
 enum class Outcome { Success, Occluded, Failure, Other };
+// Whether the current feature has the one presenter its outputs are ordered against, or why not.
+enum class Binding { NoFeature, FgOff, Overflow, NoPresenter, OtherDevice, Ambiguous, Matched };
+inline const char* BindingName(Binding value) noexcept
+{
+    switch (value)
+    {
+    case Binding::NoFeature: return "no-feature";
+    case Binding::FgOff: return "fg-off";
+    case Binding::Overflow: return "too-many-presenters";
+    case Binding::NoPresenter: return "no-presenter";
+    case Binding::OtherDevice: return "other-device";
+    case Binding::Ambiguous: return "ambiguous";
+    case Binding::Matched: return "matched";
+    }
+    return "-";
+}
 struct StateQuery
 {
     uint64_t generation{}, submission{}, forwarded{}, successes{};
@@ -67,6 +83,7 @@ class Presentation
     uint64_t generation{}, serial{}, configuring{}, activePresent{}, statsTicket{}, completedAt{};
     uint32_t configs{}, presents{};
     bool metered{}, awaiting{}, ordered{}, enabled{true}, overflow{};
+    Binding binding = Binding::NoFeature;
 
     void Rebind() noexcept
     {
@@ -77,15 +94,23 @@ class Presentation
         completedAt = 0;
         metered = awaiting = ordered = false;
         data = {};
-        if (overflow || !enabled || !feature.Valid()) return;
+        binding = overflow ? Binding::Overflow : !enabled ? Binding::FgOff
+            : !feature.Valid() ? Binding::NoFeature : Binding::NoPresenter;
+        if (binding != Binding::NoPresenter) return;
         for (const auto& entry : sessions)
         {
-            if (!entry.chain || entry.device != feature.device || entry.luid != feature.luid) continue;
+            if (!entry.chain) continue;
+            if (entry.device != feature.device || entry.luid != feature.luid)
+            {
+                binding = Binding::OtherDevice;
+                continue;
+            }
             // Without a unique presenter there is no supported attribution.
-            if (owner.chain) { owner = {}; return; }
+            if (owner.chain) { owner = {}; binding = Binding::Ambiguous; return; }
             owner = entry;
         }
         if (!owner.chain) return;
+        binding = Binding::Matched;
         data.generation = ++generation;
         data.chain = owner.chain;
         data.lifetime = feature.lifetime;
@@ -283,6 +308,11 @@ public:
     {
         std::lock_guard lock(mutex);
         return data;
+    }
+    Binding Bound() noexcept
+    {
+        std::lock_guard lock(mutex);
+        return binding;
     }
 };
 inline Presentation gPresentation;

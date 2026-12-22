@@ -12,6 +12,11 @@ void ArmDeferredFactoryImports(const wchar_t* boundary) noexcept;
 // slots: Elden Ring). Such a game's D3D12CreateDevice is typically an ordinal import that no device gateway sees, so
 // the menu factory's adapters arm the adapter-parent route instead (adapter_parent::ObserveEnumerated).
 bool DeferredFactoryRouteArmed() noexcept;
+// earlyparent.1: whether an adapter the menu's factory gives the executable arms the adapter-parent route before any
+// device exists. God of War (2018) takes its swap chain's factory from the enumerated adapter's GetParent and only then
+// calls D3D11CreateDevice, where the route was armed until now. Only in an executable that links D3D11 and neither D3D12
+// nor Vulkan, delay imports included, without a Streamline of its own and without OptiScaler.
+bool EarlyD3D11ParentRoute() noexcept;
 // The existing backend boundary rechecks application imports, and scopes the
 // interposer factory relays to a verified renderer DLL that called slInit.
 void BeforeStreamlineInit(const void* caller) noexcept;

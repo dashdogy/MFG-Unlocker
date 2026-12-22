@@ -161,6 +161,19 @@ void Parameters(){
  CHECK(std::size(kScalarKeys)+std::size(kResourceKeys)<=Block::kEntries);
 }
 
+// dlss11preset.1: a preset switched live evaluates its own feature in the game's place; without one, the game's.
+const NVSDK_NGX_Handle* gEvaluated=nullptr;
+NVSDK_NGX_Result NVSDK_CONV FakeEvaluate11(ID3D11DeviceContext*,const NVSDK_NGX_Handle* handle,const NVSDK_NGX_Parameter*,
+ PFN_NVSDK_NGX_ProgressCallback){gEvaluated=handle;return NVSDK_NGX_Result_Success;}
+void TargetHandle(){
+ const auto* const game=reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t(0x1000));
+ const auto* const ours=reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t(0x2000));
+ dlss5::d3d11::Api api{};api.evaluate=&FakeEvaluate11;
+ CHECK(dlss5::d3d11::Evaluate(api,nullptr,game,nullptr,nullptr)==NVSDK_NGX_Result_Success&&gEvaluated==game);
+ api.target=ours;
+ CHECK(dlss5::d3d11::Evaluate(api,nullptr,game,nullptr,nullptr)==NVSDK_NGX_Result_Success&&gEvaluated==ours);
+}
+
 void OutOfDate(){
  CHECK(kD3D11Route>=8&&kD3D11Route!=kOptiScalerRoute);
  // Native NGX's outdated-driver result never leads the bridge to the direct provider.
@@ -283,7 +296,7 @@ void Depth(){
 int main(int argc,char** argv){
  const std::string mode=argc>1?argv[1]:"";
  if(mode=="formats")Formats();
- else if(mode=="parameters")Parameters();
+ else if(mode=="parameters"){Parameters();TargetHandle();}
  else if(mode=="out-of-date")OutOfDate();
  else if(mode=="depth")Depth();
  else{std::fprintf(stderr,"usage: Dlss5D3D11Tests formats|parameters|out-of-date|depth\n");return 2;}

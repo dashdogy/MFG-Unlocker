@@ -1584,11 +1584,8 @@ msgstr "Задається в грі"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS бере кадр, який гра передає власному апскейлеру, тож роздільну здатність, з якої DLSS збільшує зображення, визначає гра: виберіть її якість (Якість, Збалансований, Продуктивність) у графічних налаштуваннях гри. Цей параметр повернеться, коли апскейлер гри вимкнено."
 
-msgid "Game's resolution"
-msgstr "Роздільна здатність гри"
-
-msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
-msgstr "Роздільна здатність, з якої DLSS масштабує зображення, для гри без власного налаштування DLSS. Гру на Unity в повноекранному режимі на маршруті DirectX 11 мод налаштовує сам, і вона зберігає це налаштування після видалення мода: оберіть DLAA, щоб повернутися до розміру вікна. Інші ігри обирають роздільну здатність самі: встановіть показану тут у налаштуваннях гри. «Роздільна здатність гри» залишає гру як є. Гра DirectX 12 у повноекранному режимі з роздільною здатністю, нижчою за роздільну здатність дисплея, масштабується до роздільної здатності дисплея."
+msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
+msgstr "Роздільна здатність, з якої DLSS масштабує зображення, для гри без власного налаштування DLSS. Гру на Unity в повноекранному режимі на маршруті DirectX 11 мод налаштовує сам, і вона зберігає це налаштування після видалення мода: оберіть DLAA, щоб повернутися до розміру вікна. Інші ігри обирають роздільну здатність самі: встановіть показану тут у налаштуваннях гри. Гра DirectX 12 у повноекранному режимі з роздільною здатністю, нижчою за роздільну здатність дисплея, масштабується до роздільної здатності дисплея."
 
 msgid "Set the game's resolution to %s"
 msgstr "Встановіть у грі роздільну здатність %s"
@@ -1638,8 +1635,29 @@ msgstr "Субпіксельний джитер"
 msgid "Moves the game's view by a fraction of a pixel each frame while DLSS runs, so DLSS can resolve fine detail. Turn it off if the picture shakes."
 msgstr "Зсуває вид гри на частку пікселя в кожному кадрі, поки працює DLSS, щоб DLSS міг відтворити дрібні деталі. Вимкніть, якщо зображення тремтить."
 
+msgid "Hold game at 60 FPS"
+msgstr "Утримувати гру на 60 FPS"
+
+msgid "This game's physics follow its frame rate: above 60 FPS everything moves too fast. The mod holds the game itself at 60 FPS, and frame generation adds its frames on top. Turn it off only if another mod already takes care of the game's speed."
+msgstr "Фізика цієї гри залежить від частоти кадрів: понад 60 FPS усе рухається надто швидко. Мод утримує саму гру на 60 FPS, а генерація кадрів додає свої кадри зверху. Вимикайте, лише якщо за швидкість гри вже відповідає інший мод."
+
+msgid "Game speed"
+msgstr "Швидкість гри"
+
+msgid "Left to another mod"
+msgstr "Керує інший мод"
+
+msgid "Held at 60 FPS"
+msgstr "Утримується на 60 FPS"
+
+msgid "Follows the frame rate"
+msgstr "Залежить від частоти кадрів"
+
 msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
 msgstr "DirectX 12: текстури, які гра підготувала до того, як DLSS почав масштабування, зберігають власний зсув MIP, доки гра не підготує їх знову, наприклад після завантаження збереження."
+
+msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
+msgstr "DLSS вимкнено: це 2D-зображення без глибини, яка потрібна DLSS. Генерація кадрів і далі працює. У 3D-грі DLSS увімкнеться, коли на екрані з'явиться 3D-сцена."
 
 msgid "DLSS and DLAA need sl.dlss.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder as well. Add them and restart the game."
 msgstr "Для DLSS і DLAA в теці RTXMFG-Streamline також потрібні sl.dlss.dll і nvngx_dlss.dll. Додайте їх і перезапустіть гру."
@@ -1661,6 +1679,9 @@ msgstr "на русі камери"
 
 msgid "Upscaling"
 msgstr "Масштабування"
+
+msgid "2D, no depth"
+msgstr "2D, без глибини"
 
 msgid "Waiting for the game's depth"
 msgstr "Очікування даних глибини гри"
@@ -1689,11 +1710,14 @@ msgstr "Рушій"
 msgid "tested with scene feed"
 msgstr "перевірено з подачею сцени"
 
-msgid "new to scene feed: please send your log"
-msgstr "новий для подачі сцени: надішліть свій журнал"
+msgid "Vulkan on DirectX 12"
+msgstr "Vulkan через DirectX 12"
 
 msgid "DirectX 11 on DirectX 12"
 msgstr "DirectX 11 через DirectX 12"
+
+msgid "Vulkan game on a DirectX 12 presentation chain"
+msgstr "Гра на Vulkan через ланцюжок показу DirectX 12"
 
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "Гра на DirectX 11 через ланцюжок показу DirectX 12"
@@ -1716,11 +1740,11 @@ msgstr "Знайдено"
 msgid "reversed"
 msgstr "обернена"
 
-msgid "Not found"
-msgstr "Не знайдено"
-
 msgid "generation runs on the picture alone"
 msgstr "генерація працює лише за зображенням"
+
+msgid "Not found"
+msgstr "Не знайдено"
 
 msgid "Motion vectors"
 msgstr "Вектори руху"
@@ -1761,6 +1785,9 @@ msgstr "Генерація кадрів гри"
 msgid "DLSS Frame Generation in its place"
 msgstr "Замість неї DLSS Frame Generation"
 
+msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
+msgstr "Подачу сцени вимкнено через файл у теці гри: %s. Якщо ця гра не має власної DLSS Frame Generation, приберіть цей файл із теки й перезапустіть гру."
+
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "Драйвер NVIDIA завантажує файли, потрібні для DLSS Frame Generation. Перезапустіть гру за хвилину-дві."
 
@@ -1775,6 +1802,12 @@ msgstr "Немає теки RTXMFG-Streamline, яка постачається �
 
 msgid "Or turn on XeMFG standalone."
 msgstr "Або увімкніть «Автономний XeMFG»."
+
+msgid "DLSS Frame Generation needs NVIDIA driver 621.24 or newer in this game. Update the driver and restart the game, or put nvngx_dlssg.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder."
+msgstr "У цій грі для DLSS Frame Generation потрібен драйвер NVIDIA 621.24 або новіший. Оновіть драйвер і перезапустіть гру або покладіть nvngx_dlssg.dll і nvngx_dlss.dll у теку RTXMFG-Streamline."
+
+msgid "DLSS Frame Generation could not start in this game. Press \"Save report to the log\", then send the log."
+msgstr "Не вдалося запустити DLSS Frame Generation у цій грі. Натисніть «Зберегти звіт у журнал», а потім надішліть журнал."
 
 msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game. Or turn on XeMFG standalone."
 msgstr "Для подачі сцени потрібен генератор кадрів. Для DLSS Frame Generation покладіть файли Streamline у теку RTXMFG-Streamline поруч із MFG Unlocker і перезапустіть гру. Або увімкніть «Автономний XeMFG»."
@@ -2141,12 +2174,6 @@ msgstr "Очікування генерації кадрів"
 
 msgid "Restart with the matching single-module build. The current status protocol is older than this UI expects."
 msgstr "Перезапустіть гру з відповідною однофайловою збіркою. Поточний протокол стану старіший, ніж очікує цей інтерфейс."
-
-msgid "5x MFG (experimental)"
-msgstr "5x MFG (експериментально)"
-
-msgid "6x MFG (experimental)"
-msgstr "6x MFG (експериментально)"
 
 msgid "Follow game"
 msgstr "Як у грі"

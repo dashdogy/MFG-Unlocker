@@ -10,7 +10,7 @@
 #include <cstdint>
 
 // DLSS Super Resolution and Ray Reconstruction detection and live preset
-// switching on the NGX runtime D3D12 and Vulkan routes (see dlss_sr_policy.h).
+// switching on the NGX runtime D3D12, Vulkan and D3D11 routes (see dlss_sr_policy.h).
 // ampere_backend's runtime-route Create/Evaluate/Release thunks call in here
 // for SuperSampling and RayReconstruction features only.
 namespace dlss_sr
@@ -23,13 +23,21 @@ using VkCreateFn = NVSDK_NGX_Result(NVSDK_CONV*)(void*, NVSDK_NGX_Feature, const
     NVSDK_NGX_Handle**);
 using VkCreate1Fn = NVSDK_NGX_Result(NVSDK_CONV*)(void*, void*, NVSDK_NGX_Feature, const NVSDK_NGX_Parameter*,
     NVSDK_NGX_Handle**);
+// dlss11preset.1: NVSDK_NGX_D3D11_CreateFeature.
+using D3D11CreateFn = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D11DeviceContext*, NVSDK_NGX_Feature,
+    const NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
 using ReleaseFn = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*);
+
+// A runtime route's D3D11 features are tracked under its index plus this: its D3D12 entries serve the scene feed in the
+// same process.
+inline constexpr size_t kD3D11Routes = 64;
 
 // One route's Create entries on the game's own recording.
 // D3D12 uses `d3d12` with an ID3D12GraphicsCommandList; Vulkan uses `vulkan`
 // (CreateFeature) or `vulkan1` (CreateFeature1, with `device`) with a
-// VkCommandBuffer. `api` names the entry of a Create; for an Evaluate it names
-// the API, and the re-create enters the entry the game's own Create used.
+// VkCommandBuffer; D3D11 uses `d3d11` with the game's ID3D11DeviceContext.
+// `api` names the entry of a Create; for an Evaluate it names the API, and the
+// re-create enters the entry the game's own Create used.
 struct CreateCall
 {
     CreateApi api = CreateApi::eD3D12;
@@ -38,6 +46,7 @@ struct CreateCall
     VkCreate1Fn vulkan1 = nullptr;
     void* device = nullptr;
     void* command = nullptr;
+    D3D11CreateFn d3d11 = nullptr;
 };
 using LogCallback = void (*)(const wchar_t*);
 // Installs the NvAPI DRS read hook for the game's D3D12 device (null on

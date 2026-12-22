@@ -2084,6 +2084,65 @@ FARPROC ExportAddress(HMODULE module, const char* name)
 
 bool ExerciseMenu(WarpFixture& fixture, Chain& chain, TestWindow& window, HMODULE module);
 
+// dxginame.1: the candidate is the dxgi.dll beside the executable (run.py names it so), and the executable's factory
+// imports lie off an eight-byte boundary, as Elden Ring's do. Windows binds them to the candidate's own exports as its
+// file has them, before the candidate chooses its export table by its name. slInit, a boundary outside the loader, has
+// to relay those entries to the menu's factory.
+int RunOwnNameUnaligned(const wchar_t* dll)
+{
+    HMODULE module = LoadCandidate(dll);
+    if (!Check(module != nullptr, "candidate loads")) return 1;
+    // The file mapped again as an image: its export table is as Windows saw it when it bound the imports. Under another
+    // name, because Windows answers the loaded module's own path with that module.
+    const auto copy = std::filesystem::path(dll).parent_path() / L"own-name-file.bin";
+    std::error_code error;
+    std::filesystem::copy_file(dll, copy, std::filesystem::copy_options::overwrite_existing, error);
+    const HMODULE file = error ? nullptr : LoadLibraryExW(copy.c_str(), nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    auto* const mapped = reinterpret_cast<unsigned char*>(reinterpret_cast<uintptr_t>(file) & ~uintptr_t(3));
+    if (!Check(mapped && mapped != reinterpret_cast<unsigned char*>(module), "a copy of the candidate's file mapped as an image"))
+        return 1;
+    std::array<void*, 3> exports{};
+    const char* const names[]{"CreateDXGIFactory", "CreateDXGIFactory1", "CreateDXGIFactory2"};
+    bool rebound = true;
+    for (size_t api = 0; api < 3; ++api)
+    {
+        const auto entry = reinterpret_cast<unsigned char*>(ExportAddress(reinterpret_cast<HMODULE>(mapped), names[api]));
+        exports[api] = entry ? reinterpret_cast<unsigned char*>(module) + (entry - mapped) : nullptr;
+        rebound &= exports[api] && exports[api] != reinterpret_cast<void*>(ExportAddress(module, names[api]));
+    }
+    FreeLibrary(file);
+    if (!Check(rebound, "the entries Windows binds are not the ones the candidate exports once it runs")) return 1;
+    if (!Check(unaligned_fixture::RelocateFactories(exports), "unaligned factory imports bound to the candidate's exports"))
+        return 1;
+
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const auto path = std::filesystem::path(exe).parent_path() / L"sl.interposer.dll";
+    HMODULE stub = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!Check(stub != nullptr, "local Streamline ABI fixture loaded")) return 1;
+    using Init = sl::Result (*)(const sl::Preferences&, uint64_t);
+    const auto init = reinterpret_cast<Init>(GetProcAddress(stub, "slInit"));
+    sl::Preferences prefs{};
+    if (!Check(init && init(prefs, sl::kSDKVersion) == sl::Result::eOk, "slInit succeeds")) return 1;
+
+    using Create = HRESULT (WINAPI*)(REFIID, void**);
+    using Create2 = HRESULT (WINAPI*)(UINT, REFIID, void**);
+    for (size_t api = 0; api < 3; ++api)
+    {
+        void* const entry = unaligned_fixture::Factory(api);
+        const auto before = Status(module).factoryWrappersCreated;
+        ComPtr<IDXGIFactory> object;
+        const HRESULT hr = api == 2 ? reinterpret_cast<Create2>(entry)(0, IID_PPV_ARGS(&object))
+            : reinterpret_cast<Create>(entry)(IID_PPV_ARGS(&object));
+        if (!Check(entry == exports[api] && SUCCEEDED(hr) && object && Status(module).factoryWrappersCreated == before + 1,
+                "the executable's call to the candidate's own export returns the menu's factory, its import unchanged"))
+            return 1;
+    }
+    Check(Status(module).overlayInstallState == kStateActive, "the menu is active");
+    std::printf("COMPLETE mode=own-name-unaligned\n");
+    return gFailures == 0 ? 0 : 10;
+}
+
 // Streamline manual hooking (Wuthering Waves): the factory, device and queue
 // exist before RTXMFG loads, the interposer's exports are read from its export
 // table, and the application upgrades its own factory through
@@ -2710,6 +2769,7 @@ int wmain(int argc, wchar_t** argv)
     const std::wstring mode = argv[1];
     const wchar_t* dll = argv[2];
     std::printf("mode=%ls dll=%ls\n", argv[1], dll);
+    if (mode == L"own-name-unaligned") return RunOwnNameUnaligned(dll);
     if (mode == L"factory-revision-menu") return RunPresentation(dll,true,18,false,false,false,false,false,false,false,false,false,false,0,false,false,false,true);
     if (mode == L"factory-revision-present") return RunPresentation(dll,false,18,false,false,false,false,false,false,false,false,false,false,0,false,false,false,true);
     if (mode == L"factory-revision-unsupported") return RunLegacyFactoryUnsupported(dll);

@@ -36,7 +36,8 @@ bool PrepareInput() noexcept { return false; }
 }
 // noslfactory.3: no deferred factory route here, so the proxy's adapters never arm the adapter-parent route.
 namespace single_overlay { bool DeferredFactoryRouteArmed() noexcept { return false; } }
-namespace single_overlay::adapter_parent { void ObserveEnumerated(IUnknown*) noexcept {} }
+namespace single_overlay { bool EarlyD3D11ParentRoute() noexcept { return false; } } // earlyparent.1: nor the D3D11 one
+namespace single_overlay::adapter_parent { void ObserveEnumerated(IUnknown*) noexcept {} void ObserveEnumeratedD3D11(IUnknown*) noexcept {} }
 // eldenfps.2: not Elden Ring here, so no fullscreen refresh is raised or logged.
 namespace fromsoft_fps { unsigned FullscreenRefresh() noexcept { return 0; } }
 namespace single_overlay::dx12 {

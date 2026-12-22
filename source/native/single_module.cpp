@@ -28,6 +28,9 @@ namespace
 {
 HMODULE gSelf = nullptr;
 uint32_t gSelectedProxyFamily = UINT32_MAX;
+// The file's own named-export thunks (RVAs), as Windows bound static imports to them before SelectProxyExports.
+constexpr uint32_t kNamedExportBase = 1024;
+DWORD gBoundNames[kMfgRenamedNameCount]{};
 HANDLE gLifetimeClaim = nullptr;
 bool gOwnsBackend = false;
 bool gDuplicate = false;
@@ -255,7 +258,7 @@ bool SelectProxyExports(HMODULE module, uint32_t family) noexcept
         || directory.Size > size - directory.VirtualAddress) return false;
     const auto exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + directory.VirtualAddress);
     // Public exports are ordinals 4096.. (generate_build_inputs.py); 4100 = XeFGModelName, 4101 = OptiPluginInit.
-    constexpr uint32_t kLegacyLimit = 427, kNamedBase = 1024, kPublicLast = 4101;
+    constexpr uint32_t kLegacyLimit = 427, kNamedBase = kNamedExportBase, kPublicLast = 4101;
     if (exports->Base != 1 || exports->NumberOfFunctions != kPublicLast
         || exports->AddressOfFunctions >= size
         || exports->NumberOfFunctions > (size - exports->AddressOfFunctions) / sizeof(DWORD)
@@ -269,6 +272,7 @@ bool SelectProxyExports(HMODULE module, uint32_t family) noexcept
             && rva - directory.VirtualAddress < directory.Size)) return false;
         original[i] = rva;
     }
+    for (uint32_t index = 0; index < kMfgRenamedNameCount; ++index) gBoundNames[index] = table[kNamedBase + index - 1];
     DWORD protection = 0;
     const SIZE_T bytes = exports->NumberOfFunctions * sizeof(DWORD);
     if (!VirtualProtect(table, bytes, PAGE_READWRITE, &protection)) return false;
@@ -443,6 +447,27 @@ extern "C" const PfnDliHook __pfnDliNotifyHook2 = &DelayImportHook;
 namespace single_module
 {
 HMODULE Self() noexcept { return gSelf; }
+bool OwnExport(const char* name, const void* entry) noexcept
+{
+    if (!name || !entry || !gSelf) return false;
+    const auto current = reinterpret_cast<const void*>(GetProcAddress(gSelf, name));
+    if (!current) return false; // Another DLL family's name: absent under this file name.
+    if (entry == current) return true;
+    // The headers were validated at process attach (SelectProxyExports).
+    const auto base = reinterpret_cast<const BYTE*>(gSelf);
+    const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const auto exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(
+        base + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+    const auto names = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
+    const auto functions = reinterpret_cast<const WORD*>(base + exports->AddressOfNameOrdinals);
+    for (DWORD i = 0; i < exports->NumberOfNames; ++i)
+    {
+        if (strcmp(reinterpret_cast<const char*>(base + names[i]), name) != 0) continue;
+        const uint32_t index = functions[i] + 1u - kNamedExportBase; // Wraps past the count for any other export.
+        return index < kMfgRenamedNameCount && gBoundNames[index] && entry == base + gBoundNames[index];
+    }
+    return false;
+}
 bool OwnsBackend() noexcept { return gOwnsBackend; }
 // OptiScaler mode hides every RTXMFG surface: OptiScaler's own menu owns the
 // controls. Already-wrapped objects stay in the chain but stop drawing and

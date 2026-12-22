@@ -13,6 +13,9 @@
 #include "xess/vulkan/vk_host.h"
 #include "xess/vulkan/vk_provider.h"
 #include "rtx_hair/vk_hair.h"
+#include "scene_feed/live.h"
+#include "scene_feed/vulkan_front.h"
+#include "scene_feed/vulkan_observer.h"
 #include <backends/imgui_impl_vulkan.h>
 #include <algorithm>
 #include <array>
@@ -486,6 +489,10 @@ struct CreateInstanceTag
         // raised only when the host is enabled and the loader offers it; a refusal retries the game's own).
         xess_vulkan::InstanceEdit edit;
         if (!gInsideOverlay) used = xess_vulkan::PrepareInstance(info, gLoaderGipa.load(std::memory_order_acquire), edit);
+        // V1.8.1: and Vulkan 1.2 for a game whose chain the scene feed would present through DirectX 12.
+        scene_feed::vulkan_front::InstanceEdit frontEdit;
+        if (!gInsideOverlay && scene_feed::live::VulkanPrepared())
+            used = scene_feed::vulkan_front::PrepareInstance(used, gLoaderGipa.load(std::memory_order_acquire), frontEdit);
         VkResult result = original(used, allocator, output);
         if (result != VK_SUCCESS && used != info)
         {
@@ -525,8 +532,50 @@ struct EnumeratePhysicalTag
         return result;
     }
 };
+// V1.8.1: what the game is told a device has, without the extensions a chain of the scene feed's does not answer
+// (vulkan_front.h HiddenExtension). Only in a process whose chains it would take, and never for a layer's own list.
+struct EnumerateDeviceExtensionsTag
+{
+    static VkResult Call(PFN_vkEnumerateDeviceExtensionProperties original, VkPhysicalDevice physical, const char* layer,
+        uint32_t* count, VkExtensionProperties* properties)
+    {
+        if (gInsideOverlay || layer || !count || !scene_feed::live::VulkanPrepared()) return original(physical, layer, count, properties);
+        try
+        {
+            uint32_t offered = 0;
+            VkResult result = original(physical, layer, &offered, nullptr);
+            if (result != VK_SUCCESS) return result;
+            std::vector<VkExtensionProperties> list(offered);
+            result = original(physical, layer, &offered, list.data());
+            if (result != VK_SUCCESS && result != VK_INCOMPLETE) return result;
+            list.resize(offered);
+            std::erase_if(list, [](const VkExtensionProperties& entry) {
+                return scene_feed::vulkan_front::HiddenExtension(entry.extensionName); });
+            const uint32_t shown = static_cast<uint32_t>(list.size());
+            if (!properties) { *count = shown; return VK_SUCCESS; }
+            const uint32_t given = (std::min)(*count, shown);
+            std::copy_n(list.begin(), given, properties);
+            *count = given;
+            return given < shown ? VK_INCOMPLETE : VK_SUCCESS;
+        }
+        catch (...) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    }
+};
 struct CreateDeviceTag
 {
+    // V1.8.1: the scene feed's edit, on top of the XeMFG host's.
+    static scene_feed::vulkan_front::DeviceEditPtr FrontEdit(VkPhysicalDevice physical, const VkDeviceCreateInfo* info)
+    {
+        if (gInsideOverlay || !scene_feed::live::VulkanPrepared()) return {};
+        std::shared_ptr<Instance> instance;
+        {
+            std::lock_guard lock(gRegistryMutex);
+            const auto found = gPhysicalDevices.find(physical);
+            if (found != gPhysicalDevices.end()) instance = found->second;
+        }
+        return instance ? scene_feed::vulkan_front::PrepareDevice(instance->handle, instance->apiVersion, instance->gipa, physical, info)
+                        : scene_feed::vulkan_front::DeviceEditPtr{};
+    }
     static VkResult Call(PFN_vkCreateDevice original, VkPhysicalDevice physical,
         const VkDeviceCreateInfo* info, const VkAllocationCallbacks* allocator, VkDevice* output)
     {
@@ -534,17 +583,21 @@ struct CreateDeviceTag
         // that refuses them is created again exactly as the game asked, and stays native.
         auto edit = gInsideOverlay ? xess_vulkan::DeviceEditPtr() : xess_vulkan::PrepareDevice(physical, info);
         const VkDeviceCreateInfo* used = xess_vulkan::EditedInfo(edit.get(), info);
+        auto front = FrontEdit(physical, used);
+        used = scene_feed::vulkan_front::EditedInfo(front.get(), used);
         // vkhair.4: a game that enables LSS on an admitted GPU gets position fetch in its place (on top of
         // the host's edit), and its device is converted for universal hair.
         auto hair = gInsideOverlay ? rtx_hair::vk::DeviceEditPtr() : rtx_hair::vk::PrepareDevice(physical, used);
         VkResult result = original(physical, rtx_hair::vk::EditedInfo(hair.get(), used), allocator, output);
-        if (result != VK_SUCCESS && (edit || hair))
+        if (result != VK_SUCCESS && (edit || hair || front))
         {
             if (hair) rtx_hair::vk::DeviceCreationFailed(result);
             // apisetgpa.1: logged, since a device that refuses the edit is otherwise silent.
             single_module::Log((L"MFG_PROXY_UI edited vkCreateDevice failed (" + std::to_wstring(static_cast<int>(result))
                 + L"); creating the game's own device, provider edit=" + (edit ? L"1" : L"0")
-                + L" hair edit=" + (hair ? L"1" : L"0")).c_str());
+                + L" hair edit=" + (hair ? L"1" : L"0") + L" scene feed edit=" + (front ? L"1" : L"0")).c_str());
+            scene_feed::vulkan_front::DeviceCreationFailed(front.get());
+            front.reset();
             edit.reset();
             hair.reset();
             result = original(physical, info, allocator, output);
@@ -560,6 +613,8 @@ struct CreateDeviceTag
             RememberDevice(physical, *output);
             if (edit) xess_vulkan::DeviceCreated(std::move(edit), *output);
             if (hair) rtx_hair::vk::DeviceCreated(std::move(hair), *output);
+            if (front) scene_feed::vulkan_front::DeviceCreated(std::move(front), *output);
+            if (scene_feed::live::Config().observeVulkan && scene_feed::vulkan_front::CanObserve(*output)) scene_feed::vulkan_observer::Open(*output);
         }
         return result;
     }
@@ -571,6 +626,7 @@ struct GetQueueTag
         original(device, family, index, output);
         if (!gInsideOverlay && output) RememberQueue(device, family, false, *output);
         if (!gInsideOverlay && output && *output) xess_vulkan::QueueSeen(device, family, index, *output);
+        if (!gInsideOverlay && output && *output) scene_feed::vulkan_front::QueueSeen(device, family, *output);
     }
 };
 struct GetQueue2Tag
@@ -583,6 +639,7 @@ struct GetQueue2Tag
             RememberQueue(device, info->queueFamilyIndex, (info->flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) != 0, *output);
         if (!gInsideOverlay && output && *output && info && !info->flags)
             xess_vulkan::QueueSeen(device, info->queueFamilyIndex, info->queueIndex, *output);
+        if (!gInsideOverlay && output && *output && info) scene_feed::vulkan_front::QueueSeen(device, info->queueFamilyIndex, *output);
     }
 };
 struct CreateSemaphoreTag
@@ -720,6 +777,26 @@ struct CreateSwapchainTag
         if (gInsideOverlay || !info) return original(handle, info, allocator, output);
         auto device = FindDevice(handle);
         VkSwapchainCreateInfoKHR adjusted = *info;
+        // V1.8.1: a game the scene feed serves presents through DirectX 12, where the menu, V-Sync and the generator are
+        // that chain's. Not inside an InternalScope: the presentation chain is made and wrapped as a game's own.
+        if (device && output)
+        {
+            scene_feed::vulkan_front::Request request;
+            request.device = handle;
+            request.info = info;
+            {
+                std::lock_guard lock(gRegistryMutex);
+                const auto surface = gSurfaces.find(info->surface);
+                if (surface != gSurfaces.end() && surface->second.instance == device->instance->handle)
+                    request.window = surface->second.window;
+                for (const auto& [chain, state] : gSwapchains)
+                    if (request.window && state->window == request.window) request.nativeOnWindow = true;
+            }
+            if (scene_feed::live::CreateVulkan(request, output)) return VK_SUCCESS;
+            // Declined: the window is free of ours before the driver's chain is made, and a handle of ours stays here.
+            if (request.window && scene_feed::vulkan_front::GiveBack(request.window, info->oldSwapchain))
+                adjusted.oldSwapchain = VK_NULL_HANDLE;
+        }
         if (device && !(adjusted.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
         {
             InternalScope internal;
@@ -790,6 +867,8 @@ struct PresentTag
     {
         if (gInsideOverlay || !info || !info->swapchainCount || !info->pSwapchains || !info->pImageIndices)
             return original(handle, info);
+        // V1.8.1: a chain of the scene feed's presents on DirectX 12, menu and frame counts included.
+        if (VkResult bridged = VK_SUCCESS; scene_feed::vulkan_front::Present(handle, info, bridged)) return bridged;
         Queue queue;
         std::shared_ptr<State> selected;
         uint32_t selectedIndex = 0;
@@ -890,6 +969,7 @@ struct DestroySwapchainTag
     {
         if (!gInsideOverlay)
         {
+            if (scene_feed::vulkan_front::Destroy(device, swapchain)) return;
             ForgetSwapchain(device, swapchain);
             vsync_control::VulkanSwapchainDestroyed(reinterpret_cast<uint64_t>(swapchain));
             InternalScope internal;
@@ -904,6 +984,7 @@ struct DestroyDeviceTag
     {
         if (!gInsideOverlay)
         {
+            scene_feed::vulkan_front::DeviceDestroying(device);
             std::vector<VkSwapchainKHR> chains;
             {
                 std::lock_guard lock(gRegistryMutex);
@@ -935,8 +1016,13 @@ struct DestroySurfaceTag
     {
         if (!gInsideOverlay)
         {
-            std::lock_guard lock(gRegistryMutex);
-            gSurfaces.erase(surface);
+            HWND window = nullptr;
+            {
+                std::lock_guard lock(gRegistryMutex);
+                if (const auto found = gSurfaces.find(surface); found != gSurfaces.end()) window = found->second.window;
+                gSurfaces.erase(surface);
+            }
+            if (window) scene_feed::vulkan_front::SurfaceDestroyed(window);
         }
         if (!gInsideOverlay) xess_vulkan::SurfaceDestroyed(surface);
         original(instance, surface, allocator);
@@ -958,12 +1044,273 @@ struct DestroyInstanceTag
     }
 };
 
+// V1.8.1: which submission carries a copy of the game's upscaler inputs, and which one a present waits for
+// (scene_feed/vulkan_input_ring.h). One atomic load a call until an input was copied.
+struct QueueSubmitTag
+{
+    static VkResult Call(PFN_vkQueueSubmit original, VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence)
+    {
+        if (!gInsideOverlay && submits && scene_feed::vulkan_front::WatchesSubmits())
+            for (uint32_t index = 0; index < count; ++index)
+                scene_feed::vulkan_front::Submitting(submits[index].pCommandBuffers, submits[index].commandBufferCount,
+                    submits[index].pSignalSemaphores, submits[index].signalSemaphoreCount);
+        return original(queue, count, submits, fence);
+    }
+};
+struct QueueSubmit2Tag
+{
+    static VkResult Call(PFN_vkQueueSubmit2KHR original, VkQueue queue, uint32_t count, const VkSubmitInfo2KHR* submits, VkFence fence)
+    {
+        if (!gInsideOverlay && submits && scene_feed::vulkan_front::WatchesSubmits())
+            try
+            {
+                std::vector<VkCommandBuffer> commands;
+                std::vector<VkSemaphore> signals;
+                for (uint32_t index = 0; index < count; ++index)
+                {
+                    commands.clear();
+                    signals.clear();
+                    for (uint32_t at = 0; at < submits[index].commandBufferInfoCount; ++at)
+                        commands.push_back(submits[index].pCommandBufferInfos[at].commandBuffer);
+                    for (uint32_t at = 0; at < submits[index].signalSemaphoreInfoCount; ++at)
+                        signals.push_back(submits[index].pSignalSemaphoreInfos[at].semaphore);
+                    scene_feed::vulkan_front::Submitting(commands.data(), static_cast<uint32_t>(commands.size()),
+                        signals.data(), static_cast<uint32_t>(signals.size()));
+                }
+            }
+            catch (...) {}
+        return original(queue, count, submits, fence);
+    }
+};
+// V1.8.1: the scene feed's observer (scene_feed/vulkan_observer.h). Installed only where its feed may take the game
+// (Wrap), and passed straight on for anything but the device it follows.
+namespace observer = scene_feed::vulkan_observer;
+struct ObservedCreateImageTag
+{
+    static VkResult Call(PFN_vkCreateImage original, VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* allocator, VkImage* image)
+    {
+        if (gInsideOverlay || !info || !image) return original(device, info, allocator, image);
+        VkImageCreateInfo storage;
+        const VkImageCreateInfo* used = observer::EditImage(device, info, storage);
+        VkResult result = original(device, used, allocator, image);
+        if (result != VK_SUCCESS && used != info) result = original(device, used = info, allocator, image);
+        if (result == VK_SUCCESS) observer::ImageCreated(device, *used, *image);
+        return result;
+    }
+};
+struct ObservedImageRequirementsTag    // asked of an image not made yet: as it will be made
+{
+    static void Call(PFN_vkGetDeviceImageMemoryRequirements original, VkDevice device, const VkDeviceImageMemoryRequirements* info, VkMemoryRequirements2* needs)
+    {
+        if (gInsideOverlay || !info || !info->pCreateInfo) { original(device, info, needs); return; }
+        VkImageCreateInfo storage;
+        VkDeviceImageMemoryRequirements edited = *info;
+        edited.pCreateInfo = observer::EditImage(device, info->pCreateInfo, storage);
+        original(device, &edited, needs);
+    }
+};
+struct ObservedDestroyImageTag
+{
+    static void Call(PFN_vkDestroyImage original, VkDevice device, VkImage image, const VkAllocationCallbacks* allocator)
+    {
+        if (!gInsideOverlay) observer::ImageDestroyed(image);
+        original(device, image, allocator);
+    }
+};
+struct ObservedCreateViewTag
+{
+    static VkResult Call(PFN_vkCreateImageView original, VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkImageView* view)
+    {
+        const VkResult result = original(device, info, allocator, view);
+        if (!gInsideOverlay && result == VK_SUCCESS && info && view && observer::Follows(device)) observer::ViewCreated(*info, *view);
+        return result;
+    }
+};
+struct ObservedDestroyViewTag
+{
+    static void Call(PFN_vkDestroyImageView original, VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator)
+    {
+        if (!gInsideOverlay && observer::Follows(device)) observer::ViewDestroyed(view);
+        original(device, view, allocator);
+    }
+};
+struct ObservedCreatePassTag
+{
+    static VkResult Call(PFN_vkCreateRenderPass original, VkDevice device, const VkRenderPassCreateInfo* info, const VkAllocationCallbacks* allocator, VkRenderPass* pass)
+    {
+        if (gInsideOverlay || !info || !pass || !observer::Follows(device)) return original(device, info, allocator, pass);
+        VkRenderPassCreateInfo edited;
+        std::vector<VkAttachmentDescription> storage;
+        const VkResult result = original(device, observer::EditPass(device, info, edited, storage), allocator, pass);
+        if (result == VK_SUCCESS) observer::PassCreated(device, *info, *pass);
+        return result;
+    }
+};
+struct ObservedCreatePass2Tag
+{
+    static VkResult Call(PFN_vkCreateRenderPass2 original, VkDevice device, const VkRenderPassCreateInfo2* info, const VkAllocationCallbacks* allocator, VkRenderPass* pass)
+    {
+        if (gInsideOverlay || !info || !pass || !observer::Follows(device)) return original(device, info, allocator, pass);
+        VkRenderPassCreateInfo2 edited;
+        std::vector<VkAttachmentDescription2> storage;
+        const VkResult result = original(device, observer::EditPass(device, info, edited, storage), allocator, pass);
+        if (result == VK_SUCCESS) observer::PassCreated(device, *info, *pass);
+        return result;
+    }
+};
+struct ObservedDestroyPassTag
+{
+    static void Call(PFN_vkDestroyRenderPass original, VkDevice device, VkRenderPass pass, const VkAllocationCallbacks* allocator)
+    {
+        if (!gInsideOverlay && observer::Follows(device)) observer::PassDestroyed(pass);
+        original(device, pass, allocator);
+    }
+};
+struct ObservedCreateFramebufferTag
+{
+    static VkResult Call(PFN_vkCreateFramebuffer original, VkDevice device, const VkFramebufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkFramebuffer* framebuffer)
+    {
+        const VkResult result = original(device, info, allocator, framebuffer);
+        if (!gInsideOverlay && result == VK_SUCCESS && info && framebuffer) observer::FramebufferCreated(device, *info, *framebuffer);
+        return result;
+    }
+};
+struct ObservedDestroyFramebufferTag
+{
+    static void Call(PFN_vkDestroyFramebuffer original, VkDevice device, VkFramebuffer framebuffer, const VkAllocationCallbacks* allocator)
+    {
+        if (!gInsideOverlay && observer::Follows(device)) observer::FramebufferDestroyed(framebuffer);
+        original(device, framebuffer, allocator);
+    }
+};
+struct ObservedBeginTag
+{
+    static VkResult Call(PFN_vkBeginCommandBuffer original, VkCommandBuffer command, const VkCommandBufferBeginInfo* info)
+    {
+        const VkResult result = original(command, info);
+        if (!gInsideOverlay && result == VK_SUCCESS && observer::Counting()) observer::Begun(command);
+        return result;
+    }
+};
+struct ObservedBeginPassTag
+{
+    static void Call(PFN_vkCmdBeginRenderPass original, VkCommandBuffer command, const VkRenderPassBeginInfo* info, VkSubpassContents contents)
+    {
+        if (!gInsideOverlay && info && observer::Counting()) observer::PassBegins(command, *info);
+        original(command, info, contents);
+    }
+};
+struct ObservedBeginPass2Tag
+{
+    static void Call(PFN_vkCmdBeginRenderPass2 original, VkCommandBuffer command, const VkRenderPassBeginInfo* info, const VkSubpassBeginInfo* subpass)
+    {
+        if (!gInsideOverlay && info && observer::Counting()) observer::PassBegins(command, *info);
+        original(command, info, subpass);
+    }
+};
+struct ObservedEndPassTag
+{
+    static void Call(PFN_vkCmdEndRenderPass original, VkCommandBuffer command)
+    {
+        original(command);
+        if (!gInsideOverlay && observer::Counting()) observer::Ended(command);
+    }
+};
+struct ObservedEndPass2Tag
+{
+    static void Call(PFN_vkCmdEndRenderPass2 original, VkCommandBuffer command, const VkSubpassEndInfo* info)
+    {
+        original(command, info);
+        if (!gInsideOverlay && observer::Counting()) observer::Ended(command);
+    }
+};
+struct ObservedBeginRenderingTag
+{
+    static void Call(PFN_vkCmdBeginRendering original, VkCommandBuffer command, const VkRenderingInfo* info)
+    {
+        if (gInsideOverlay || !info || !observer::Counting()) { original(command, info); return; }
+        VkRenderingInfo edited;
+        VkRenderingAttachmentInfo depth;
+        original(command, observer::EditRendering(info, edited, depth));
+        observer::RenderingBegins(command, *info);
+    }
+};
+struct ObservedEndRenderingTag
+{
+    static void Call(PFN_vkCmdEndRendering original, VkCommandBuffer command)
+    {
+        original(command);
+        if (!gInsideOverlay && observer::Counting()) observer::Ended(command);
+    }
+};
+// One tag for every kind of draw: an indirect one counts as many as it may draw, an indirect-count one as one.
+template<uint32_t Kind> struct ObservedDrawTag
+{
+    template<typename Fn, typename... Args> static void Call(Fn original, VkCommandBuffer command, Args... args)
+    {
+        original(command, args...);
+        if (observer::Counting() && !gInsideOverlay) observer::Drawn(command, Count(args...));
+    }
+private:
+    template<typename... Args> static uint32_t Count([[maybe_unused]] Args... args) noexcept
+    {
+        if constexpr (Kind == 1) return IndirectCount(args...);
+        else return 1u;
+    }
+    static uint32_t IndirectCount(VkBuffer, VkDeviceSize, uint32_t draws, uint32_t) noexcept { return draws; }
+};
+struct ObservedDrawMultiTag
+{
+    static void Call(PFN_vkCmdDrawMultiEXT original, VkCommandBuffer command, uint32_t draws, const VkMultiDrawInfoEXT* info, uint32_t instances, uint32_t first, uint32_t stride)
+    {
+        original(command, draws, info, instances, first, stride);
+        if (observer::Counting() && !gInsideOverlay) observer::Drawn(command, draws);
+    }
+};
+struct ObservedDrawMultiIndexedTag
+{
+    static void Call(PFN_vkCmdDrawMultiIndexedEXT original, VkCommandBuffer command, uint32_t draws, const VkMultiDrawIndexedInfoEXT* info, uint32_t instances, uint32_t first,
+        uint32_t stride, const int32_t* offset)
+    {
+        original(command, draws, info, instances, first, stride, offset);
+        if (observer::Counting() && !gInsideOverlay) observer::Drawn(command, draws);
+    }
+};
+struct ObservedClearAttachmentsTag
+{
+    static void Call(PFN_vkCmdClearAttachments original, VkCommandBuffer command, uint32_t count, const VkClearAttachment* attachments, uint32_t rects, const VkClearRect* areas)
+    {
+        original(command, count, attachments, rects, areas);
+        if (!gInsideOverlay && observer::Counting()) observer::ClearedInside(command, count, attachments);
+    }
+};
+struct ObservedClearDepthTag
+{
+    static void Call(PFN_vkCmdClearDepthStencilImage original, VkCommandBuffer command, VkImage image, VkImageLayout layout, const VkClearDepthStencilValue* value,
+        uint32_t ranges, const VkImageSubresourceRange* range)
+    {
+        original(command, image, layout, value, ranges, range);
+        if (!gInsideOverlay && value && observer::Counting()) observer::ClearedDepth(image, value->depth);
+    }
+};
+struct ExecuteCommandsTag
+{
+    static void Call(PFN_vkCmdExecuteCommands original, VkCommandBuffer primary, uint32_t count, const VkCommandBuffer* secondaries)
+    {
+        if (!gInsideOverlay && scene_feed::vulkan_front::WatchesSubmits())
+            scene_feed::vulkan_front::Executing(primary, secondaries, count);
+        if (!gInsideOverlay && observer::Counting()) observer::Executed(primary, secondaries, count);
+        original(primary, count, secondaries);
+    }
+};
+
 // vkDeviceWaitIdle synchronizes every queue of the device, the XeMFG host's layer queues included.
 struct DeviceWaitIdleTag
 {
     static VkResult Call(PFN_vkDeviceWaitIdle original, VkDevice device)
     {
         VkResult result = VK_SUCCESS;
+        const auto held = gInsideOverlay ? scene_feed::vulkan_front::QueueHold{} : scene_feed::vulkan_front::HoldQueue(device);
         if (!gInsideOverlay && xess_vulkan::DeviceWaitIdle(device, result)) return result;
         return original(device);
     }
@@ -975,6 +1322,7 @@ struct GetSwapchainImagesTag
         uint32_t* count, VkImage* images)
     {
         VkResult result = VK_SUCCESS;
+        if (!gInsideOverlay && scene_feed::vulkan_front::GetImages(swapchain, count, images, result)) return result;
         if (!gInsideOverlay && xess_vulkan::GetSwapchainImages(device, swapchain, count, images, result)) return result;
         return original(device, swapchain, count, images);
     }
@@ -987,6 +1335,7 @@ struct AcquireNextImageTag
         VkResult result = VK_SUCCESS;
         if (!gInsideOverlay)
         {
+            if (scene_feed::vulkan_front::Acquire(swapchain, timeout, semaphore, fence, index, result)) return result;
             InternalScope internal;
             if (xess_vulkan::AcquireNextImage(device, swapchain, timeout, semaphore, fence, index, result)) return result;
         }
@@ -1000,6 +1349,7 @@ struct AcquireNextImage2Tag
         VkResult result = VK_SUCCESS;
         if (!gInsideOverlay && info)
         {
+            if (scene_feed::vulkan_front::Acquire(info->swapchain, info->timeout, info->semaphore, info->fence, index, result)) return result;
             InternalScope internal;
             if (xess_vulkan::AcquireNextImage(device, info->swapchain, info->timeout, info->semaphore, info->fence, index, result))
                 return result;
@@ -1017,7 +1367,8 @@ struct SetHdrMetadataTag
             std::vector<VkSwapchainKHR> native;
             std::vector<VkHdrMetadataEXT> nativeMetadata;
             for (uint32_t i = 0; i < count; ++i)
-                if (!xess_vulkan::SetHdrMetadata(device, swapchains[i], &metadata[i]))
+                if (!scene_feed::vulkan_front::SetHdrMetadata(swapchains[i], metadata[i])
+                    && !xess_vulkan::SetHdrMetadata(device, swapchains[i], &metadata[i]))
                 {
                     native.push_back(swapchains[i]);
                     nativeMetadata.push_back(metadata[i]);
@@ -1032,6 +1383,10 @@ struct SetHdrMetadataTag
 PFN_vkVoidFunction Wrap(const char* name, PFN_vkVoidFunction original)
 {
     if (!name || !original) return original;
+    // V1.8.1: beneath universal hair's wrapper of the same entry (next), so both see to the list.
+    if (strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0)
+        original = reinterpret_cast<PFN_vkVoidFunction>(HookFamily<EnumerateDeviceExtensionsTag, VkResult, VkPhysicalDevice,
+            const char*, uint32_t*, VkExtensionProperties*>::Bind(reinterpret_cast<void*>(original), false));
     // vkhair.4: universal hair's entries, whatever else the overlay wraps; each passes through on devices it
     // does not convert.
     if (const auto hair = rtx_hair::vk::Wrap(name, original); hair != original) return hair;
@@ -1058,6 +1413,7 @@ PFN_vkVoidFunction Wrap(const char* name, PFN_vkVoidFunction original)
                 const VkAllocationCallbacks*, VkSwapchainKHR*>::Bind(reinterpret_cast<void*>(original), false));
         if (wrapped != original) vsync_control::VulkanSwapchainHookInstalled();
         if (wrapped != original) xess_vulkan::EntryWrapped("vkCreateSwapchainKHR");
+        if (wrapped != original) scene_feed::vulkan_front::EntryWrapped("vkCreateSwapchainKHR");
         return wrapped;
     }
     // A taken-over chain needs every entry point its handle reaches to be ours.
@@ -1070,6 +1426,7 @@ PFN_vkVoidFunction Wrap(const char* name, PFN_vkVoidFunction original)
                 : reinterpret_cast<PFN_vkVoidFunction>(HookFamily<DestroySwapchainTag, void, VkDevice, VkSwapchainKHR,
                     const VkAllocationCallbacks*>::Bind(reinterpret_cast<void*>(original), false));
             if (wrapped != original) xess_vulkan::EntryWrapped(hosted);
+            if (wrapped != original) scene_feed::vulkan_front::EntryWrapped(hosted);
             return wrapped;
         }
 #define MFG_VK_WRAP(nameLiteral, Tag, Result, ...) \
@@ -1082,6 +1439,10 @@ PFN_vkVoidFunction Wrap(const char* name, PFN_vkVoidFunction original)
     MFG_VK_WRAP("vkCreateDevice", CreateDeviceTag, VkResult, VkPhysicalDevice, const VkDeviceCreateInfo*, const VkAllocationCallbacks*, VkDevice*)
     MFG_VK_WRAP("vkGetDeviceQueue", GetQueueTag, void, VkDevice, uint32_t, uint32_t, VkQueue*)
     MFG_VK_WRAP("vkGetDeviceQueue2", GetQueue2Tag, void, VkDevice, const VkDeviceQueueInfo2*, VkQueue*)
+    MFG_VK_WRAP("vkQueueSubmit", QueueSubmitTag, VkResult, VkQueue, uint32_t, const VkSubmitInfo*, VkFence)
+    MFG_VK_WRAP("vkQueueSubmit2", QueueSubmit2Tag, VkResult, VkQueue, uint32_t, const VkSubmitInfo2KHR*, VkFence)
+    MFG_VK_WRAP("vkQueueSubmit2KHR", QueueSubmit2Tag, VkResult, VkQueue, uint32_t, const VkSubmitInfo2KHR*, VkFence)
+    MFG_VK_WRAP("vkCmdExecuteCommands", ExecuteCommandsTag, void, VkCommandBuffer, uint32_t, const VkCommandBuffer*)
     MFG_VK_WRAP("vkCreateSemaphore", CreateSemaphoreTag, VkResult, VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore*)
     MFG_VK_WRAP("vkCreateWin32SurfaceKHR", CreateSurfaceTag, VkResult, VkInstance, const VkWin32SurfaceCreateInfoKHR*, const VkAllocationCallbacks*, VkSurfaceKHR*)
     MFG_VK_WRAP("vkQueuePresentKHR", PresentTag, VkResult, VkQueue, const VkPresentInfoKHR*)
@@ -1089,11 +1450,53 @@ PFN_vkVoidFunction Wrap(const char* name, PFN_vkVoidFunction original)
     MFG_VK_WRAP("vkDestroyDevice", DestroyDeviceTag, void, VkDevice, const VkAllocationCallbacks*)
     MFG_VK_WRAP("vkDestroySurfaceKHR", DestroySurfaceTag, void, VkInstance, VkSurfaceKHR, const VkAllocationCallbacks*)
     MFG_VK_WRAP("vkDestroyInstance", DestroyInstanceTag, void, VkInstance, const VkAllocationCallbacks*)
+    if (scene_feed::live::VulkanPrepared() && scene_feed::live::Config().observeVulkan)
+    {
+        MFG_VK_WRAP("vkCreateImage", ObservedCreateImageTag, VkResult, VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage*)
+        MFG_VK_WRAP("vkGetDeviceImageMemoryRequirements", ObservedImageRequirementsTag, void, VkDevice, const VkDeviceImageMemoryRequirements*, VkMemoryRequirements2*)
+        MFG_VK_WRAP("vkGetDeviceImageMemoryRequirementsKHR", ObservedImageRequirementsTag, void, VkDevice, const VkDeviceImageMemoryRequirements*, VkMemoryRequirements2*)
+        MFG_VK_WRAP("vkDestroyImage", ObservedDestroyImageTag, void, VkDevice, VkImage, const VkAllocationCallbacks*)
+        MFG_VK_WRAP("vkCreateImageView", ObservedCreateViewTag, VkResult, VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView*)
+        MFG_VK_WRAP("vkDestroyImageView", ObservedDestroyViewTag, void, VkDevice, VkImageView, const VkAllocationCallbacks*)
+        MFG_VK_WRAP("vkCreateRenderPass", ObservedCreatePassTag, VkResult, VkDevice, const VkRenderPassCreateInfo*, const VkAllocationCallbacks*, VkRenderPass*)
+        MFG_VK_WRAP("vkCreateRenderPass2", ObservedCreatePass2Tag, VkResult, VkDevice, const VkRenderPassCreateInfo2*, const VkAllocationCallbacks*, VkRenderPass*)
+        MFG_VK_WRAP("vkCreateRenderPass2KHR", ObservedCreatePass2Tag, VkResult, VkDevice, const VkRenderPassCreateInfo2*, const VkAllocationCallbacks*, VkRenderPass*)
+        MFG_VK_WRAP("vkDestroyRenderPass", ObservedDestroyPassTag, void, VkDevice, VkRenderPass, const VkAllocationCallbacks*)
+        MFG_VK_WRAP("vkCreateFramebuffer", ObservedCreateFramebufferTag, VkResult, VkDevice, const VkFramebufferCreateInfo*, const VkAllocationCallbacks*, VkFramebuffer*)
+        MFG_VK_WRAP("vkDestroyFramebuffer", ObservedDestroyFramebufferTag, void, VkDevice, VkFramebuffer, const VkAllocationCallbacks*)
+        MFG_VK_WRAP("vkBeginCommandBuffer", ObservedBeginTag, VkResult, VkCommandBuffer, const VkCommandBufferBeginInfo*)
+        MFG_VK_WRAP("vkCmdBeginRenderPass", ObservedBeginPassTag, void, VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents)
+        MFG_VK_WRAP("vkCmdBeginRenderPass2", ObservedBeginPass2Tag, void, VkCommandBuffer, const VkRenderPassBeginInfo*, const VkSubpassBeginInfo*)
+        MFG_VK_WRAP("vkCmdBeginRenderPass2KHR", ObservedBeginPass2Tag, void, VkCommandBuffer, const VkRenderPassBeginInfo*, const VkSubpassBeginInfo*)
+        MFG_VK_WRAP("vkCmdEndRenderPass", ObservedEndPassTag, void, VkCommandBuffer)
+        MFG_VK_WRAP("vkCmdEndRenderPass2", ObservedEndPass2Tag, void, VkCommandBuffer, const VkSubpassEndInfo*)
+        MFG_VK_WRAP("vkCmdEndRenderPass2KHR", ObservedEndPass2Tag, void, VkCommandBuffer, const VkSubpassEndInfo*)
+        MFG_VK_WRAP("vkCmdBeginRendering", ObservedBeginRenderingTag, void, VkCommandBuffer, const VkRenderingInfo*)
+        MFG_VK_WRAP("vkCmdBeginRenderingKHR", ObservedBeginRenderingTag, void, VkCommandBuffer, const VkRenderingInfo*)
+        MFG_VK_WRAP("vkCmdEndRendering", ObservedEndRenderingTag, void, VkCommandBuffer)
+        MFG_VK_WRAP("vkCmdEndRenderingKHR", ObservedEndRenderingTag, void, VkCommandBuffer)
+        MFG_VK_WRAP("vkCmdDraw", ObservedDrawTag<0>, void, VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawIndexed", ObservedDrawTag<0>, void, VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawIndirect", ObservedDrawTag<1>, void, VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawIndexedIndirect", ObservedDrawTag<1>, void, VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawIndirectCount", ObservedDrawTag<0>, void, VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawIndirectCountKHR", ObservedDrawTag<0>, void, VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawIndexedIndirectCount", ObservedDrawTag<0>, void, VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawIndexedIndirectCountKHR", ObservedDrawTag<0>, void, VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawMeshTasksEXT", ObservedDrawTag<0>, void, VkCommandBuffer, uint32_t, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawMeshTasksIndirectEXT", ObservedDrawTag<1>, void, VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawMeshTasksIndirectCountEXT", ObservedDrawTag<0>, void, VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawMultiEXT", ObservedDrawMultiTag, void, VkCommandBuffer, uint32_t, const VkMultiDrawInfoEXT*, uint32_t, uint32_t, uint32_t)
+        MFG_VK_WRAP("vkCmdDrawMultiIndexedEXT", ObservedDrawMultiIndexedTag, void, VkCommandBuffer, uint32_t, const VkMultiDrawIndexedInfoEXT*, uint32_t, uint32_t, uint32_t, const int32_t*)
+        MFG_VK_WRAP("vkCmdClearAttachments", ObservedClearAttachmentsTag, void, VkCommandBuffer, uint32_t, const VkClearAttachment*, uint32_t, const VkClearRect*)
+        MFG_VK_WRAP("vkCmdClearDepthStencilImage", ObservedClearDepthTag, void, VkCommandBuffer, VkImage, VkImageLayout, const VkClearDepthStencilValue*, uint32_t, const VkImageSubresourceRange*)
+    }
 #define MFG_VK_HOST_WRAP(nameLiteral, Tag, Result, ...) \
     if (strcmp(name, nameLiteral) == 0) { \
         const auto wrapped = reinterpret_cast<PFN_vkVoidFunction>( \
             HookFamily<Tag, Result, __VA_ARGS__>::Bind(reinterpret_cast<void*>(original), false)); \
         if (wrapped != original) xess_vulkan::EntryWrapped(nameLiteral); \
+        if (wrapped != original) scene_feed::vulkan_front::EntryWrapped(nameLiteral); \
         return wrapped; }
     MFG_VK_HOST_WRAP("vkGetSwapchainImagesKHR", GetSwapchainImagesTag, VkResult, VkDevice, VkSwapchainKHR, uint32_t*, VkImage*)
     MFG_VK_HOST_WRAP("vkAcquireNextImageKHR", AcquireNextImageTag, VkResult, VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*)

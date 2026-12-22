@@ -1584,11 +1584,8 @@ msgstr "Ställs in i spelet"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS tar bilden som spelet lämnar till sin egen uppskalare, så spelet bestämmer vilken upplösning DLSS skalar upp från: välj dess kvalitet (Kvalitet, Balanserad, Prestanda) i spelets grafikinställningar. Den här inställningen kommer tillbaka när spelets uppskalare är av."
 
-msgid "Game's resolution"
-msgstr "Spelets upplösning"
-
-msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
-msgstr "Upplösningen som DLSS skalar upp från, för ett spel utan egen DLSS-inställning. Ett Unity-spel i helskärm på DirectX 11-vägen ställs in på den av moddet och behåller den även när moddet tas bort: välj DLAA för att återgå till fönstrets storlek. Andra spel väljer sin egen upplösning: ställ in den som visas här i spelets inställningar. ”Spelets upplösning” lämnar spelet som det är. Ett DirectX 12-spel i helskärm med lägre upplösning än skärmens skalas upp till skärmens upplösning."
+msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
+msgstr "Upplösningen som DLSS skalar upp från, för ett spel utan egen DLSS-inställning. Ett Unity-spel i helskärm på DirectX 11-vägen ställs in på den av moddet och behåller den även när moddet tas bort: välj DLAA för att återgå till fönstrets storlek. Andra spel väljer sin egen upplösning: ställ in den som visas här i spelets inställningar. Ett DirectX 12-spel i helskärm med lägre upplösning än skärmens skalas upp till skärmens upplösning."
 
 msgid "Set the game's resolution to %s"
 msgstr "Ställ in spelets upplösning på %s"
@@ -1638,8 +1635,29 @@ msgstr "Subpixel-jitter"
 msgid "Moves the game's view by a fraction of a pixel each frame while DLSS runs, so DLSS can resolve fine detail. Turn it off if the picture shakes."
 msgstr "Flyttar spelets vy en bråkdel av en pixel varje bildruta medan DLSS körs, så att DLSS kan återge fina detaljer. Stäng av det om bilden skakar."
 
+msgid "Hold game at 60 FPS"
+msgstr "Håll spelet på 60 FPS"
+
+msgid "This game's physics follow its frame rate: above 60 FPS everything moves too fast. The mod holds the game itself at 60 FPS, and frame generation adds its frames on top. Turn it off only if another mod already takes care of the game's speed."
+msgstr "Spelets fysik följer bildfrekvensen: över 60 FPS rör sig allt för fort. Moddet håller själva spelet på 60 FPS och bildgenereringen lägger till sina bilder ovanpå. Stäng bara av om ett annat modd redan sköter spelets hastighet."
+
+msgid "Game speed"
+msgstr "Spelets hastighet"
+
+msgid "Left to another mod"
+msgstr "Sköts av ett annat modd"
+
+msgid "Held at 60 FPS"
+msgstr "Hålls på 60 FPS"
+
+msgid "Follows the frame rate"
+msgstr "Följer bildfrekvensen"
+
 msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
 msgstr "DirectX 12: texturer som spelet förberedde innan DLSS började skala upp behåller sin egen mip-bias tills spelet förbereder dem igen, till exempel efter att ett sparat spel har laddats."
+
+msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
+msgstr "DLSS är av: bilden är i 2D och saknar djup, som DLSS behöver. Bildgenereringen fungerar ändå. I ett 3D-spel startar DLSS när 3D-scenen visas på skärmen."
 
 msgid "DLSS and DLAA need sl.dlss.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder as well. Add them and restart the game."
 msgstr "DLSS och DLAA behöver även sl.dlss.dll och nvngx_dlss.dll i mappen RTXMFG-Streamline. Lägg till dem och starta om spelet."
@@ -1661,6 +1679,9 @@ msgstr "på kamerans rörelse"
 
 msgid "Upscaling"
 msgstr "Uppskalning"
+
+msgid "2D, no depth"
+msgstr "2D, inget djup"
 
 msgid "Waiting for the game's depth"
 msgstr "Väntar på spelets djupdata"
@@ -1689,11 +1710,14 @@ msgstr "Motor"
 msgid "tested with scene feed"
 msgstr "testad med scenmatning"
 
-msgid "new to scene feed: please send your log"
-msgstr "ny för scenmatning: skicka din logg"
+msgid "Vulkan on DirectX 12"
+msgstr "Vulkan på DirectX 12"
 
 msgid "DirectX 11 on DirectX 12"
 msgstr "DirectX 11 på DirectX 12"
+
+msgid "Vulkan game on a DirectX 12 presentation chain"
+msgstr "Vulkan-spel på en DirectX 12-presentationskedja"
 
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "DirectX 11-spel på en DirectX 12-presentationskedja"
@@ -1716,11 +1740,11 @@ msgstr "Hittat"
 msgid "reversed"
 msgstr "omvänt"
 
-msgid "Not found"
-msgstr "Hittades inte"
-
 msgid "generation runs on the picture alone"
 msgstr "genereringen körs på enbart bilden"
+
+msgid "Not found"
+msgstr "Hittades inte"
 
 msgid "Motion vectors"
 msgstr "Rörelsevektorer"
@@ -1761,6 +1785,9 @@ msgstr "Spelets bildrutegenerering"
 msgid "DLSS Frame Generation in its place"
 msgstr "DLSS Frame Generation i dess ställe"
 
+msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
+msgstr "Scenmatningen är av på grund av en fil i spelets mapp: %s. Om spelet inte har egen DLSS Frame Generation, flytta ut filen ur mappen och starta om spelet."
+
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "NVIDIAs drivrutin laddar ner filerna som DLSS Frame Generation behöver. Starta om spelet om en minut eller två."
 
@@ -1775,6 +1802,12 @@ msgstr "Mappen RTXMFG-Streamline som följer med MFG Unlocker saknas. Lägg till
 
 msgid "Or turn on XeMFG standalone."
 msgstr "Eller slå på Fristående XeMFG."
+
+msgid "DLSS Frame Generation needs NVIDIA driver 621.24 or newer in this game. Update the driver and restart the game, or put nvngx_dlssg.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder."
+msgstr "DLSS Frame Generation kräver NVIDIA-drivrutin 621.24 eller nyare i det här spelet. Uppdatera drivrutinen och starta om spelet, eller lägg nvngx_dlssg.dll och nvngx_dlss.dll i mappen RTXMFG-Streamline."
+
+msgid "DLSS Frame Generation could not start in this game. Press \"Save report to the log\", then send the log."
+msgstr "DLSS Frame Generation kunde inte starta i det här spelet. Tryck på \"Spara rapporten i loggen\" och skicka sedan loggen."
 
 msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game. Or turn on XeMFG standalone."
 msgstr "Scenmatningen behöver en bildrutegenerator. För DLSS Frame Generation: lägg Streamline-filerna i en RTXMFG-Streamline-mapp bredvid MFG Unlocker och starta om spelet. Eller slå på Fristående XeMFG."
@@ -2141,12 +2174,6 @@ msgstr "Väntar på Frame Generation"
 
 msgid "Restart with the matching single-module build. The current status protocol is older than this UI expects."
 msgstr "Starta om spelet med den matchande enmodulsversionen. Det aktuella statusprotokollet är äldre än vad menyn förväntar sig."
-
-msgid "5x MFG (experimental)"
-msgstr "5x MFG (experimentell)"
-
-msgid "6x MFG (experimental)"
-msgstr "6x MFG (experimentell)"
 
 msgid "Follow game"
 msgstr "Följ spelet"

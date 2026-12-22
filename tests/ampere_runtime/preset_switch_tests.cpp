@@ -553,7 +553,22 @@ void SettingFilterCases()
         "other keys bypass the filter");
     HookGetSetting(nullptr, nullptr, kSettingId, &setting);
     Check(filterCalls == 1 && originalCalls == 3, "the DLSS-G key never reaches the SR filter");
+    // V1.8.1: a filter per key, eight keys.
+    const SettingFilter second = [](uint32_t id, int32_t, Setting*, bool, HMODULE) noexcept -> int32_t
+    { return id == 0x10E41E01u ? 21 : 22; };
+    Check(SetSettingFilter(0x10E41E01u, second) && SetSettingFilter(0x10E41E03u, second), "a second filter takes its keys");
+    Check(HookGetSetting(nullptr, nullptr, 0x10E41E01u, &setting) == 21
+        && HookGetSetting(nullptr, nullptr, 0x10E41E03u, &setting) == 22 && filterCalls == 1,
+        "each key reaches its own filter");
+    Check(HookGetSetting(nullptr, nullptr, 0x10E41DF3u, &setting) == 7 && filterCalls == 2,
+        "the first filter keeps its key");
+    bool room = true;
+    for (uint32_t id = 1; id <= 5; ++id) room = room && SetSettingFilter(id, second);
+    Check(room && !SetSettingFilter(6, second), "eight keys fit and a ninth is refused");
+    Check(SetSettingFilter(5, second) && !SetSettingFilter(0, second), "a held key can be set again; key 0 is none");
     SetSettingFilter(0, nullptr);
+    Check(HookGetSetting(nullptr, nullptr, 0x10E41DF3u, &setting) == kSettingNotFound && filterCalls == 2,
+        "clearing removes every filter");
     gOriginal.store(nullptr);
 }
 

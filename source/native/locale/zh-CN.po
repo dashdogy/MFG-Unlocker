@@ -1585,11 +1585,8 @@ msgstr "在游戏中设置"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS 接收游戏交给其自身超分辨率工具的画面，因此 DLSS 放大所依据的分辨率由游戏决定：请在游戏的图形选项中选择其质量（质量、平衡、性能）。游戏的超分辨率工具关闭后，此设置会恢复。"
 
-msgid "Game's resolution"
-msgstr "游戏自身分辨率"
-
-msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
-msgstr "DLSS 放大所用的分辨率，适用于自身没有 DLSS 设置的游戏。通过 DirectX 11 路径全屏运行的 Unity 游戏由本模组直接设置为该分辨率，移除模组后游戏仍会保留：选择 DLAA 可恢复到窗口尺寸。其他游戏自行选择分辨率：请在游戏选项中设置此处显示的分辨率。“游戏自身分辨率”不改变游戏。全屏运行且分辨率低于显示器的 DirectX 12 游戏会被放大到显示器的分辨率。"
+msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
+msgstr "DLSS 放大所用的分辨率，适用于自身没有 DLSS 设置的游戏。通过 DirectX 11 路径全屏运行的 Unity 游戏由本模组直接设置为该分辨率，移除模组后游戏仍会保留：选择 DLAA 可恢复到窗口尺寸。其他游戏自行选择分辨率：请在游戏选项中设置此处显示的分辨率。全屏运行且分辨率低于显示器的 DirectX 12 游戏会被放大到显示器的分辨率。"
 
 msgid "Set the game's resolution to %s"
 msgstr "请将游戏分辨率设为 %s"
@@ -1639,8 +1636,29 @@ msgstr "亚像素抖动"
 msgid "Moves the game's view by a fraction of a pixel each frame while DLSS runs, so DLSS can resolve fine detail. Turn it off if the picture shakes."
 msgstr "在 DLSS 运行时，每帧将游戏画面偏移不到一个像素，使 DLSS 能还原精细细节。如果画面抖动，请将其关闭。"
 
+msgid "Hold game at 60 FPS"
+msgstr "将游戏保持在 60 FPS"
+
+msgid "This game's physics follow its frame rate: above 60 FPS everything moves too fast. The mod holds the game itself at 60 FPS, and frame generation adds its frames on top. Turn it off only if another mod already takes care of the game's speed."
+msgstr "此游戏的物理效果取决于帧率：超过 60 FPS 时，一切都会移动得过快。本模组将游戏本身保持在 60 FPS，帧生成再在此基础上增加帧。仅当其他模组已处理游戏速度时才关闭。"
+
+msgid "Game speed"
+msgstr "游戏速度"
+
+msgid "Left to another mod"
+msgstr "由其他模组处理"
+
+msgid "Held at 60 FPS"
+msgstr "保持在 60 FPS"
+
+msgid "Follows the frame rate"
+msgstr "随帧率变化"
+
 msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
 msgstr "DirectX 12：在 DLSS 开始放大之前游戏已设置好的纹理会保留自己的 Mip 偏移，直到游戏重新设置它们，例如读取存档后。"
+
+msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
+msgstr "DLSS 已关闭：当前画面是 2D，没有 DLSS 所需的深度。帧生成仍可使用。在 3D 游戏中，3D 场景出现在屏幕上后 DLSS 会自动启动。"
 
 msgid "DLSS and DLAA need sl.dlss.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder as well. Add them and restart the game."
 msgstr "DLSS 和 DLAA 还需要将 sl.dlss.dll 和 nvngx_dlss.dll 放入 RTXMFG-Streamline 文件夹。添加后请重启游戏。"
@@ -1662,6 +1680,9 @@ msgstr "基于摄像机运动"
 
 msgid "Upscaling"
 msgstr "超分辨率"
+
+msgid "2D, no depth"
+msgstr "2D，没有深度"
 
 msgid "Waiting for the game's depth"
 msgstr "正在等待游戏的深度"
@@ -1690,11 +1711,14 @@ msgstr "引擎"
 msgid "tested with scene feed"
 msgstr "已用场景馈送测试"
 
-msgid "new to scene feed: please send your log"
-msgstr "场景馈送尚未测试此引擎：请发送你的日志"
+msgid "Vulkan on DirectX 12"
+msgstr "Vulkan 运行于 DirectX 12"
 
 msgid "DirectX 11 on DirectX 12"
 msgstr "DirectX 11 运行于 DirectX 12"
+
+msgid "Vulkan game on a DirectX 12 presentation chain"
+msgstr "Vulkan 游戏运行在 DirectX 12 呈现链上"
 
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "DirectX 11 游戏运行在 DirectX 12 呈现链上"
@@ -1717,11 +1741,11 @@ msgstr "已找到"
 msgid "reversed"
 msgstr "反向"
 
-msgid "Not found"
-msgstr "未找到"
-
 msgid "generation runs on the picture alone"
 msgstr "帧生成仅依据画面运行"
+
+msgid "Not found"
+msgstr "未找到"
 
 msgid "Motion vectors"
 msgstr "运动矢量"
@@ -1762,6 +1786,9 @@ msgstr "游戏帧生成"
 msgid "DLSS Frame Generation in its place"
 msgstr "由 DLSS Frame Generation 代替"
 
+msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
+msgstr "游戏文件夹中的一个文件导致场景馈送关闭：%s。如果此游戏本身没有 DLSS Frame Generation，请将该文件移出文件夹，然后重启游戏。"
+
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "NVIDIA 驱动正在下载 DLSS Frame Generation 所需的文件。请在一两分钟后重启游戏。"
 
@@ -1776,6 +1803,12 @@ msgstr "MFG Unlocker 自带的 RTXMFG-Streamline 文件夹不见了。请把它�
 
 msgid "Or turn on XeMFG standalone."
 msgstr "或者开启“独立 XeMFG”。"
+
+msgid "DLSS Frame Generation needs NVIDIA driver 621.24 or newer in this game. Update the driver and restart the game, or put nvngx_dlssg.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder."
+msgstr "此游戏中的 DLSS Frame Generation 需要 NVIDIA 驱动程序 621.24 或更高版本。请更新驱动程序并重启游戏，或将 nvngx_dlssg.dll 和 nvngx_dlss.dll 放入 RTXMFG-Streamline 文件夹。"
+
+msgid "DLSS Frame Generation could not start in this game. Press \"Save report to the log\", then send the log."
+msgstr "DLSS Frame Generation 无法在此游戏中启动。请点击“将报告保存到日志”，然后发送日志。"
 
 msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game. Or turn on XeMFG standalone."
 msgstr "场景馈送需要一个帧生成器。如需使用 DLSS Frame Generation，请将 Streamline 文件放入 MFG Unlocker 旁边的 RTXMFG-Streamline 文件夹，然后重启游戏。或者开启“独立 XeMFG”。"
@@ -2142,12 +2175,6 @@ msgstr "正在等待帧生成"
 
 msgid "Restart with the matching single-module build. The current status protocol is older than this UI expects."
 msgstr "请使用匹配的单模块版本重启游戏。当前状态协议版本低于此界面的要求。"
-
-msgid "5x MFG (experimental)"
-msgstr "5x MFG（实验性）"
-
-msgid "6x MFG (experimental)"
-msgstr "6x MFG（实验性）"
 
 msgid "Follow game"
 msgstr "跟随游戏"

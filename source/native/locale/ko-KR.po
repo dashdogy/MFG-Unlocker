@@ -1586,11 +1586,8 @@ msgstr "게임에서 설정"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS는 게임이 자체 업스케일러에 전달하는 프레임을 사용하므로 입력 해상도는 게임이 결정합니다. 게임의 그래픽 옵션에서 품질 모드(품질, 균형, 성능)를 선택하세요. 게임 자체의 업스케일러를 끄면 이 설정이 다시 나타납니다."
 
-msgid "Game's resolution"
-msgstr "게임 해상도"
-
-msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
-msgstr "자체 DLSS 설정이 없는 게임에서 DLSS가 업스케일할 원본 해상도입니다. DirectX 11 경로를 사용하는 전체 화면 Unity 게임에서는 모드가 이 해상도를 설정하며, 모드를 제거해도 설정이 유지됩니다. 창 크기로 되돌리려면 DLAA를 선택하세요. 다른 게임에서는 게임이 직접 해상도를 결정하므로 게임 옵션에서 여기에 표시된 해상도를 설정하세요. ‘게임 해상도’를 선택하면 현재 해상도를 유지합니다. DirectX 12 게임을 디스플레이보다 낮은 해상도로 전체 화면에서 실행하면 디스플레이 해상도까지 업스케일합니다."
+msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
+msgstr "자체 DLSS 설정이 없는 게임에서 DLSS가 업스케일할 원본 해상도입니다. DirectX 11 경로를 사용하는 전체 화면 Unity 게임에서는 모드가 이 해상도를 설정하며, 모드를 제거해도 설정이 유지됩니다. 창 크기로 되돌리려면 DLAA를 선택하세요. 다른 게임에서는 게임이 직접 해상도를 결정하므로 게임 옵션에서 여기에 표시된 해상도를 설정하세요. DirectX 12 게임을 디스플레이보다 낮은 해상도로 전체 화면에서 실행하면 디스플레이 해상도까지 업스케일합니다."
 
 msgid "Set the game's resolution to %s"
 msgstr "게임 해상도를 %s로 설정하세요"
@@ -1640,8 +1637,29 @@ msgstr "서브픽셀 지터"
 msgid "Moves the game's view by a fraction of a pixel each frame while DLSS runs, so DLSS can resolve fine detail. Turn it off if the picture shakes."
 msgstr "DLSS를 실행하는 동안 매 프레임 시점을 한 픽셀보다 작게 이동해 미세한 디테일을 복원합니다. 화면이 흔들리면 끄세요."
 
+msgid "Hold game at 60 FPS"
+msgstr "게임을 60 FPS로 유지"
+
+msgid "This game's physics follow its frame rate: above 60 FPS everything moves too fast. The mod holds the game itself at 60 FPS, and frame generation adds its frames on top. Turn it off only if another mod already takes care of the game's speed."
+msgstr "이 게임의 물리 효과는 프레임 속도를 따르므로 60 FPS를 넘으면 모든 것이 너무 빠르게 움직입니다. 모드가 게임 자체를 60 FPS로 유지하고 프레임 생성이 그 위에 프레임을 더합니다. 다른 모드가 이미 게임 속도를 처리하는 경우에만 끄세요."
+
+msgid "Game speed"
+msgstr "게임 속도"
+
+msgid "Left to another mod"
+msgstr "다른 모드가 처리"
+
+msgid "Held at 60 FPS"
+msgstr "60 FPS로 유지"
+
+msgid "Follows the frame rate"
+msgstr "프레임 속도를 따름"
+
 msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
 msgstr "DirectX 12: DLSS가 업스케일링을 시작하기 전에 게임이 준비한 텍스처는 게임이 다시 준비할 때까지(예: 저장 파일을 불러온 뒤) 자체 밉 바이어스를 유지합니다."
+
+msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
+msgstr "DLSS가 꺼져 있습니다. 이 화면은 2D라서 DLSS에 필요한 깊이 정보가 없습니다. 프레임 생성은 계속 작동합니다. 3D 게임에서는 3D 장면이 화면에 나오면 DLSS가 시작됩니다."
 
 msgid "DLSS and DLAA need sl.dlss.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder as well. Add them and restart the game."
 msgstr "DLSS와 DLAA를 사용하려면 RTXMFG-Streamline 폴더에 sl.dlss.dll과 nvngx_dlss.dll도 있어야 합니다. 파일을 추가한 뒤 게임을 다시 시작하세요."
@@ -1663,6 +1681,9 @@ msgstr "카메라 움직임 기반"
 
 msgid "Upscaling"
 msgstr "업스케일링"
+
+msgid "2D, no depth"
+msgstr "2D, 깊이 정보 없음"
 
 msgid "Waiting for the game's depth"
 msgstr "게임의 깊이 정보 대기 중"
@@ -1691,11 +1712,14 @@ msgstr "엔진"
 msgid "tested with scene feed"
 msgstr "장면 입력 기능으로 테스트함"
 
-msgid "new to scene feed: please send your log"
-msgstr "장면 입력 기능을 처음 사용하는 게임입니다. 로그를 보내 주세요"
+msgid "Vulkan on DirectX 12"
+msgstr "DirectX 12 기반 Vulkan"
 
 msgid "DirectX 11 on DirectX 12"
 msgstr "DirectX 12 기반 DirectX 11"
+
+msgid "Vulkan game on a DirectX 12 presentation chain"
+msgstr "DirectX 12 스왑 체인으로 출력하는 Vulkan 게임"
 
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "DirectX 12 스왑 체인으로 출력하는 DirectX 11 게임"
@@ -1718,11 +1742,11 @@ msgstr "찾음"
 msgid "reversed"
 msgstr "반전됨"
 
-msgid "Not found"
-msgstr "찾지 못함"
-
 msgid "generation runs on the picture alone"
 msgstr "화면만으로 프레임 생성"
+
+msgid "Not found"
+msgstr "찾지 못함"
 
 msgid "Motion vectors"
 msgstr "모션 벡터"
@@ -1763,6 +1787,9 @@ msgstr "게임 프레임 생성"
 msgid "DLSS Frame Generation in its place"
 msgstr "DLSS 프레임 생성으로 대체"
 
+msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
+msgstr "게임 폴더에 있는 파일 때문에 장면 입력이 꺼져 있습니다: %s. 이 게임에 자체 DLSS 프레임 생성이 없다면 해당 파일을 폴더 밖으로 옮긴 다음 게임을 다시 시작하세요."
+
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "NVIDIA 드라이버가 DLSS 프레임 생성에 필요한 파일을 다운로드하고 있습니다. 1~2분 후에 게임을 다시 시작하세요."
 
@@ -1777,6 +1804,12 @@ msgstr "MFG Unlocker에 포함된 RTXMFG-Streamline 폴더가 없습니다. MFG 
 
 msgid "Or turn on XeMFG standalone."
 msgstr "또는 독립 XeMFG를 켜세요."
+
+msgid "DLSS Frame Generation needs NVIDIA driver 621.24 or newer in this game. Update the driver and restart the game, or put nvngx_dlssg.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder."
+msgstr "이 게임에서 DLSS 프레임 생성을 사용하려면 NVIDIA 드라이버 621.24 이상이 필요합니다. 드라이버를 업데이트하고 게임을 다시 시작하거나, nvngx_dlssg.dll과 nvngx_dlss.dll을 RTXMFG-Streamline 폴더에 넣으세요."
+
+msgid "DLSS Frame Generation could not start in this game. Press \"Save report to the log\", then send the log."
+msgstr "이 게임에서 DLSS 프레임 생성을 시작하지 못했습니다. \"로그에 보고서 저장\"을 누른 다음 로그를 보내 주세요."
 
 msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game. Or turn on XeMFG standalone."
 msgstr "장면 입력에는 프레임 생성기가 필요합니다. DLSS 프레임 생성을 사용하려면 MFG Unlocker와 같은 위치에 RTXMFG-Streamline 폴더를 만들고 Streamline 파일을 넣은 다음 게임을 다시 시작하세요. 또는 독립 XeMFG를 켜세요."
@@ -2143,12 +2176,6 @@ msgstr "프레임 생성 대기 중"
 
 msgid "Restart with the matching single-module build. The current status protocol is older than this UI expects."
 msgstr "일치하는 단일 모듈 빌드로 재시작하세요. 현재 상태 프로토콜이 이 UI에서 요구하는 버전보다 오래되었습니다."
-
-msgid "5x MFG (experimental)"
-msgstr "5x MFG (실험적)"
-
-msgid "6x MFG (experimental)"
-msgstr "6x MFG (실험적)"
 
 msgid "Follow game"
 msgstr "게임 설정 따름"

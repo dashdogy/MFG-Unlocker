@@ -923,6 +923,25 @@ void Provider()
     const std::vector<std::wstring> none{L"readme.txt", L"backup.dll.bak", L".dll"};
     CHECK(OptiscalerDlssgPick(none, allExport).empty());
     CHECK(IsDll(L"a.DLL") && !IsDll(L".dll") && !IsDll(L"dll"));
+    // sdkreplace.1: Indiana Jones on an RX 6700 XT (23 Dec 2026): FakeXEMFG's DLL, loaded before Intel's, is not XeFG.
+    CHECK(IsDlssgReplacement(L"E:\\Indiana Jones and the Great Circle (2024)\\The Great Circle\\OptiScaler\\custom\\"
+                             L"XeMFG XMX\\dlssg\\dlssg_to_xefg_intel_is_better.dll", false));
+    CHECK(IsDlssgReplacement(L"C:/Game/CUSTOM/fake/DLSSG/other.dll", false));
+    // Anywhere else its NGX exports tell, under Intel's name too.
+    CHECK(IsDlssgReplacement(L"C:\\Game\\dlssg_to_xefg_intel_is_better.dll", true));
+    CHECK(IsDlssgReplacement(L"C:\\Game\\libxess_fg.dll", true));
+    CHECK(IsDlssgReplacement(L"", true));
+    // Intel's pair stays eligible where OptiScaler and players keep it, that folder included.
+    for (const wchar_t* path : {L"C:\\Game\\libxess_fg.dll", L"C:\\Game\\OptiScaler\\libxess_fg.dll",
+                                L"C:\\Game\\OptiScaler\\libxell.dll", L"C:\\Game\\RTXMFG-XeSS\\libxess_fg.dll",
+                                L"C:\\Game\\OptiScaler\\custom\\MFGUnlocker\\dlssg\\libxess_fg.dll",
+                                L"C:\\Game\\OptiScaler\\custom\\MFGUnlocker\\dlssg\\LibXeLL.dll"})
+        CHECK(!IsDlssgReplacement(path, false));
+    // Only that exact folder shape: a renamed XeFG elsewhere, a shorter path and no path at all say nothing.
+    for (const wchar_t* path : {L"C:\\Game\\xefg_renamed.dll", L"C:\\Game\\dlssg\\xefg.dll", L"C:\\custom\\dlssg\\xefg.dll",
+                                L"C:\\custom\\a\\b\\dlssg\\xefg.dll", L"C:\\custom\\a\\dlssg\\b\\xefg.dll",
+                                L"dlssg\\xefg.dll", L"xefg.dll", L""})
+        CHECK(!IsDlssgReplacement(path, false));
     // D3D12: back-buffer copies and outputs in the UAV-capable member of the back buffer's group.
     CHECK(ColorFormat(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) == DXGI_FORMAT_R8G8B8A8_UNORM);
     CHECK(ColorFormat(DXGI_FORMAT_R8G8B8A8_TYPELESS) == DXGI_FORMAT_R8G8B8A8_UNORM);

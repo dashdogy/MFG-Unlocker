@@ -1,4 +1,4 @@
-# Universal MFG Unlocker V1.8.0
+# Universal MFG Unlocker V1.8.1
 
 **README** · [Install](docs/install.md) · [Using the menu](docs/menu.md) · [Game compatibility](docs/compatibility.md) · [Games without DLSS](docs/scene-feed.md) · [OptiScaler](docs/optiscaler.md) · [XeMFG](docs/xemfg.md) · [Troubleshooting](docs/troubleshooting.md)
 
@@ -9,9 +9,9 @@ own or through [OptiScaler](docs/optiscaler.md). RTX 50
 cards run DLSS MFG natively, so MFG Unlocker changes nothing in NVIDIA's code
 there and only adds its menu controls.
 
-New in V1.8.0, it also brings **DLSS, DLAA and DLSS Frame Generation to DirectX
-11 and DirectX 12 games that never had them**. It isn't limited to a list of
-games. See [Games without DLSS](docs/scene-feed.md).
+It also brings **DLSS, DLAA and DLSS Frame Generation to DirectX 11 and DirectX
+12 games that never had them**, and DLSS Frame Generation to Vulkan games. It
+isn't limited to a list of games. See [Games without DLSS](docs/scene-feed.md).
 
 It also runs **XeSS Multi Frame Generation (XeMFG)** on NVIDIA, AMD and Intel
 GPUs, on its own ([XeMFG standalone](docs/xemfg.md#xemfg-standalone),
@@ -27,7 +27,7 @@ If this mod helps you, [help me get through university on Ko-fi](https://ko-fi.c
 
 ## Quick start
 
-1. Download `MFGUnlocker-v1.8.0.zip` from
+1. Download `MFGUnlocker-v1.8.1.zip` from
    [Releases](https://github.com/dashdogy/MFG-Unlocker/releases) and extract it.
 2. Rename `MFGUnlocker.dll` to a filename the game loads early, usually
    `version.dll` or `winmm.dll`. [Game compatibility](docs/compatibility.md)
@@ -45,35 +45,34 @@ filename, upgrading and uninstalling. To use OptiScaler, see
 [OptiScaler](docs/optiscaler.md). MFG Unlocker is not supported in games with
 [anti-cheat](docs/compatibility.md#games-with-anti-cheat).
 
-## What's new in V1.8.0
+## What's new in V1.8.1
 
-- **[Games without DLSS](docs/scene-feed.md):** DLSS, DLAA and DLSS Frame
-  Generation up to 6x in DirectX 11 and DirectX 12 games that never had them,
-  across Unity, Unreal Engine and many other engines. The mod finds the game's
-  depth, motion vectors and camera by itself, so it needs no profile for each
-  game. XeMFG works there too, on any GPU.
-- **Games with only FSR or XeSS** can run DLSS and DLSS Frame Generation from
-  the game's own upscaler.
-- **[OptiScaler](docs/optiscaler.md#scene-feed)** can take these games' frames
-  for its own upscalers and frame generation, so FSR and XeSS upscaling reach
-  them on AMD and Intel cards.
-- **Off** joins the multipliers for DLSS Frame Generation and XeMFG, for DLSS
-  without generated frames, and **Up to** caps the multiplier NVIDIA's Dynamic
-  MFG may use. Both apply while the game runs.
-- **RTX 30:** generated frames reach the screen in games where they were made
-  but not shown, and The First Descendant keeps its full multiplier.
-- **XeMFG standalone** can block the game's HUD-less image, go back to its own
-  swap chain for Dynamic (Phantom Blade Zero), and no longer shows stale frames
-  when a Vulkan game's HUD changes.
-- **The Witcher 3:** path-traced hair no longer fills video memory when wolves
-  appear, and it works beside mods that hook DirectX 12 first.
-- **Menu:** Status sits beside the controls with FPS and latency on top, the
-  mouse and keyboard stay in the menu while it is open, and DLSS 5 looks from
-  RenoDX and OptiScaler carry over as presets.
-- **One folder:** settings and logs now live in `MFG-Unlocker` beside the game's
-  executable. Your existing files move there on the first launch.
-- **Spanish** translation by [daviddaco1](https://github.com/daviddaco1) and
-  **Korean** translation by [tyfa-sys](https://github.com/tyfa-sys).
+**[DLSS and frame generation in games that never had them](docs/scene-feed.md)**,
+a bunch of bugfixes for V1.8.0:
+
+- **[Vulkan games](docs/scene-feed.md#vulkan-games)** without DLSS Frame
+  Generation get it too, up to 6x, or XeMFG. The mod reads the game's own DLSS,
+  FSR or XeSS, or finds the depth and motion itself.
+- **Fallout 4** runs with DLSS upscaling and frame generation. The game itself is
+  held at 60 FPS, so its physics keep their speed.
+- **Elden Ring:** the DLSS quality now sets the resolution the game renders at.
+- **Unreal Engine games on DirectX 12:** DLSS takes the place of the game's TAA or
+  TSR, and the DLSS quality sets the render scale.
+- **Unity games** on the Universal Render Pipeline upscale with DLSS without
+  OptiScaler, and interfaces and subtitles hold still in more games.
+- **Performance** is the default DLSS quality in games without DLSS.
+- **DLSS starts without the NVIDIA app's override** in games that never had it.
+- **RTX 30 and RTX 20** go past 2x beside ReShade again, and with OptiScaler's
+  other frame generators.
+- **The menu opens in more games:** as `dxgi.dll`, in games whose engine loads
+  DirectX by itself, and in DirectX 11 games that upscale through DirectX 12. It
+  no longer stays empty after some starts.
+- **XeMFG's Dynamic multiplier** set to **At least** comes back down under V-Sync.
+- **PC latency** shows in PresentMon and overlays built on it.
+
+Your game doesn't have to be on a list. Try it, and see
+[a few examples](docs/scene-feed.md#which-games-can-i-use-it-in) with the filename each one
+uses.
 
 The full list, and every earlier release, is in the [changelog](CHANGELOG.md).
 

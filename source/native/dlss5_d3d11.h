@@ -37,6 +37,9 @@ struct Api {
     dlss5::Api d3d12{};
     // Its D3D12 Init_Ext for the bridge device, resolved once, when the device is made.
     InitResolver init = nullptr;
+    // dlss11preset.1: the feature evaluated in place of the game's (its preset switched live, dlss_sr.h). Null: the game's.
+    // DLSS 5 keeps to the game's own handle.
+    const NVSDK_NGX_Handle* target = nullptr;
 };
 // A game SR/RR Create on the D3D11 route succeeded (its keys read before the call).
 void GameCreated(const NVSDK_NGX_Handle* handle, const dlss_sr::CreateKeys& keys) noexcept;

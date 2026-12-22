@@ -21,6 +21,16 @@ inline std::atomic<uint64_t> gVulkanFrames{0};
 inline std::atomic<uint64_t> gRenderedFrames{0};
 inline std::atomic<bool> gDxgiHooked{false};
 inline std::atomic<bool> gVulkanHooked{false};
+// pclping.1: a posted message another part of the mod waits for (0: none), and what to call when a window the menu is
+// attached to gets it: on the window's thread, before the game, which gets the message as well.
+using MessageSeen = void (*)() noexcept;
+inline std::atomic<MessageSeen> gWatchedMessageSeen{nullptr};
+inline std::atomic<UINT> gWatchedMessage{0};
+inline void WatchMessage(UINT message, MessageSeen seen) noexcept
+{
+    gWatchedMessageSeen.store(seen, std::memory_order_relaxed);
+    gWatchedMessage.store(message, std::memory_order_release);
+}
 inline thread_local bool gInsideOverlay = false;
 // Set while the Vulkan overlay forwards a present to the next layer and no other InternalScope is open.
 // OptiScaler's XeFG-on-Vulkan interop presents XeFG's real frame from inside that call, on XeFG's D3D12 output chain.

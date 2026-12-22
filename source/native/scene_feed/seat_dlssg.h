@@ -24,6 +24,15 @@ namespace scene_feed::seat_dlssg
 // "driver_files_downloaded" (restart to use them), "driver_files_not_downloaded", and with DriverFiles=0
 // "missing_sl.dlss_g.dll", ...).
 bool Available(const char*& why) noexcept;
+// The seat can be tried, its folder holds no DLSS-G model, and NVIDIA's cache has one.
+bool ModelFromCache() noexcept;
+// Registers the filter that answers NGX's reads of the NVIDIA app's DLSS override (model_override_policy.h). While the
+// seat starts, for the models its folder lacks. Outside that, for DLSS-G alone and only where `game` says so: a game with
+// DLSS of its own starts NGX before the seat does, and NGX keeps the first model a process loads for a feature. Never
+// for DLSS there: such a game keeps the version it ships. Only stores pointers.
+void AnswerModelOverride(bool (*game)() noexcept) noexcept;
+// Places the read hook that filter needs, for a game about to start NGX itself where nothing else does.
+void PrepareModelOverride() noexcept;
 // The folder searched: [SceneFeed] StreamlinePath, else "RTXMFG-Streamline" beside the mod's DLL, else beside the
 // game's executable.
 const wchar_t* Folder() noexcept;

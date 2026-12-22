@@ -390,6 +390,7 @@ void Session(int32_t appResult, int32_t globalResult, uint32_t driverValue, Kind
     testing::Reset();
     testing::SetClock(&TestClock);
     testing::SetProviderCheck(&TestProvider);
+    gDrsHookReady.store(true);   // as after PrepareForDevice or PrepareForVulkan, which come before the provider's reads
     gProviderCreates.clear(); gLiveHandles.clear(); gReleased.clear();
     gBadReleases = 0;
     for (auto& provider : gProviders) provider = {};
@@ -401,6 +402,24 @@ void Session(int32_t appResult, int32_t globalResult, uint32_t driverValue, Kind
 }
 
 auto* const kCommand = reinterpret_cast<ID3D12GraphicsCommandList*>(0x1234);
+
+// V1.8.1: the read hook in place for a DirectX 11 game's NGX start, whose Creates get no hint of ours: a preset picked in
+// the menu leaves the NVIDIA app's alone there, and takes over as before once the hook is ready for our Creates.
+void HookOfAnotherApiCases()
+{
+    for (const Kind kind : {Kind::eSuperResolution, Kind::eRayReconstruction})
+    {
+        Session(dlssg_preset::kSettingNotFound, dlssg_preset::kOk, kDrsLatest, kind);
+        gDrsHookReady.store(false);
+        SetRequested(kPresetK);
+        SetRequestedRr(kRrPresetE);
+        ProviderInitialize(kind);
+        Check(Provider(kind).drs == kDrsLatest, "hook not ready for our Creates: the driver's preset stands");
+        gDrsHookReady.store(true);
+        ProviderInitialize(kind);
+        Check(Provider(kind).drs == 0, "hook ready: the driver's preset gives way to the menu's");
+    }
+}
 
 // Preset selected at game start, NVIDIA app "latest" set globally: the
 // provider's read is answered "not set", and the hints switch live.
@@ -799,6 +818,7 @@ void VulkanCases()
 {
     Session(dlssg_preset::kSettingNotFound, dlssg_preset::kOk, kDrsLatest);
     gVkCreate = {}; gVkCreate1 = {}; gInstallerDevices.clear();
+    gDrsHookReady.store(false);
     SetDrsHookInstaller(&TestInstaller);
     SetRequested(kPresetK);
     FakeParameters parameters = GameParameters();
@@ -852,6 +872,7 @@ void VulkanCases()
     // RR through CreateFeature (no VkDevice), selected at start.
     Session(dlssg_preset::kSettingNotFound, dlssg_preset::kOk, kDrsLatest, Kind::eRayReconstruction);
     gVkCreate = {}; gVkCreate1 = {}; gInstallerDevices.clear();
+    gDrsHookReady.store(false);
     SetDrsHookInstaller(&TestInstaller);
     PrepareForVulkan();
     PrepareForVulkan();
@@ -884,6 +905,176 @@ void VulkanCases()
         "CreateFeature1 without its VkDevice is refused, never forwarded");
     SetDrsHookInstaller(nullptr);
 }
+
+// dlss11preset.1: the runtime's D3D11 entries, beside the D3D12 ones the scene feed uses in the same process.
+struct D3D11Call { unsigned creates = 0, releases = 0; ID3D11DeviceContext* context = nullptr; bool refuseHint = false; };
+D3D11Call gD3D11;
+NVSDK_NGX_Result NVSDK_CONV FakeCreate11(ID3D11DeviceContext* context, NVSDK_NGX_Feature feature,
+    const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** output)
+{
+    ++gD3D11.creates; gD3D11.context = context;
+    if (gD3D11.refuseHint && HintOf(parameters, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality))
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    return FakeCreate(nullptr, feature, parameters, output);
+}
+NVSDK_NGX_Result NVSDK_CONV FakeRelease11(NVSDK_NGX_Handle* handle) { ++gD3D11.releases; return FakeRelease(handle); }
+ID3D11DeviceContext* const kGameContext = reinterpret_cast<ID3D11DeviceContext*>(0xC001);
+ID3D11DeviceContext* const kEvaluateContext = reinterpret_cast<ID3D11DeviceContext*>(0xC002);
+CreateCall D3D11CallOn(ID3D11DeviceContext* context)
+{
+    CreateCall call{};
+    call.api = CreateApi::eD3D11;
+    call.d3d11 = &FakeCreate11;
+    call.command = context;
+    return call;
+}
+// What NGX_D3D11_CREATE_DLSS_EXT sets: no node masks.
+FakeParameters D3D11Parameters()
+{
+    FakeParameters parameters;
+    parameters.Set(NVSDK_NGX_Parameter_Width, 2560u);
+    parameters.Set(NVSDK_NGX_Parameter_Height, 1440u);
+    parameters.Set(NVSDK_NGX_Parameter_OutWidth, 3840u);
+    parameters.Set(NVSDK_NGX_Parameter_OutHeight, 2160u);
+    parameters.Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxQuality));
+    parameters.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, 0x0b);
+    parameters.Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 0);
+    return parameters;
+}
+
+void D3D11Cases()
+{
+    constexpr size_t kRoute = kD3D11Routes;
+    Session(dlssg_preset::kSettingNotFound, dlssg_preset::kSettingNotFound, 0);
+    gD3D11 = {}; gInstallerDevices.clear();
+    gDrsHookReady.store(false);
+    SetDrsHookInstaller(&TestInstaller);
+    SetRequested(kPresetL);
+    FakeParameters parameters = D3D11Parameters();
+    NVSDK_NGX_Handle* game = nullptr;
+    Check(Create(kRoute, D3D11CallOn(kGameContext), NVSDK_NGX_Feature_SuperSampling, &parameters, &game)
+        == NVSDK_NGX_Result_Success && game && gD3D11.creates == 1 && gD3D11.context == kGameContext,
+        "D3D11 SR Create enters D3D11's CreateFeature on the game's context");
+    Check(gProviderCreates.back().preset == kPresetL && Read().detected && Read().counters.liveSr == 1
+        && !(gProviderCreates.back().keys.present & CreateKeys::eCreationNodeMask),
+        "D3D11 SR detected with the selected L; no node mask is made up");
+    Check(gInstallerDevices.empty() && !gDrsHookReady.load(), "a D3D11 Create places no driver hook");
+    Check(Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters) == game && Read().running,
+        "same selection: the game's D3D11 handle");
+
+    SetRequested(kPresetK);
+    const auto* replacement = Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters);
+    Check(replacement != game && gD3D11.creates == 2 && gD3D11.context == kEvaluateContext
+        && gProviderCreates.back().preset == kPresetK && Read().primary.activePreset == kPresetK,
+        "a live change re-creates K through D3D11 on the Evaluate's context");
+    Check(Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters) == replacement,
+        "later D3D11 Evaluates reach the K feature");
+
+    // The scene feed's D3D12 DLSS in the same process: neither API releases the other's replaced handle.
+    SetRequested(kPresetL);
+    Check(Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters) == game && gD3D11.creates == 2,
+        "back to L: the game's own handle, no Create");
+    FakeParameters feedParameters = GameParameters();
+    NVSDK_NGX_Handle* feed = nullptr;
+    Check(Create(0, &FakeCreate, kCommand, NVSDK_NGX_Feature_SuperSampling, &feedParameters, &feed) == NVSDK_NGX_Result_Success
+        && feed && Read().counters.liveSr == 2, "a D3D12 feature beside it");
+    for (int i = 0; i != 5; ++i) Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters);
+    gNow += 300;
+    Evaluate(0, &FakeCreate, &FakeRelease, kCommand, feed, &feedParameters);
+    Check(gReleased.empty(), "a D3D12 Evaluate leaves D3D11's replaced handle alone");
+    Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters);
+    Check(gReleased.size() == 1 && gReleased[0] == reinterpret_cast<uintptr_t>(replacement) && gD3D11.releases == 1,
+        "the next D3D11 one releases it through D3D11's Release");
+
+    const size_t creates = gProviderCreates.size();
+    SetRequested(kPresetM);
+    Check(Evaluate(kRoute, &FakeCreate, &FakeRelease, kCommand, game, &parameters) == game && gProviderCreates.size() == creates
+        && Read().primary.unavailable == Unavailable::eCreateFailed, "a D3D12 Evaluate never re-creates a D3D11 feature");
+    SetRequested(kPresetJ);
+    Check(Evaluate(kRoute, D3D11CallOn(nullptr), &FakeRelease11, game, &parameters) == game && gProviderCreates.size() == creates,
+        "without an immediate context the game's handle stays");
+    BeforeRelease(kRoute, &FakeRelease11, game);
+    AfterRelease(kRoute, game, FakeRelease11(game));
+    BeforeRelease(0, &FakeRelease, feed);
+    AfterRelease(0, feed, FakeRelease(feed));
+    Check(gLiveHandles.empty() && gBadReleases == 0 && Read().counters.liveSr == 0 && gD3D11.releases == 2,
+        "every feature released once, each through its own API");
+
+    // The NVIDIA app's preset, read before any hook of ours: it stands, and is said to.
+    Session(dlssg_preset::kSettingNotFound, dlssg_preset::kOk, kDrsLatest);
+    gD3D11 = {};
+    gDrsHookReady.store(false);
+    SetRequested(kPresetL);
+    parameters = D3D11Parameters();
+    game = nullptr;
+    Check(Create(kRoute, D3D11CallOn(kGameContext), NVSDK_NGX_Feature_SuperSampling, &parameters, &game)
+        == NVSDK_NGX_Result_Success && gProviderCreates.back().preset == kPresetK && Read().sr.fixedByDriver,
+        "the NVIDIA app's preset outranks the selection on D3D11");
+    SetRequested(kPresetM);
+    Check(Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters) == game && gD3D11.creates == 1
+        && Read().primary.unavailable == Unavailable::eDriverOverride, "and no live switch is tried against it");
+    BeforeRelease(kRoute, &FakeRelease11, game);
+    AfterRelease(kRoute, game, FakeRelease11(game));
+
+    // Game/driver, with the NVIDIA app's preset set: detected, and everything else as without us. A hint of ours would leave
+    // its keys in the block (an absent one is put back as 0), so the same block means nothing was written.
+    Session(dlssg_preset::kSettingNotFound, dlssg_preset::kOk, kDrsLatest);
+    gD3D11 = {};
+    SetRequested(kGameOrDriver);
+    parameters = D3D11Parameters();
+    const size_t keys = parameters.values.size();
+    game = nullptr;
+    Check(Create(kRoute, D3D11CallOn(kGameContext), NVSDK_NGX_Feature_SuperSampling, &parameters, &game)
+        == NVSDK_NGX_Result_Success && gD3D11.creates == 1 && gProviderCreates.back().hintSeen == 0
+        && gProviderCreates.back().preset == kPresetK && Read().detected && Read().primary.activePreset == 0,
+        "game/driver: detected, no hint sent, the NVIDIA app's preset stands");
+    for (int i = 0; i != 10; ++i)
+    {
+        gNow += 300;
+        if (Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters) != game) ++gBadReleases;
+    }
+    Check(gBadReleases == 0 && gD3D11.creates == 1 && gReleased.empty() && parameters.values.size() == keys,
+        "game/driver: every Evaluate gets the game's handle; no feature made, none released, no parameter written");
+    BeforeRelease(kRoute, &FakeRelease11, game);
+    AfterRelease(kRoute, game, FakeRelease11(game));
+    Check(gLiveHandles.empty() && gBadReleases == 0 && gD3D11.releases == 1, "game/driver: one Release, the game's own");
+
+    // A DLSS that refuses the preset, at the game's Create and at a live switch: the game keeps its own feature.
+    Session(dlssg_preset::kSettingNotFound, dlssg_preset::kSettingNotFound, 0);
+    gD3D11 = {};
+    gD3D11.refuseHint = true;
+    SetRequested(kPresetL);
+    parameters = D3D11Parameters();
+    game = nullptr;
+    Check(Create(kRoute, D3D11CallOn(kGameContext), NVSDK_NGX_Feature_SuperSampling, &parameters, &game)
+        == NVSDK_NGX_Result_Success && game && gD3D11.creates == 2 && gProviderCreates.back().hintSeen == 0
+        && Read().createRetries == 1 && Read().primary.activePreset == kGameOrDriver,
+        "a refused preset: the same Create call returns the game's own feature");
+    Check(Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters) == game && gD3D11.creates == 3
+        && Read().primary.unavailable == Unavailable::eCreateFailed, "refused live too: that Evaluate runs the game's handle");
+    Check(Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters) == game && gD3D11.creates == 3,
+        "and it is not tried again every frame");
+
+    // Two features at once (two views): each has its own replacement, and one's Release leaves the other's alone.
+    gD3D11.refuseHint = false;
+    FakeParameters otherParameters = D3D11Parameters();
+    NVSDK_NGX_Handle* other = nullptr;
+    SetRequested(kGameOrDriver);
+    Check(Create(kRoute, D3D11CallOn(kGameContext), NVSDK_NGX_Feature_SuperSampling, &otherParameters, &other)
+        == NVSDK_NGX_Result_Success && other && other != game && Read().counters.liveSr == 2, "a second D3D11 feature");
+    SetRequested(kPresetK);
+    const auto* first = Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, game, &parameters);
+    const auto* second = Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, other, &otherParameters);
+    Check(first != game && second != other && first != second, "both switched, each to a feature of its own");
+    BeforeRelease(kRoute, &FakeRelease11, game);
+    AfterRelease(kRoute, game, FakeRelease11(game));
+    Check(Evaluate(kRoute, D3D11CallOn(kEvaluateContext), &FakeRelease11, other, &otherParameters) == second
+        && gLiveHandles.count(reinterpret_cast<uintptr_t>(second)) == 1, "the first one's Release leaves the second's feature running");
+    BeforeRelease(kRoute, &FakeRelease11, other);
+    AfterRelease(kRoute, other, FakeRelease11(other));
+    Check(gLiveHandles.empty() && gBadReleases == 0, "D3D11: nothing left alive, nothing released twice");
+    SetDrsHookInstaller(nullptr);
+}
 }
 
 int main()
@@ -891,6 +1082,7 @@ int main()
     TrackerCases();
     KindCases();
     DrsCases();
+    HookOfAnotherApiCases();
     SelectedAtStartCases();
     RayReconstructionCases();
     DriverFixedCases();
@@ -899,6 +1091,7 @@ int main()
     SehCases();
     SharedParameterCases();
     VulkanCases();
+    D3D11Cases();
     std::cout << checks - failures << '/' << checks << " checks passed\n";
     return failures ? 1 : 0;
 }

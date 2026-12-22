@@ -150,6 +150,16 @@ adapter-parent entry armed from the D3D11 device adapter.
 menu's proxy, and a chain created again from it keeps the menu. A call that asks
 for no device (blt-model sRGB) must be wrapped as well.
 
+`d3d11-engine-menu` and `d3d11-engine-adapter-menu` take the factory route and the
+adapter route from `EngineLookupFixture.dll`, a DLL that imports no graphics entry
+and looks `CreateDXGIFactory1` and `D3D11CreateDevice` up itself. The executable only
+loads and starts it, as `KingdomCome.exe` does with `WHGame.dll` (GitHub issue 251).
+The log must show `renderer-imports result=armed (engine)`. `engine-lookup` checks
+the rule behind it without a window: such a DLL gets the menu's gateways as soon as
+the executable resolves an entry from it. One the executable never uses keeps the
+native entries, and so do one named as a Windows DLL, a known library, a DLL that
+exports a factory itself, and one that only links `D3D11CreateDevice`.
+
 Two cases cover D3D12 applications. `d3d11-after-d3d12` creates a D3D12 device
 first through `D3D12CreateDevice` (the default adapter, else WARP).
 `d3d12-with-d3d11-menu` runs in `WarpPresentHarness.exe`, which links D3D12, and
@@ -160,8 +170,22 @@ factory, and the log must never show `api=d3d11` or arming from the D3D11 device
 adapter. In `d3d12-with-d3d11-menu`, the D3D12 menu must then pass the usual
 menu checks.
 
+`d3d11-with-d3d12-menu` (dx12helper.1) is a DirectX 11 game whose upscaler has a
+D3D12 device, made after the D3D11 one (Metro Last Light Redux). Its D3D11 swap
+chain must get the DirectX 11 menu and pass the menu checks, and so must the one
+it makes again. After the application makes a D3D12 swap chain, its next D3D11
+one must get no menu. Both devices are on WARP.
+
+`d3d11-early-parent-menu` (earlyparent.1) runs in `D3D11LinkedPresentHarness.exe`,
+the same source with `D3D11CreateDevice` linked. It takes its factory from the
+enumerated adapter's `GetParent` before it creates the D3D11 device, as God of War
+(2018) does. That factory must be the menu's proxy, and its swap chain must pass
+the menu checks. `d3d11-early-with-d3d12-menu` is `d3d11-with-d3d12-menu` in that
+executable. In both, the log must show the adapter-parent entry armed before the
+D3D11 device, and armed once; in every other case that line must be absent.
+
 Run them alone with
-`python tests/release_regression/run.py --dll <MFGUnlocker.dll> --harness-dir build/release-tests/Release --output <folder> --only d3d11-menu d3d11-mt-menu d3d11-adapter-menu d3d11-chain-menu d3d11-after-d3d12 d3d12-with-d3d11-menu`,
+`python tests/release_regression/run.py --dll <MFGUnlocker.dll> --harness-dir build/release-tests/Release --output <folder> --only d3d11-menu d3d11-mt-menu d3d11-adapter-menu d3d11-chain-menu d3d11-after-d3d12 d3d11-with-d3d12-menu d3d12-with-d3d11-menu`,
 or directly as `D3D11PresentHarness.exe <case> <folder>\winmm.dll` (or
 `WarpPresentHarness.exe d3d12-with-d3d11-menu ...`) from a folder holding
 `MFG-Unlocker\RTX40MFG-UI.ini` with `[Overlay] FirstLaunchMenuShown=1` (and, for

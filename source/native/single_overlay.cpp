@@ -237,7 +237,9 @@ bool D3D11DeviceName(const char* name) noexcept {
 // What the executable's import directory links, by DLL and by name or ordinal. d3d12.lib binds D3D12CreateDevice by
 // ordinal (#101), which slots::VisitImports does not report. Any import from d3d11.dll counts as D3D11, so a dual-API
 // executable keeps the runtime signals (graphics_api). Bounded like VisitImports; no delay imports.
-struct LinkedApis { bool d3d11=false,d3d12=false,vulkan=false,valid=false; };
+// earlyparent.1: `other` is any link to d3d12.dll or vulkan-1.dll at all, delay imports included (Unreal Engine
+// delay-loads d3d12.dll); a delay import that can't be read counts as one.
+struct LinkedApis { bool d3d11=false,d3d12=false,vulkan=false,other=false,valid=false; };
 LinkedApis ScanLinkedApis(HMODULE image) noexcept {
     LinkedApis linked{};
     if (!image) return linked;
@@ -253,6 +255,17 @@ LinkedApis ScanLinkedApis(HMODULE image) noexcept {
         const auto* s=reinterpret_cast<const char*>(base+rva);
         return memchr(s,0,(std::min)(size_t(4096),size-rva))?s:nullptr;
     };
+    const auto otherApi=[](const char* dll){return !_stricmp(dll,"d3d12.dll")||!_stricmp(dll,"vulkan-1.dll");};
+    const auto delay=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+    if (delay.VirtualAddress) {
+        if (!valid(delay.VirtualAddress,delay.Size)) linked.other=true;
+        else for (size_t i=0;i<delay.Size/sizeof(IMAGE_DELAYLOAD_DESCRIPTOR);++i) {
+            const auto& item=reinterpret_cast<const IMAGE_DELAYLOAD_DESCRIPTOR*>(base+delay.VirtualAddress)[i];
+            if (!item.DllNameRVA) break;
+            const char* dll=item.Attributes.RvaBased?text(item.DllNameRVA):nullptr;
+            if (!dll||otherApi(dll)) linked.other=true;
+        }
+    }
     const auto dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress) {linked.valid=true;return linked;}
     if (!valid(dir.VirtualAddress,dir.Size)||dir.Size>1024*sizeof(IMAGE_IMPORT_DESCRIPTOR)) return linked;
@@ -264,6 +277,7 @@ LinkedApis ScanLinkedApis(HMODULE image) noexcept {
         if (!dll) return linked;
         const bool d3d11=!_stricmp(dll,"d3d11.dll"),d3d12=!_stricmp(dll,"d3d12.dll");
         linked.d3d11|=d3d11;
+        linked.other|=otherApi(dll);
         // Bound slots hold addresses, not names: only the original thunks are read (as VisitImports).
         if (!imp.OriginalFirstThunk) continue;
         const size_t thunks=imp.OriginalFirstThunk;
@@ -353,7 +367,7 @@ void* FactoryForeign(const char* name,void* target) noexcept {
     if (!strcmp(name,"CreateDXGIFactory2")) return Gateways<Factory2,proxy::Factory2Fn>::ForeignFor(target);
     return nullptr;
 }
-bool Eligible(HMODULE module,FARPROC original) noexcept {
+bool Eligible(HMODULE module,LPCSTR name,FARPROC original) noexcept {
     // Factory resolution may be called from small-stack engine workers too.
     std::unique_ptr<wchar_t[]> storage(new(std::nothrow) wchar_t[32768]);
     if (!storage) return false;
@@ -367,6 +381,10 @@ bool Eligible(HMODULE module,FARPROC original) noexcept {
         if (!GetSystemDirectoryW(system,MAX_PATH)||wcscat_s(system,L"\\dxgi.dll")) return false;
         eligible=!_wcsicmp(path,system);
         if (!eligible) eligible=slots::ReShadeFactoryExports(module);
+        // dxginame.1: this module when it is named dxgi.dll. The game's imports and lookups then reach its forwarding
+        // exports, never System32's (Mirror's Edge Catalyst: no menu, no scene feed). Only the export itself: a gateway
+        // is this image's code too, and stays as it is.
+        if (!eligible) eligible=module==single_module::Self()&&single_module::OwnExport(name,reinterpret_cast<const void*>(original));
     } else if (!_wcsicmp(leaf,L"d3d12.dll")) {
         if (!GetSystemDirectoryW(system,MAX_PATH)||wcscat_s(system,L"\\d3d12.dll")) return false;
         eligible=!_wcsicmp(path,system)
@@ -446,7 +464,7 @@ FARPROC ResolveProc(HMODULE module,LPCSTR name,FARPROC original) noexcept {
     return original;
 #else
     if (!strcmp(name,"D3D12CreateDevice")) {
-        if (!Eligible(module,original)||GetProcAddress(module,name)!=original) return original;
+        if (!Eligible(module,name,original)||GetProcAddress(module,name)!=original) return original;
         return DeviceGateways::Bind(original);
     }
     // A plugin-only UI still needs the game's factory for standalone SR.
@@ -468,7 +486,7 @@ FARPROC ResolveProc(HMODULE module,LPCSTR name,FARPROC original) noexcept {
             if (GetProcAddress(module,name)!=original||!slots::ImageEntry(module,reinterpret_cast<void*>(original))
                 ||!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
                     reinterpret_cast<LPCWSTR>(original),&pinned)||pinned!=module) return original;
-        } else if (!Eligible(module,original)) return original;
+        } else if (!Eligible(module,name,original)) return original;
         if (!strcmp(name,"CreateDXGIFactory")) return Gateways<Factory0,proxy::FactoryFn>::Bind(original);
         if (!strcmp(name,"CreateDXGIFactory1")) return Gateways<Factory1,proxy::FactoryFn>::Bind(original);
         return Gateways<Factory2,proxy::Factory2Fn>::Bind(original);
@@ -476,7 +494,7 @@ FARPROC ResolveProc(HMODULE module,LPCSTR name,FARPROC original) noexcept {
     // D3D12 and Vulkan applications keep their D3D11 entries untouched.
     // Beside OptiScaler only standalone upscaling needs the D3D11 gateway.
     if (D3D11DeviceName(name)) {
-        if ((optiscaler_host::Detected()&&!sr)||!graphics_api::D3D11Application()||!EligibleD3D11(module,name,original))
+        if ((optiscaler_host::Detected()&&!sr)||!graphics_api::D3D11Game()||!EligibleD3D11(module,name,original))
             return original;
         return D3D11Gateways::Bind(name,original);
     }
@@ -516,6 +534,9 @@ enum class Deferred : unsigned { eNone, ePending, eRunning, eDone };
 std::atomic<Deferred> gDeferred{Deferred::eNone};
 // noslfactory.3: set when the retry armed them (no Streamline), read by DeferredFactoryRouteArmed.
 std::atomic<bool> gDeferredArmed{false};
+// earlyparent.1: the executable's part of EarlyD3D11ParentRoute, judged once, at the first publication. Later the
+// feed may have loaded an sl.interposer.dll of its own, which must not pass for the game's.
+std::atomic<bool> gLinksD3D11Only{false};
 // One publication at a time. Outside the loader a second caller waits for it, so slInit's caller and the
 // executable's resolver call return with every factory route armed. Under the loader it returns at once, as before,
 // and so does a nested call on the publishing thread.
@@ -610,6 +631,10 @@ void PublishFactoryGateway() noexcept {
             graphics_api::Note(linked);
             single_module::Log(L"MFG_PROXY_UI executable links D3D12 or Vulkan creation and no D3D11 creation: no DirectX 11 menu or D3D11 gateway (step=application_api)");
         }
+        static std::atomic<bool> judged{false};
+        if (!judged.exchange(true,std::memory_order_acq_rel))
+            gLinksD3D11Only.store(apis.valid&&apis.d3d11&&!apis.d3d12&&!apis.vulkan&&!apis.other&&!GameStreamlinePresent(),
+                std::memory_order_release);
     }
     const bool inspected=slots::VisitImports(executable,[&](const char* name,void** slot) {
         if (strcmp(name,"CreateDXGIFactory")&&strcmp(name,"CreateDXGIFactory1")&&strcmp(name,"CreateDXGIFactory2")
@@ -705,6 +730,10 @@ void ArmDeferredFactoryImports(const wchar_t* boundary) noexcept {
 }
 bool DeferredFactoryRouteArmed() noexcept {
     return gDeferredArmed.load(std::memory_order_acquire);
+}
+bool EarlyD3D11ParentRoute() noexcept {
+    return gLinksD3D11Only.load(std::memory_order_acquire)&&single_module::OverlayAllowed()&&!optiscaler_host::Detected()
+        &&graphics_api::D3D11Application();
 }
 void InstallKnownModules() noexcept {
     if (single_module::OwnsBackend()) install::RequestInstall();

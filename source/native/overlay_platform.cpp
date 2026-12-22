@@ -1265,6 +1265,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         mouse_route::gProbes.fetch_add(1, std::memory_order_release);
         return 0;
     }
+    if (const UINT watched = gWatchedMessage.load(std::memory_order_acquire); watched && message == watched)
+        if (const MessageSeen seen = gWatchedMessageSeen.load(std::memory_order_relaxed)) seen();
     UpdateMouseCapture(window, message, wparam);
     held_input::Event held = held_input::FromMessage(message, wparam); // keyrelease.1; WM_INPUT's below
     // mouse_route::Watch: this procedure gets the menu window's mouse.

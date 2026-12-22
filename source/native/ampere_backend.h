@@ -60,6 +60,9 @@ bool FeatureCreatePendingCurrent(uint64_t token) noexcept;
 fg_lifetime::Snapshot ReadFrameGenerationLiveness() noexcept;
 // Nonblocking: no FG Create in flight, no tracked live FG feature, tracker exact.
 bool FrameGenerationQuiescent() noexcept;
+// nvngxcap.1: OptiScaler holds a live FG feature that NVIDIA's runtime did not make: one of its Nvngx replacements
+// (DLSS Enabler, Nukem's, FSR FG, a custom DLL) generates. False until OptiScaler's NGX exports are hooked.
+bool AnotherGeneratorLive() noexcept;
 bool ObserveD3D12Device(void*) noexcept;
 // RTX 30 Vulkan hosts: the VkPhysicalDevice selects and verifies the adapter
 // (CUDA LUID and compute capability 8.6, as for a D3D12 device). The VkDevice

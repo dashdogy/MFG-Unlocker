@@ -27,7 +27,8 @@ OptiScaler, in DirectX 12 and Vulkan games:
 3. In games with DLSS Frame Generation, turn it on in the game's settings.
    XeMFG replaces it: DLSS Frame Generation itself stays off, and XeMFG uses its
    inputs, including the game's HUD-less image. Other DirectX 12 games need DLSS,
-   XeSS or FSR 3.1 upscaling (or newer). **Standalone Vulkan needs DLSS upscaling.**
+   XeSS or FSR 3.1 upscaling (or newer). Vulkan games need DLSS upscaling here;
+   without it they work through the [scene feed](scene-feed.md#vulkan-games).
    If the menu shows `no_dlss_inputs` with FSR selected, the game has supplied no
    usable DLSS inputs. Turn off the game's own FSR or XeSS frame generation.
    DirectX 11 and DirectX 12 games with no upscaler at all work through the

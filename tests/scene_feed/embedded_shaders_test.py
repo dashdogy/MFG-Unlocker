@@ -7,9 +7,10 @@ import sys
 
 
 EXPECTED = set("""
-    ComposeCS LumaCS AuditCS FitCS SolveCS JudgeCS DecideCS GameCameraCS CoarseCS FlowCS
+    ComposeCS LumaCS AuditCS FitCS SolveCS JudgeCS DecideCS GameCameraCS CoarseCS FlowCS StayCS
+    LayerVoteCS LayerTakeCS LayerCostCS LayerPickCS
     CameraCS DepthCS DepthMSCS CompareCS ScreenVS CleanPS RestorePS SeedCS
-    ShowVS ShowPS StretchVS StretchPS EncodePS CopyCS ViewVS ViewPS
+    ShowVS ShowPS ShowDecodedPS StretchVS StretchPS EncodePS CopyCS ViewVS ViewPS
 """.split())
 
 

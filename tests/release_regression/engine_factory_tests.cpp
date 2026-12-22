@@ -61,9 +61,12 @@ int wmain(int argc,wchar_t** argv) {
     } else {
         const auto before=Status(candidate).factoryWrappersCreated;
         ComPtr<IDXGIFactory1> result;
-        if(mode==L"engine-dynamic") {
+        // dxginame.1: the candidate is the dxgi.dll this process loaded (run.py names it so), so the renderer resolves
+        // the factory from the candidate itself, as EA's wrapper does for Mirror's Edge Catalyst.
+        const bool ownName=mode==L"engine-own-name";
+        if(mode==L"engine-dynamic" || ownName) {
             using Factory=HRESULT(WINAPI*)(REFIID,void**);
-            auto resolved=reinterpret_cast<Factory>(lookup(native,"CreateDXGIFactory1"));
+            auto resolved=reinterpret_cast<Factory>(lookup(ownName?candidate:native,"CreateDXGIFactory1"));
             Check(reinterpret_cast<FARPROC>(resolved)!=factory,"renderer resolver supplies a typed factory gateway");
             Check(resolved && SUCCEEDED(resolved(IID_PPV_ARGS(&result))),"renderer dynamic factory succeeds");
         } else Check(SUCCEEDED(create(1,IID_PPV_ARGS(&result))),"renderer imported factory succeeds");
@@ -75,6 +78,8 @@ int wmain(int argc,wchar_t** argv) {
         Check(SUCCEEDED(create(0,IID_PPV_ARGS(&v0))),"CreateDXGIFactory ABI preserved");
         ComPtr<IDXGIFactory2> second;
         Check(SUCCEEDED(create(2,IID_PPV_ARGS(&second))),"CreateDXGIFactory2 ABI preserved");
+        if(ownName)Check(Status(candidate).factoryWrappersCreated==before+3,
+            "the renderer's imports of the candidate's own factory exports are wrapped too");
         std::atomic<bool> transparent{true};
         std::thread threads[4];
         for(auto& t:threads)t=std::thread([&]{for(unsigned i=0;i<1000;++i)if(lookup(kernel,"GetTickCount64")!=tick)transparent=false;});

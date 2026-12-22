@@ -2,8 +2,12 @@
 #include "single_overlay.h"
 #include "overlay_build.h"
 #include "overlay_slots.h"
+#include "overlay_native.h"
 #include "overlay_platform.h"
+#include "single_module.h"
 #include "optiscaler_host.h"
+#include "dxvk_module.h"
+#include "engine_module.h"
 #include "xess/xess_mod.h"
 #include "scene_feed/census_common.h"
 #include "scene_feed/live.h"
@@ -21,7 +25,8 @@ using Resolver = FARPROC (WINAPI*)(HMODULE,LPCSTR);
 struct Binding {
     std::atomic<HMODULE> importer{nullptr}; // Pinned before IAT publication; never reused.
     std::atomic<Resolver> original{nullptr};
-    bool complete = false;
+    std::atomic<bool> complete{false};
+    std::atomic<bool> engine{false};        // enginedll.1: the game's rendering DLL, by what it looks up.
 };
 std::array<Binding,32> bindings{};
 std::atomic_flag publishing = ATOMIC_FLAG_INIT;
@@ -43,10 +48,16 @@ template<size_t I> __declspec(noinline) FARPROC WINAPI Resolve(HMODULE module,LP
     if (result && name && reinterpret_cast<uintptr_t>(name)>0xffff) {
         // Arm the renderer and use the same verified graphics gateways as
         // the main executable for exports which it resolves dynamically.
-        ArmModule(module);
+        const bool engine=bindings[I].engine.load(std::memory_order_acquire);
+        ArmModule(module,engine);
+        // An engine DLL gets the executable's D3D11 gateways too: it may make its device and swap chain in one call, or
+        // take the factory from the device's adapter.
         const bool device11=(!strcmp(name,"D3D11CreateDevice")||!strcmp(name,"D3D11CreateDeviceAndSwapChain"))
-            && scene_feed::live::OptiUpscaleOnly();
-        if ((GraphicsEntry(name)||device11) && GetProcAddress(module,name)==result)
+            && (engine || scene_feed::live::OptiUpscaleOnly());
+        // An engine DLL that takes its factory from Streamline's interposer keeps Streamline's entry: the relays armed at
+        // slInit serve that renderer (Dying Light 2, single_overlay.cpp ArmInterposerFactories).
+        const bool streamline=engine && GetProcAddress(module,"slInit");
+        if ((GraphicsEntry(name)||device11) && !streamline && GetProcAddress(module,name)==result)
             result=single_overlay::ResolveProc(module,name,result);
     }
     SetLastError(error);
@@ -89,7 +100,8 @@ bool LocalApplicationDll(HMODULE module,ModulePaths& paths) noexcept {
     // factory calls. Export checks also reject renamed providers and overlays.
     if (!_wcsnicmp(leaf,L"sl.",3) || !_wcsnicmp(leaf,L"nvngx",5)
         || !_wcsnicmp(leaf,L"_nvngx",6) || !_wcsnicmp(leaf,L"nvapi",5)
-        || !_wcsicmp(leaf,L"dxgi.dll") || !_wcsicmp(leaf,L"d3d12.dll")
+        // DXVK's dxgi.dll is a Vulkan renderer, not a DXGI factory of ours to leave alone (V1.8.1).
+        || (!_wcsicmp(leaf,L"dxgi.dll") && !dxvk_module::Is(module,leaf)) || !_wcsicmp(leaf,L"d3d12.dll")
         || !_wcsicmp(leaf,L"d3d12core.dll")) return false;
     for (const char* name : {"slInit","slOnPluginStartup","NVSDK_NGX_D3D12_CreateFeature",
             "NVSDK_NGX_D3D12_EvaluateFeature","ReShadeRegisterAddon","MfgUnlockSingleModuleQuery"})
@@ -111,7 +123,9 @@ FARPROC GraphicsReplacement(const char* name,void* value) noexcept {
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
             reinterpret_cast<LPCWSTR>(value),&owner)) return nullptr;
     FARPROC replacement=nullptr;
-    if (slots::ImageEntry(owner,value) && reinterpret_cast<void*>(GetProcAddress(owner,name))==value) {
+    // dxginame.1: an import Windows bound to this module holds a thunk GetProcAddress no longer gives.
+    if (slots::ImageEntry(owner,value) && (reinterpret_cast<void*>(GetProcAddress(owner,name))==value
+            || (owner==single_module::Self() && single_module::OwnExport(name,value)))) {
         const auto result=single_overlay::ResolveProc(owner,name,reinterpret_cast<FARPROC>(value));
         if (result!=reinterpret_cast<FARPROC>(value)) replacement=result;
     }
@@ -225,26 +239,119 @@ bool ExecutableImports(const char* leaf) noexcept {
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
     return false;
 }
+#if !MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
+bool Complete(HMODULE module) noexcept {
+    for (const auto& binding:bindings)
+        if (binding.importer.load(std::memory_order_acquire)==module && binding.complete.load(std::memory_order_acquire)) return true;
+    return false;
 }
 
-void ArmModule(HMODULE module) noexcept {
-#if !MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
-    if (gInsideOverlay || !single_module::OwnsBackend()) return;
+// enginedll.1: the DLLs the game's own code uses, and whether each is the game's rendering DLL that looks DirectX up
+// itself. Kept by image, since Windows gives a new DLL an unloaded one's address. A full table drops its oldest entry,
+// which is looked at again when the game next asks for something from it.
+struct UsedDll {
+    HMODULE module=nullptr;
+    uint64_t image=0;
+    bool decided=false;
+    bool engine=false;
+    bool reported=false;
+};
+std::array<UsedDll,128> usedDlls{};
+size_t usedDllNext=0;
+// Never held over a loader call, so a thread inside the loader can wait for it.
+SRWLOCK usedDllLock=SRWLOCK_INIT;
+struct UsedDllGuard {
+    UsedDllGuard() noexcept { AcquireSRWLockExclusive(&usedDllLock); }
+    ~UsedDllGuard() { ReleaseSRWLockExclusive(&usedDllLock); }
+    UsedDllGuard(const UsedDllGuard&)=delete;
+    UsedDllGuard& operator=(const UsedDllGuard&)=delete;
+};
+UsedDll* FindUsed(HMODULE module,uint64_t image) noexcept {
+    for (auto& used:usedDlls) if (used.module==module && used.image==image) return &used;
+    return nullptr;
+}
+// Which image is loaded there: its link time and size.
+uint64_t ImageId(HMODULE module) noexcept {
+    __try {
+        const auto* base=reinterpret_cast<const unsigned char*>(module);
+        const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic!=IMAGE_DOS_SIGNATURE || dos->e_lfanew<=0 || dos->e_lfanew>0x100000) return 0;
+        const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
+        if (nt->Signature!=IMAGE_NT_SIGNATURE) return 0;
+        return (uint64_t(nt->FileHeader.TimeDateStamp)<<32)|nt->OptionalHeader.SizeOfImage;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+// Once per image: an engine DLL that stays native names its reason, since without it the log of a game with no menu shows
+// nothing at all (GitHub issue 251).
+void ReportUnarmed(HMODULE module,const wchar_t* path,const wchar_t* reason) noexcept {
+    const uint64_t image=ImageId(module);
+    {
+        UsedDllGuard guard;
+        UsedDll* used=FindUsed(module,image);
+        if (!used || used->reported) return;
+        used->reported=true;
+    }
+    std::unique_ptr<wchar_t[]> line(new(std::nothrow) wchar_t[33000]);
+    if (!line) return;
+    swprintf_s(line.get(),33000,L"MFG_PROXY_UI renderer-imports result=left-native reason=%s path=%s",reason,path);
+    single_module::Log(line.get());
+}
+// Whether the menu's gateways should answer this DLL's own lookups (engine_module.h). The game's code has to use the DLL:
+// `asked` now, or in an earlier call. The answer needs the DLL's data pages, so a call inside the loader only notes the
+// use, and the worker's next pass over the loaded modules decides.
+bool EngineDllNow(HMODULE module,const wchar_t* path,const wchar_t* leaf,bool asked) noexcept {
+    const uint64_t image=ImageId(module);
+    if (!image) return false;
+    {
+        UsedDllGuard guard;
+        const UsedDll* used=FindUsed(module,image);
+        if (used && used->decided) return used->engine;
+        if (!used) {
+            if (!asked) return false;
+            usedDlls[usedDllNext++%usedDlls.size()]={module,image};
+        }
+    }
+    // Without the menu (OptiScaler's own is up) no gateway answers this DLL. Not decided: the menu may come back.
+    if (native::InsideLoader() || !single_module::OverlayAllowed()) return false;
+    const bool looksUp=!engine_module::Middleware(leaf) && !optiscaler_host::IsHostModule(module)
+        && engine_module::LooksUpDirectX(module);
+    const wchar_t* const wrapper=!looksUp?nullptr:engine_module::WindowsName(leaf)?L"named_as_a_windows_dll"
+        :engine_module::ExportsDirectX(module)?L"exports_directx_itself":nullptr;
+    const bool engine=looksUp&&!wrapper;
+    {
+        UsedDllGuard guard;
+        if (UsedDll* used=FindUsed(module,image)) { used->decided=true; used->engine=engine; }
+    }
+    if (wrapper) ReportUnarmed(module,path,wrapper);
+    return engine;
+}
+
+// True: `module` is a DXVK runtime this call looked at, armed or not (one armed earlier answers false).
+bool ArmOne(HMODULE module,bool asked) noexcept {
+    if (gInsideOverlay || !single_module::OwnsBackend()) return false;
     Reference retained(module);
-    if (!retained.module) return;
-    // Nonblocking even when startup and the existing inventory worker meet.
-    if (publishing.test_and_set(std::memory_order_acquire)) return;
-    struct Unlock { ~Unlock(){publishing.clear(std::memory_order_release);} } unlock;
-    for(const auto& binding:bindings) if(binding.importer.load(std::memory_order_acquire)==module && binding.complete) return;
+    if (!retained.module || Complete(module)) return false;
     std::unique_ptr<ModulePaths> paths(new(std::nothrow) ModulePaths);
-    if (!paths || !LocalApplicationDll(module,*paths)) return;
+    if (!paths || !LocalApplicationDll(module,*paths)) return false;
+    const wchar_t* const leaf=wcsrchr(paths->module,L'\\');
+    // DXVK (V1.8.1) imports no graphics entry either: it loads vulkan-1.dll and resolves vkGetInstanceProcAddr from
+    // it, so its resolver is the only way to its device and swap chain, for the menu as well as the feed.
+    const bool dxvk=leaf&&dxvk_module::Is(module,leaf+1);
+    const bool unity=leaf&&!_wcsicmp(leaf+1,L"UnityPlayer.dll");
+    const bool activation=leaf&&!_wcsicmp(leaf+1,L"Activation64.dll");
+    // Before the guard: the first look at a DLL reads its data, and a second thread must not be turned away meanwhile.
+    const bool looksUp=leaf&&!dxvk&&!unity&&!activation&&EngineDllNow(module,paths->module,leaf+1,asked);
+    // Nonblocking even when startup and the existing inventory worker meet.
+    if (publishing.test_and_set(std::memory_order_acquire)) return false;
+    struct Unlock { ~Unlock(){publishing.clear(std::memory_order_release);} } unlock;
+    if (Complete(module)) return false;
     size_t index=bindings.size();
     for(size_t i=0;i<bindings.size();++i) {
         const auto importer=bindings[i].importer.load(std::memory_order_acquire);
         if (importer==module) { index=i; break; }
         if (!importer && index==bindings.size()) index=i;
     }
-    if (index==bindings.size()) return;
+    if (index==bindings.size()) return dxvk;
     slots::Batch batch;
     bool graphics=false;
     const bool inspected=SafeInspect(module,index,batch,graphics);
@@ -255,23 +362,68 @@ void ArmModule(HMODULE module) noexcept {
     // imports, d3d11 and dxgi among them, through its GetProcAddress (STAR WARS Jedi: Fallen Order, 24 Nov: nothing of
     // the game's DirectX reached the menu or the feed). Only the activation module the executable imports qualifies.
     // With the census and the live feed both off, these and every other module stay as they were.
-    if (!graphics) {
-        const wchar_t* const leaf=wcsrchr(paths->module,L'\\');
-        const bool unity=leaf&&!_wcsicmp(leaf+1,L"UnityPlayer.dll");
-        const bool activation=leaf&&!_wcsicmp(leaf+1,L"Activation64.dll")&&ExecutableImports("Activation64.dll");
-        graphics=(unity||activation)&&(scene_feed::census::Enabled()||scene_feed::live::Config().enabled);
+    if (!graphics)
+        graphics=(unity||(activation&&ExecutableImports("Activation64.dll")))
+            &&(scene_feed::census::Enabled()||scene_feed::live::Config().enabled);
+    // enginedll.1: the same case under any name, told by the DLL's own data: CryEngine's renderer in Kingdom Come:
+    // Deliverance's WHGame.dll. The menu needs it whether or not the feed is on. A DLL that qualified by an import above
+    // keeps the rule it had.
+    const bool engine=looksUp&&!graphics&&!dxvk;
+    graphics|=dxvk||engine;
+    if (!graphics) return false; // A generic plugin's resolver is not eligible.
+    if (!inspected) { Log(L"inspection-rejected",paths->module,batch); return dxvk; }
+    if (!batch.count) {
+        if (engine) ReportUnarmed(module,paths->module,L"its_GetProcAddress_import_is_not_kernel32s");
+        return dxvk;
     }
-    if (!graphics) return; // A generic plugin's resolver is not eligible.
-    if (!inspected) { Log(L"inspection-rejected",paths->module,batch); return; }
-    if (!batch.count) return;
     HMODULE pinned=nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(module),&pinned) || pinned!=module) return;
+            reinterpret_cast<LPCWSTR>(module),&pinned) || pinned!=module) return dxvk;
+    bindings[index].engine.store(engine,std::memory_order_release);
     bindings[index].importer.store(module,std::memory_order_release);
     // Failed slots retain their original target; this binding is never recycled.
-    bindings[index].complete=batch.Publish();
-    Log(bindings[index].complete?L"armed":L"publication-rejected",paths->module,batch);
+    const bool complete=batch.Publish();
+    bindings[index].complete.store(complete,std::memory_order_release);
+    Log(!complete?L"publication-rejected":dxvk?L"armed (dxvk)":engine?L"armed (engine)":L"armed",paths->module,batch);
+    return dxvk;
+}
 #endif
+}
+
+void ArmModule(HMODULE module,bool asked) noexcept {
+#if !MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
+    if (!ArmOne(module,asked)) return;
+    // DXVK is up to three DLLs, each with a Vulkan loader of its own, and a game resolves only the first by name:
+    // d3d8 draws through d3d9, d3d10core through d3d11, d3d11 through dxgi. What the first brought in is armed here,
+    // before the game's creation call can reach Vulkan through it. By full path, beside the first: Windows' own copy
+    // of the same name may be loaded as well.
+    constexpr DWORD kPath=32768;
+    std::unique_ptr<wchar_t[]> path(new(std::nothrow) wchar_t[kPath]);
+    const DWORD length=path?GetModuleFileNameW(module,path.get(),kPath):0;
+    if (!length || length>=kPath) return;
+    wchar_t* const separator=wcsrchr(path.get(),L'\\');
+    if (!separator) return;
+    for (const wchar_t* name : {L"d3d9.dll",L"d3d11.dll",L"dxgi.dll"}) {
+        if (wcscpy_s(separator+1,kPath-size_t(separator+1-path.get()),name)) return;
+        if (const HMODULE next=GetModuleHandleW(path.get()); next && next!=module) ArmOne(next,false);
+    }
+#else
+    (void)module;(void)asked;
+#endif
+}
+bool Armed(HMODULE module) noexcept {
+#if !MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
+    return module && Complete(module);
+#else
+    (void)module;
+    return false;
+#endif
+}
+bool EngineCaller(const void* address) noexcept {
+    for (const auto& binding:bindings)
+        if (binding.engine.load(std::memory_order_acquire) && binding.complete.load(std::memory_order_acquire)
+            && slots::ImageEntry(binding.importer.load(std::memory_order_acquire),const_cast<void*>(address))) return true;
+    return false;
 }
 HMODULE StreamlineHost(const void* caller,HMODULE interposer) noexcept {
 #if MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
@@ -308,7 +460,8 @@ void ArmStartupDependencies() noexcept {
         Reference retained(queue[i]);
         if (!retained.module) continue;
         if (i && !LocalApplicationDll(retained.module,*paths)) continue;
-        if (i) ArmModule(retained.module);
+        // The executable links it, itself or through a DLL it links.
+        if (i) ArmModule(retained.module,true);
         Dependencies(retained.module,queue,count,*paths);
     }
 #endif

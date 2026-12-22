@@ -151,8 +151,8 @@ enum class Unavailable : uint32_t
     eCreateFailed = 2,
     // Too many replaced handles are still waiting for release.
     eCapacity = 3,
-    // The NGX runtime route of this graphics API is not covered (D3D12 and
-    // Vulkan are).
+    // The NGX runtime route of this graphics API is not covered (D3D12,
+    // Vulkan and D3D11 are).
     eGraphicsApi = 4,
     // The provider cached an NVIDIA app preset override at its initialization.
     eDriverOverride = 5,
@@ -167,7 +167,7 @@ inline constexpr uint64_t kRunningMs = 1000;
 
 // The NGX runtime entry of a Create: a live re-create
 // enters the same one as the game's Create.
-enum class CreateApi : uint8_t { eD3D12, eVulkan, eVulkan1 };
+enum class CreateApi : uint8_t { eD3D12, eVulkan, eVulkan1, eD3D11 };
 
 struct CreateRecord
 {
@@ -356,13 +356,16 @@ public:
 
     // Handles of ours due for release: not evaluated for kRetireFrames later
     // evaluations of their feature and kRetireMs. Removed from the table.
+    // dlss11preset.1: `d3d11` names whose turn it is. A D3D11 handle goes
+    // through D3D11's own Release, and the scene feed evaluates DLSS on D3D12
+    // beside a DirectX 11 game.
     template <size_t N>
-    size_t DueRetired(uint64_t nowMs, std::array<uintptr_t, N>& out) noexcept
+    size_t DueRetired(uint64_t nowMs, std::array<uintptr_t, N>& out, bool d3d11 = false) noexcept
     {
         size_t count = 0;
         for (auto& retired : retired_)
         {
-            if (!retired.handle || count == N) continue;
+            if (!retired.handle || retired.d3d11 != d3d11 || count == N) continue;
             const Feature* owner = Find(retired.route, retired.owner);
             const bool frames = !owner || owner->evaluates - retired.evaluates >= kRetireFrames;
             if (!frames || nowMs - retired.ms < kRetireMs) continue;
@@ -463,6 +466,7 @@ private:
         uintptr_t owner = 0;
         uint64_t evaluates = 0;
         uint64_t ms = 0;
+        bool d3d11 = false;
     };
 
     static uint64_t Recency(const Feature& feature) noexcept
@@ -495,7 +499,8 @@ private:
         for (auto& retired : retired_)
         {
             if (retired.handle) continue;
-            retired = {feature.record.route, handle, feature.record.handle, feature.evaluates, nowMs};
+            retired = {feature.record.route, handle, feature.record.handle, feature.evaluates, nowMs,
+                feature.record.api == CreateApi::eD3D11};
             return true;
         }
         return false;

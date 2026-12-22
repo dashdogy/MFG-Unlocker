@@ -24,12 +24,14 @@ that works in your game. Fully close the game before changing any files.
   **Only for games without DLSS** folder around it in the download, is beside MFG
   Unlocker and holds `sl.interposer.dll`. For XeMFG, check the `RTXMFG-XeSS`
   folder instead.
+- On an RTX card, use NVIDIA driver **621.24 or newer**. With an older one, put
+  `nvngx_dlssg.dll` and `nvngx_dlss.dll` in the `RTXMFG-Streamline` folder.
 - If the menu says your driver is downloading files, wait a minute or two and
   restart the game. If it says this PC could not get them, update the NVIDIA
   driver and check the internet connection.
 - Turn the camera for a few seconds. **Status** shows whether the depth and
   motion vectors were found.
-- Vulkan, DirectX 9 and 32-bit games are not supported.
+- DirectX 9 and 32-bit games are not supported.
 
 See [Games without DLSS](scene-feed.md).
 

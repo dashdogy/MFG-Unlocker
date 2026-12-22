@@ -18,7 +18,7 @@ OptiScaler plugin; see [OptiScaler](optiscaler.md).
 
 1. Close the game. If upgrading, remove the old mod DLL first, as described
    under [Upgrade](#upgrade).
-2. Download `MFGUnlocker-v1.8.0.zip` from
+2. Download `MFGUnlocker-v1.8.1.zip` from
    [Releases](https://github.com/dashdogy/MFG-Unlocker/releases) and extract it.
 3. Rename `MFGUnlocker.dll` to **one** [supported filename](#supported-filenames)
    that the game loads early. [Game compatibility](compatibility.md) lists the
@@ -93,3 +93,7 @@ game without DLSS, pick **DLAA** in the menu first if the mod had lowered the
 game's resolution. Keep the `MFG-Unlocker` folder beside the game's executable
 if you want to retain your settings. The `RTXMFG-*.log` files in it are
 diagnostics only and can be deleted.
+
+On NVIDIA drivers before 621.24, MFG Unlocker keeps copies of NVIDIA's DLSS
+files (82 MB) for games without DLSS in `%LOCALAPPDATA%\RTXMFG`. All games share
+them. Delete that folder once you have removed MFG Unlocker from your last game.

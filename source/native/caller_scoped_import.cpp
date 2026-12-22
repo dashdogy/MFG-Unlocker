@@ -120,19 +120,22 @@ bool PublicTarget(void* target, const char* name, HMODULE& owner) noexcept {
     wchar_t actual[MAX_PATH]{},system[MAX_PATH]{};
     const DWORD length=GetModuleFileNameW(owner,actual,MAX_PATH);
     const DWORD systemLength=GetSystemDirectoryW(system,MAX_PATH);
+    const bool own=owner==single_module::Self() && single_module::OwnExport(name,target);
     if (!length || length>=MAX_PATH || !systemLength || systemLength>=MAX_PATH
         || wcscat_s(system,L"\\") || wcscat_s(system,leaf)
-        || reinterpret_cast<void*>(GetProcAddress(owner,name))!=target
+        || (!own && reinterpret_cast<void*>(GetProcAddress(owner,name))!=target)
         || !single_overlay::slots::ImageEntry(owner,target)) return false;
     if (!_wcsicmp(actual,system)) return true;
     // MSFS 2024 has four-byte-aligned factory imports. Keep those imports
-    // intact and relay only the main executable's call to its local ReShade.
+    // intact and relay only the main executable's call to its local ReShade,
+    // or to this module when it is the dxgi.dll beside the game (dxginame.1).
     if (wcscmp(leaf,L"dxgi.dll")) return false;
     wchar_t local[MAX_PATH]{};
     const DWORD count=GetModuleFileNameW(nullptr,local,MAX_PATH);
     auto* slash=count && count<MAX_PATH?wcsrchr(local,L'\\'):nullptr;
     return slash && !wcscpy_s(slash+1,MAX_PATH-static_cast<size_t>(slash+1-local),leaf)
-        && !_wcsicmp(actual,local) && single_overlay::slots::ReShadeFactoryExports(owner);
+        && !_wcsicmp(actual,local)
+        && (own || single_overlay::slots::ReShadeFactoryExports(owner));
 }
 // A loaded Streamline interposer's own exported factory entry, identified by
 // the module that owns the code, its leaf name, the export table and the

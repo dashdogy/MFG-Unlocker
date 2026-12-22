@@ -172,6 +172,8 @@ check(first == second, 'generation is deterministic')
 check(all(ord(c) < 0x80 for c in first), 'generated table is ASCII (octal escapes)')
 check('"\\347\\212\\266\\346\\200\\201"' in first, 'UTF-8 translation emitted as octal bytes')
 check(g.c_literal('a?b') == '"a\\077b"', 'question marks escaped')
+check(g.c_literal('\u72b63D') == '"\\347\\212\\266""3D"', 'a digit after an escape starts a new literal')
+check(g.c_literal('?7') == '"\\077""7"' and g.c_literal('a7') == '"a7"', 'a digit after anything else does not')
 check(g.fnv1a('a') == 0xE40C292C and g.fnv1a('') == 0x811C9DC5, 'FNV-1a reference values')
 tables, current = [], None
 for line in first.splitlines():

@@ -33,6 +33,8 @@
 #if MFG_UNLOCK_XESS
 #include "overlay_back_buffers.h"
 #include "scene_feed/fullscreen_policy.h"
+#include "scene_feed/closing_window.h"
+#include "scene_feed/fromsoft_screen.h"
 #include "scene_feed/discovery.h"
 #include "scene_feed/opti_factory.h"
 #include "xess/xess_mod.h"
@@ -239,6 +241,9 @@ void SceneHostChain(IDXGISwapChain* wrapped, bool emulate, bool startFullscreen,
 // optigaps.1: `hdr10`, the chain was made R10G10B10A2 for a game asking for FP16: the game gets FP16 buffers of its own
 // (`game`), each Present encodes them as HDR10.
 void SceneSeatOutput(IDXGISwapChain* wrapped, bool capable, const DXGI_SWAP_CHAIN_DESC1* game, bool hdr10 = false) noexcept;
+// fromsoftres.6 (scene_feed/fullscreen_policy.h EmulateSeat): that proxy answers the game's fullscreen calls with a
+// borderless window; `startFullscreen`, the game asked for the chain in fullscreen.
+void SceneSeatFullscreen(IDXGISwapChain* wrapped, bool startFullscreen, IDXGIOutput* output) noexcept;
 // optigaps.1: a DirectX 12 game asking for FP16 (scRGB) gets an HDR10 chain where a frame generator presents it (the
 // DLSS-G seat's chain, OptiScaler's on its FG input route): DLSS-G and XeFG generate nothing on FP16. [SceneFeed] Hdr10.
 bool Hdr10Chain(DXGI_FORMAT gameFormat) noexcept;
@@ -385,6 +390,16 @@ public:
                 single_module::Log(line);
             }
         }
+        // fromsoftres.6: FromSoftware's engine gets a borderless window for its exclusive fullscreen here too.
+        namespace fp=scene_feed::fullscreen_policy;
+        const bool emulate=fp::EmulateSeat(scene_feed::live::Config().emulateFullscreen,scene_feed::fromsoft_screen::Detect());
+        const auto creation=fp::AtCreation(emulate,!f||f->Windowed);
+        DXGI_SWAP_CHAIN_FULLSCREEN_DESC windowed{};
+        if (creationFullscreen&&creation.windowed&&!creationFullscreen->Windowed) {
+            windowed=*creationFullscreen;
+            windowed.Windowed=TRUE;
+            creationFullscreen=&windowed;
+        }
         // d3d12dlss.1: a game in fullscreen set below its display's size: the chain has the display's size and the game
         // renders into buffers of its own (scene_feed/live_policy.h PlanOutput).
         const char* dlssWhy="";
@@ -403,6 +418,7 @@ public:
         IDXGISwapChain* const streamlineChain=created;
         if (!WrapSceneSeatSwapchain(&chain,q,this)) { created->Release(); return refuse(L"wrap",S_OK); }
         SceneSeatOutput(chain,capable,output.scaled||hdr10?&d:nullptr,hdr10);
+        if (emulate) SceneSeatFullscreen(chain,creation.startFullscreen,o);
         DXGI_SWAP_CHAIN_DESC1 actual{};
         {
             InternalScope internal;
@@ -414,6 +430,11 @@ public:
         *out=chain;
         hr=S_OK;
         return true;
+    }
+    // fromsoftres.7: a window hidden when its last chain went (closing_window.h) is wanted after all.
+    static void ShowClosingWindow(HWND w) noexcept {
+        if (scene_feed::closing_window::ShowAgain(w))
+            single_module::Log(L"MFG_PROXY_UI the game makes another chain for its hidden window: shown again");
     }
     // V1.8 SceneFeed: a DirectX 11 game's chain goes through the DirectX 12 bridge (scene_feed/live_bridge.h), and a
     // DirectX 12 game's chain through the private Streamline when DLSS-G is its seat. False: created as before
@@ -450,6 +471,7 @@ public:
         Lease lease(this); SwapchainCreation creation;
 #if MFG_UNLOCK_XESS
         if (creation.outer&&!streamlineBase&&d&&out) {
+            ShowClosingWindow(d->OutputWindow);
             DXGI_SWAP_CHAIN_DESC1 d1{d->BufferDesc.Width,d->BufferDesc.Height,d->BufferDesc.Format,FALSE,d->SampleDesc,
                 d->BufferUsage,d->BufferCount,DXGI_SCALING_STRETCH,d->SwapEffect,DXGI_ALPHA_MODE_UNSPECIFIED,d->Flags};
             DXGI_SWAP_CHAIN_FULLSCREEN_DESC f{d->BufferDesc.RefreshRate,d->BufferDesc.ScanlineOrdering,d->BufferDesc.Scaling,d->Windowed};
@@ -494,6 +516,7 @@ public:
         if (!target) return E_NOINTERFACE;
 #if MFG_UNLOCK_XESS
         if (creation.outer&&!streamlineBase&&d&&out) {
+            ShowClosingWindow(w);
             HRESULT hr=E_FAIL;
             auto seat=scene_feed::live_policy::Seat::eNone;
             if (SceneCreate(q,w,*d,f,o,reinterpret_cast<IDXGISwapChain**>(out),hr,seat)) return hr;
@@ -562,6 +585,8 @@ public:
         if (SUCCEEDED(hr)&&adapter&&(deferred||earlyParent)&&slots::ImageEntry(GetModuleHandleW(nullptr),caller)) {
             adapter_parent::ObserveEnumerated(static_cast<IUnknown*>(adapter));
             if (deferred) scene_feed::live::OnAdapterEnumerated(); // d3d12taa.1: the DirectX 12 observer watches for the device
+        } else if (SUCCEEDED(hr)&&adapter&&EarlyD3D11ParentRoute()&&slots::ImageEntry(GetModuleHandleW(nullptr),caller)) {
+            adapter_parent::ObserveEnumeratedD3D11(static_cast<IUnknown*>(adapter)); // earlyparent.1
         }
         return hr;
     }
@@ -705,6 +730,8 @@ public:
     // d3d12dlss.1 (scene_feed/live_policy.h PlanOutput): that chain may present at its display's size while the game
     // renders smaller. Then the game's buffers are backBuffers' (scaled) and the chain has the display's size.
     bool scaleOutput = false;
+    // fromsoftres.5: the WM_SIZE the game's window is owed when that chain's display keeps its size (TellSize).
+    scene_feed::live_policy::SizeNotice sizeNotice;
     // optigaps.1: OptiScaler's chain on its FG input route (OptiScaledChain): scaled the same way, the feed upscaling
     // inside OptiScaler's present.
     bool optiScaled = false;
@@ -759,6 +786,9 @@ public:
     bool windowSaved = false;
     LONG_PTR savedStyle = 0, savedExStyle = 0;
     RECT savedRect{};
+    // fromsoftres.7 (scene_feed/closing_window.h): the window of a game on FromSoftware's engine, hidden once the game
+    // has let go of this chain.
+    HWND closingWindow = nullptr;
 #endif
     struct Method {
         SwapchainProxy* object;
@@ -848,6 +878,11 @@ public:
         interfaces.Clear(); original.Reset(); parent.Reset(); --liveChains;
 #if MFG_UNLOCK_XESS
         if (host) xess_d3d12::ChainReleased(host);
+        // Last: the window's messages reach the game, whose chain is gone by now.
+        if (scene_feed::closing_window::Hide(closingWindow))
+            single_module::Log(L"MFG_PROXY_UI the game let go of its chain: its window is hidden while it closes");
+        else if (closingWindow&&IsWindowVisible(closingWindow))
+            single_module::Log(L"MFG_PROXY_UI the game let go of its chain on a thread that does not own its window: the window stays");
 #endif
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1,std::memory_order_relaxed)+1; }
@@ -1737,6 +1772,7 @@ public:
                 SWP_NOACTIVATE|SWP_FRAMECHANGED);
         return placement;
     }
+    const wchar_t* SeatName() const noexcept { return sceneSeat?L"DLSS-G":L"XeMFG"; }
     bool EmulatedFullscreen(ComPtr<IDXGIOutput>* output=nullptr) noexcept {
         std::lock_guard lock(fullscreenMutex);
         if (output) {
@@ -1754,7 +1790,7 @@ public:
         static std::atomic<unsigned> lines{0};
         wchar_t line[300]{};
         if (!fp::Placeable(static_cast<uint32_t>(GetWindowLongPtrW(hwnd,GWL_STYLE)))) {
-            if (lines.fetch_add(1)<12) single_module::Log(L"MFG_PROXY_UI SceneFeed XeMFG seat: a child window's fullscreen change goes to DXGI (XeFG generates only in a window)");
+            if (lines.fetch_add(1)<12) single_module::Log(L"MFG_PROXY_UI SceneFeed seat: a child window's fullscreen change goes to DXGI");
             return interfaces.As<IDXGISwapChain>(0)->SetFullscreenState(fullscreen,target);
         }
         if (fullscreen) {
@@ -1772,8 +1808,8 @@ public:
                 emulatedOutput=output;
                 emulatedFullscreen=true;
             }
-            swprintf_s(line,L"MFG_PROXY_UI SceneFeed XeMFG seat: exclusive fullscreen emulated: a borderless window over the display at (%ld,%ld) %ldx%ld (restyled=%d moved=%d); the chain stays windowed",
-                display.left,display.top,display.right-display.left,display.bottom-display.top,int(placement.restyle),int(placement.move));
+            swprintf_s(line,L"MFG_PROXY_UI SceneFeed %ls seat: exclusive fullscreen emulated: a borderless window over the display at (%ld,%ld) %ldx%ld (restyled=%d moved=%d); the chain stays windowed",
+                SeatName(),display.left,display.top,display.right-display.left,display.bottom-display.top,int(placement.restyle),int(placement.move));
         } else {
             {
                 std::lock_guard lock(fullscreenMutex);
@@ -1788,7 +1824,7 @@ public:
                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
                 windowSaved=false;
             }
-            swprintf_s(line,L"MFG_PROXY_UI SceneFeed XeMFG seat: emulated fullscreen left (window restored=%d)",int(restored));
+            swprintf_s(line,L"MFG_PROXY_UI SceneFeed %ls seat: emulated fullscreen left (window restored=%d)",SeatName(),int(restored));
         }
         if (lines.fetch_add(1)<12) single_module::Log(line);
         return S_OK;
@@ -1923,8 +1959,18 @@ public:
         // The chain's format: HDR10 for an FP16 game, else the game's.
         format=encode?DXGI_FORMAT_R10G10B10A2_UNORM:format!=DXGI_FORMAT_UNKNOWN?format:hdr10?gameFormat:DXGI_FORMAT_UNKNOWN;
         if (active) {
-            if (!backBuffers.Released()) { result=DXGI_ERROR_INVALID_CALL; return true; }
-            if (!backBuffers.Drain()) { result=DXGI_ERROR_WAS_STILL_DRAWING; return true; }
+            // fromsoftres.6: the feed and the generator hold the game's frame (its image, Streamline's tags) until they are
+            // told of a resize. They were told only after this check, which so refused every change of size while DLSS-G
+            // ran, without a word (Elden Ring, 22 Dec 2026).
+            if (!scene_feed::live::Resizing(original.Get())||!backBuffers.Drain()) {
+                LogScaled(L"not resized",gameWidth,gameHeight,chainDesc.Width,chainDesc.Height,"its GPU work is outstanding");
+                result=DXGI_ERROR_WAS_STILL_DRAWING;
+                return true;
+            }
+            // These buffers are the proxy's own textures, not DXGI's: one still held stays alive with its holder, and the
+            // game gets new ones.
+            if (!backBuffers.Released())
+                LogScaled(L"about to resize",gameWidth,gameHeight,chainDesc.Width,chainDesc.Height,"an old buffer of the game's is still held");
             backBuffers.ForgetChain();
         }
         const auto resize=[&](UINT chainWidth,UINT chainHeight) {
@@ -1943,7 +1989,13 @@ public:
             return hr;
         };
         result=resize(output.width,output.height);
-        if (FAILED(result)) return true;   // the game's buffers stay as they were, as a chain's do
+        if (FAILED(result)) {   // the game's buffers stay as they were, as a chain's do
+            char refused[64]{};
+            sprintf_s(refused,"the resize was refused with 0x%08lX",static_cast<unsigned long>(result));
+            LogScaled(L"not resized",gameWidth,gameHeight,output.width,output.height,refused);
+            return true;
+        }
+        sizeNotice.Followed(gameWidth,gameHeight);   // fromsoftres.5
         const bool wasHdr10=hdr10;
         hdr10=encode;
         if (!own) {
@@ -1981,6 +2033,27 @@ public:
         if (!Scaled()) return false;
         game=backBuffers.Desc();
         return true;
+    }
+    // fromsoftres.5: after a fullscreen game's ResizeTarget to `width` x `height`, with the window's client size before it:
+    // the WM_SIZE a display mode change brings, where the display kept its size and the game's buffers have another
+    // (live_policy.h SizeNotice). Posted: the window's thread may be waiting for this one.
+    void TellSize(HWND hwnd,const RECT& before,UINT width,UINT height) noexcept {
+        RECT after{};
+        if (!IsWindow(hwnd)||IsIconic(hwnd)||!GetClientRect(hwnd,&after)) return;
+        DXGI_SWAP_CHAIN_DESC1 game{};
+        if (!ScaledDesc(game)) {
+            auto* chain1=interfaces.As<IDXGISwapChain1>(1);
+            if (!chain1||FAILED(chain1->GetDesc1(&game))) return;
+        }
+        const bool changed=after.right!=before.right||after.bottom!=before.bottom;
+        if (!sizeNotice.Due(width,height,game.Width,game.Height,changed,GetTickCount64())) return;
+        const BOOL posted=PostMessageW(hwnd,WM_SIZE,SIZE_RESTORED,MAKELPARAM(width,height));
+        static std::atomic<unsigned> lines{0};
+        if (lines.fetch_add(1,std::memory_order_relaxed)>=16) return;
+        wchar_t line[260]{};
+        swprintf_s(line,L"MFG_PROXY_UI WM_SIZE %ux%u posted to the game's window (posted=%d): it asked for that mode, the window stays %ldx%ld and the game's buffers are %ux%u",
+            width,height,int(posted),after.right,after.bottom,game.Width,game.Height);
+        single_module::Log(line);
     }
     // Before the feed's present: the game's frame while scaled, else none.
     void ScaledImage() noexcept {
@@ -2071,15 +2144,31 @@ public:
     HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *pNewTargetParameters) override {
         Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL;
 #if MFG_UNLOCK_XESS
-        if (emulateFullscreen&&EmulatedFullscreen()) return EmulateResizeTarget();   // xemfgseat.1: no display mode change
+        if (emulateFullscreen&&EmulatedFullscreen()) {   // xemfgseat.1: no display mode change
+            const HWND hwnd=GameWindow();
+            RECT before{};
+            const bool tell=pNewTargetParameters&&(sceneSeat||optiScaled)&&scaleOutput&&hwnd&&GetClientRect(hwnd,&before);
+            const HRESULT emulated=EmulateResizeTarget();
+            // fromsoftres.6: the window keeps the display's size here too.
+            if (tell&&SUCCEEDED(emulated)) TellSize(hwnd,before,pNewTargetParameters->Width,pNewTargetParameters->Height);
+            return emulated;
+        }
         // d3d12dlss.1: a mode below the display's that the game renders at while its chain presents at the display's
         // size (PlanOutput): the display keeps its size.
         DXGI_MODE_DESC kept{};
+        HWND told=nullptr;   // fromsoftres.5: the fullscreen window TellSize is for, its client size, the size asked
+        RECT toldBefore{};
+        UINT toldWidth=0,toldHeight=0;
         if (pNewTargetParameters&&(sceneSeat||optiScaled)&&scaleOutput) {
             HWND hwnd=nullptr;
             if (auto* chain1=interfaces.As<IDXGISwapChain1>(1)) chain1->GetHwnd(&hwnd);
             BOOL exclusive=FALSE;
             interfaces.As<IDXGISwapChain>(0)->GetFullscreenState(&exclusive,nullptr);
+            if (hwnd&&FullscreenWindow(hwnd,exclusive!=FALSE)&&GetClientRect(hwnd,&toldBefore)) {
+                told=hwnd;
+                toldWidth=pNewTargetParameters->Width;
+                toldHeight=pNewTargetParameters->Height;
+            }
             const auto output=SceneOutput(true,hwnd,exclusive!=FALSE,pNewTargetParameters->Width,pNewTargetParameters->Height);
             if (output.scaled) {
                 kept=*pNewTargetParameters;
@@ -2094,10 +2183,16 @@ public:
                 pNewTargetParameters=&kept;
             }
         }
+        const auto done=[&](HRESULT result) {
+            if (told&&SUCCEEDED(result)) TellSize(told,toldBefore,toldWidth,toldHeight);
+            return result;
+        };
+#else
+        const auto done=[](HRESULT result) { return result; };
 #endif
         // eldenfps.2: a 60 Hz or unspecified target mode gets the display's rate (Elden Ring only), logged.
         if (!pNewTargetParameters||!fromsoft_fps::FullscreenRefresh())
-            return interfaces.As<IDXGISwapChain>(0)->ResizeTarget(pNewTargetParameters);
+            return done(interfaces.As<IDXGISwapChain>(0)->ResizeTarget(pNewTargetParameters));
         DXGI_MODE_DESC mode=*pNewTargetParameters;
         const bool raised=RaiseFullscreenRate(mode.RefreshRate);
         const HRESULT hr=interfaces.As<IDXGISwapChain>(0)->ResizeTarget(raised?&mode:pNewTargetParameters);
@@ -2113,7 +2208,7 @@ public:
                 static_cast<unsigned long>(hr),display);
             single_module::Log(line);
         }
-        return hr;
+        return done(hr);
     }
     HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput **ppOutput) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain>(0)->GetContainingOutput(ppOutput); }
     HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS *pStats) override { Method lease(this); if (!lease.valid) return DXGI_ERROR_INVALID_CALL; return interfaces.As<IDXGISwapChain>(0)->GetFrameStatistics(pStats); }
@@ -2358,7 +2453,7 @@ void WrapD3D11Swapchain(IDXGISwapChain** output,IUnknown* device,IDXGIFactory* p
         return;
     }
     // A D3D11 window of a D3D12 or Vulkan game (launcher, video, middleware) gets no menu of its own (graphics_api).
-    if (!graphics_api::D3D11Application()) {
+    if (!graphics_api::D3D11Game()) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
             wchar_t line[200]{};
@@ -2367,6 +2462,11 @@ void WrapD3D11Swapchain(IDXGISwapChain** output,IUnknown* device,IDXGIFactory* p
             single_module::Log(line);
         }
         return;
+    }
+    if (graphics_api::D3D12Helper()) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+            single_module::Log(L"MFG_PROXY_UI DirectX 11 game with a DirectX 12 device of its own (an upscaler's): it keeps the DirectX 11 menu");
     }
     Capacity capacity(liveChains); if(!capacity.held)return;
     InternalScope internal;
@@ -2400,7 +2500,7 @@ void WrapSwapchain(IDXGISwapChain** output,IUnknown* queue,IDXGIFactory* parent)
         return;
     }
 #endif
-    if (api==CreationApi::eD3D12) graphics_api::Note(graphics_api::kD3D12); // dx11menu.1: bookkeeping only
+    if (api==CreationApi::eD3D12) graphics_api::Note(graphics_api::kD3D12|graphics_api::kD3D12Chain); // dx11menu.1: bookkeeping only
     static std::atomic<bool> olderApiLogged{false};
     if (api==CreationApi::eD3D10 && !olderApiLogged.exchange(true))
         single_module::Log(L"MFG_PROXY_UI DirectX 10 swap chain: no menu (it draws on DirectX 11, DirectX 12 and Vulkan swap chains)");
@@ -2440,7 +2540,7 @@ void WrapStreamlineBase(IDXGISwapChain** output,IUnknown* queue) noexcept {
     // DLSS-G presents on D3D12 only; a DirectX 11 game's chain gets its menu above Streamline (dx11menu.1).
     const auto api=DeviceApi(queue);
     if (api==CreationApi::eD3D11||api==CreationApi::eD3D10) return;
-    if (api==CreationApi::eD3D12) graphics_api::Note(graphics_api::kD3D12);
+    if (api==CreationApi::eD3D12) graphics_api::Note(graphics_api::kD3D12|graphics_api::kD3D12Chain);
     Capacity capacity(liveChains); if(!capacity.held)return;
     InternalScope internal;
     if (!native::PinInterface(*output,2)||AlreadyWrapped(*output,chainId)) return;
@@ -2503,6 +2603,7 @@ void SceneHostChain(IDXGISwapChain* wrapped,bool emulate,bool startFullscreen,ID
         emulate&&startFullscreen?L", the chain asked for in fullscreen starts as a borderless window over the display":L"",
         tearing?L"on":L"off");
     single_module::Log(line);
+    if (emulate&&scene_feed::fromsoft_screen::Detect()) proxy->closingWindow=proxy->GameWindow();   // fromsoftres.7
     if (emulate&&startFullscreen) proxy->EmulateFullscreen(TRUE,output);
 }
 // V1.8 SceneFeed: a proxy over the chain the private Streamline returned for the game's window (scene_feed/
@@ -2542,6 +2643,14 @@ void SceneSeatOutput(IDXGISwapChain* wrapped,bool capable,const DXGI_SWAP_CHAIN_
     proxy->scaleOutput=capable;
     proxy->hdr10=hdr10;   // optigaps.1
     if ((capable||hdr10)&&game) proxy->StartScaled(*game);
+}
+void SceneSeatFullscreen(IDXGISwapChain* wrapped,bool startFullscreen,IDXGIOutput* output) noexcept {
+    if (!wrapped) return;
+    auto* proxy=static_cast<SwapchainProxy*>(wrapped);   // WrapSceneSeatSwapchain's own proxy
+    proxy->emulateFullscreen=true;
+    proxy->closingWindow=proxy->GameWindow();   // fromsoftres.7
+    single_module::Log(L"MFG_PROXY_UI SceneFeed DLSS-G seat: FromSoftware's engine, its exclusive fullscreen is a borderless window over the display ([SceneFeed] FullscreenEmulation=0: the real one)");
+    if (startFullscreen) proxy->EmulateFullscreen(TRUE,output);
 }
 bool Hdr10Chain(DXGI_FORMAT gameFormat) noexcept {
     try { return gameFormat==DXGI_FORMAT_R16G16B16A16_FLOAT&&scene_feed::live::Config().hdr10; } catch (...) { return false; }

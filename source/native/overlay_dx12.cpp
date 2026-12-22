@@ -607,7 +607,7 @@ Session* CreateSession(IDXGISwapChain* chain, IUnknown* presentedQueue, HMODULE 
             && native::SystemDxgiObject(nativeChain.Get(), 39))
         {
             session->presenter.luid = uint64_t(a.LowPart) | (uint64_t(uint32_t(a.HighPart)) << 32);
-            session->presenter.device = reinterpret_cast<uintptr_t>(nativeDevice.Get());
+            session->presenter.device = DeviceKey(nativeDevice.Get());
             session->presenter.queue = reinterpret_cast<uintptr_t>(queue.Get());
             session->presenter.applicationQueue = reinterpret_cast<uintptr_t>(session->applicationQueue.Get());
         }

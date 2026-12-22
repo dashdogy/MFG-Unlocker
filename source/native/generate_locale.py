@@ -249,8 +249,13 @@ def load_catalogs(locale):
 # ---------------------------------------------------------------- generate
 def c_literal(text):
     out = []
+    escaped = False
     for byte in text.encode(ENCODING):
         c = chr(byte)
+        # A digit straight after an octal escape reads as part of it, and MSVC warns (C4125): a new literal starts there.
+        if escaped and c in '0123456789':
+            out.append('""')
+        escaped = False
         if c == '\\':
             out.append('\\\\')
         elif c == '"':
@@ -263,6 +268,7 @@ def c_literal(text):
             out.append(c)
         else:
             out.append(f'\\{byte:03o}')
+            escaped = True
     return '"' + ''.join(out) + '"'
 
 

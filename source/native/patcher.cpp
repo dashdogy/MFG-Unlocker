@@ -79,6 +79,7 @@ inline bool LivePresetGpu() noexcept { return NativeDlssgPresetGpu() || UseAmper
 #include "present_counter.h"
 #include "entry_detour.h"
 #include "protected_pointer.h"
+#include "module_load_state.h"
 #include "nvidia_mfg_policy.h"
 #include "streamline_ota_policy.h"
 #include "streamline_state_policy.h"
@@ -101,6 +102,7 @@ inline bool LivePresetGpu() noexcept { return NativeDlssgPresetGpu() || UseAmper
 
 #include "scene_feed/camera_only_motion.h"
 #include "scene_feed/discovery.h"
+#include "scene_feed/live.h"
 
 #include <algorithm>
 #include <array>
@@ -979,21 +981,33 @@ nvidia_mfg_policy::CapacityDecision CurrentCapacityDecision() noexcept
             : 0u);
 }
 
-// rtx30ngx.1: on RTX 30/20, an Nvngx replacement provider (MFGUnlocker's XeMFG provider, loaded by OptiScaler)
-// owns DLSS-G frame generation and NVIDIA's provider never created a FrameGeneration feature
-// (ampere_policy::ReplacementOwnsFrameGeneration). Logged once each way.
-bool AmpereReplacementOwnsFrameGeneration() noexcept
+// Who generates on RTX 30/20. rtx30ngx.1: an Nvngx replacement provider (MFGUnlocker's XeMFG provider, loaded by
+// OptiScaler) owns DLSS-G frame generation and NVIDIA's provider never created a FrameGeneration feature
+// (ampere_policy::ReplacementOwnsFrameGeneration). nvngxcap.1: or another of OptiScaler's replacements made the live
+// one (ampere_backend::AnotherGeneratorLive). Each change is logged; the other generators' first few only, since every
+// Off and On is one.
+ampere_policy::FrameGenerationOwner AmpereFrameGenerationOwner() noexcept
 {
+    using Owner = ampere_policy::FrameGenerationOwner;
     if (!UseAmpere())
-        return false;
-    const bool owns = ampere_policy::ReplacementOwnsFrameGeneration(ngx_provider::Offered(),
-        gNgxFrameGenerationCreateCalls.load(std::memory_order_acquire), ampere_backend::CreatedFeatures());
+        return Owner::eNvidia;
+    const Owner owner = ampere_policy::DecideOwner(
+        ampere_policy::ReplacementOwnsFrameGeneration(ngx_provider::Offered(),
+            gNgxFrameGenerationCreateCalls.load(std::memory_order_acquire), ampere_backend::CreatedFeatures()),
+        ampere_backend::AnotherGeneratorLive());
     static std::atomic<int> logged{-1};
-    const int state = owns ? 1 : 0;
+    static std::atomic<uint32_t> otherLogged{0};
+    const int state = static_cast<int>(owner);
     if (logged.load(std::memory_order_relaxed) != state
         && logged.exchange(state, std::memory_order_acq_rel) != state)
     {
-        if (owns)
+        if (owner == Owner::eOtherGenerator)
+        {
+            if (otherLogged.fetch_add(1, std::memory_order_relaxed) < 4)
+                Log(L"RTX 30/20 DLSS-G options follow OptiScaler: another Nvngx replacement made its FrameGeneration "
+                    L"feature and NVIDIA's provider has none, so no Ampere ring applies and the count is not held at 2x");
+        }
+        else if (owner == Owner::eOwnProvider)
             Log(L"RTX 30/20 DLSS-G options follow the Nvngx replacement provider (MFGUnlocker XeMFG, up to %ux): "
                 L"NVIDIA's provider created no FrameGeneration feature, so no Ampere ring applies",
                 static_cast<unsigned>(ngx_provider::kMaxGenerated + 1u));
@@ -1003,7 +1017,12 @@ bool AmpereReplacementOwnsFrameGeneration() noexcept
                 static_cast<unsigned long long>(gNgxFrameGenerationCreateCalls.load(std::memory_order_acquire)),
                 static_cast<unsigned long long>(ampere_backend::CreatedFeatures()));
     }
-    return owns;
+    return owner;
+}
+
+bool AmpereReplacementOwnsFrameGeneration() noexcept
+{
+    return AmpereFrameGenerationOwner() != ampere_policy::FrameGenerationOwner::eNvidia;
 }
 
 bool XefgOwnsFrameGeneration() noexcept;
@@ -1050,8 +1069,11 @@ void NoteAdaProviderGate(bool missing, const std::wstring& path, ada_gate_hold::
 uint32_t SafeMaximumMultiplier() noexcept
 {
     // RTX 30/20: the certified ring's N+1 (6x only for a full ring), or the replacement provider's own maximum.
+    const auto ampereOwner = AmpereFrameGenerationOwner();
     uint32_t runtimeMaximum = UseAmpere()
-        ? ampere_policy::SafeMaximumMultiplier(AmpereReplacementOwnsFrameGeneration(), ngx_provider::kMaxGenerated,
+        ? ampere_policy::SafeMaximumMultiplier(ampereOwner != ampere_policy::FrameGenerationOwner::eNvidia,
+            ampere_policy::ReplacementGeneratedFrames(ampereOwner, ngx_provider::kMaxGenerated,
+                gNumFramesToGenerateMax.load(std::memory_order_acquire)),
             ampere_backend::Ready(), ampere_backend::StartupMaximumGeneratedFrames(),
             ampere_backend::CertifiedMaximumGeneratedFrames())
         : gpu_dispatch::UsesNativeProgram() ? std::clamp(
@@ -8859,6 +8881,10 @@ bool HookModuleImport(HMODULE module, const char* importedModule,
                 reinterpret_cast<uintptr_t>(slot));
             if (current == replacement)
                 return true;
+            // loaderrace.1: another thread is still loading this module and the loader has not filled the slot in.
+            if (module_load_state::ImportUnresolved(
+                    reinterpret_cast<uintptr_t>(current), originalThunk->u1.AddressOfData))
+                return false;
 
             MEMORY_BASIC_INFORMATION memory{};
             if (VirtualQuery(slot, &memory, sizeof(memory)) != sizeof(memory)
@@ -9908,6 +9934,14 @@ bool IsNgxD3D11InitEntry(const char* name) noexcept
     return false;
 }
 
+// V1.8.1: the DirectX 12 and Vulkan Inits place the driver setting hook in their pre-call; the DirectX 11 ones have none,
+// so it goes in as the game looks one up. An Init looked up from a plug-in neither resolver hook covers is missed.
+void PrepareForNgxD3D11Init(FARPROC resolved, const char* functionName) noexcept
+{
+    if (resolved && reinterpret_cast<uintptr_t>(functionName) > 0xFFFFu && IsNgxD3D11InitEntry(functionName))
+        scene_feed::live::BeforeNgxD3D11Init();
+}
+
 FARPROC WINAPI HookMainGetProcAddress(HMODULE module, LPCSTR functionName)
 {
     GetProcAddressFn original = gOriginalMainGetProcAddress.load(
@@ -9918,6 +9952,13 @@ FARPROC WINAPI HookMainGetProcAddress(HMODULE module, LPCSTR functionName)
     single_overlay::ArmDeferredFactoryImports(L"executable GetProcAddress");
     FARPROC resolved = original(module, functionName);
     resolved = fault_capture::ResolveProc(module, functionName, resolved);
+    // V1.8.1: d3d12.lib links D3D12CreateDevice by ordinal, so an executable
+    // that delay-loads the runtime (Unreal Engine 5) looks it up by number,
+    // which no gateway sees, and calls it next. The DirectX 12 observer's watch
+    // goes in now: later, the game's root signatures and pipelines are unknown.
+    if (resolved && functionName && reinterpret_cast<uintptr_t>(functionName) <= 0xFFFFu
+        && module == GetModuleHandleW(L"d3d12.dll"))
+        scene_feed::live::OnAdapterEnumerated();
     // The NGX SDK library in the executable loads the runtime and calls its
     // Init straight after resolving it: install the module's NGX entries
     // (Init pre-calls included) now, not on the discovery worker, and the
@@ -9926,8 +9967,10 @@ FARPROC WINAPI HookMainGetProcAddress(HMODULE module, LPCSTR functionName)
         && (ngx_initialization::IsEntry(functionName) || IsNgxVulkanInitEntry(functionName)
             || IsNgxD3D11InitEntry(functionName)))
         InspectLoadedModule(module, LoadedModulePath(module));
+    PrepareForNgxD3D11Init(resolved, functionName);
     if (resolved && NativeDlssgPresetGpu()) dlssg_preset::PrepareForExport(module, functionName);
-    if (resolved) single_overlay::application_imports::ArmModule(module);
+    // The game's own code uses this DLL: one that looks DirectX up itself is armed before it can (enginedll.1).
+    if (resolved) single_overlay::application_imports::ArmModule(module, true);
     resolved = single_overlay::ResolveProc(module, functionName, resolved);
     if (!resolved || !functionName
         || reinterpret_cast<uintptr_t>(functionName) <= 0xFFFFu)
@@ -10162,6 +10205,7 @@ FARPROC WINAPI HookSlCommonGetProcAddress(
     if (resolved && reinterpret_cast<uintptr_t>(functionName) > 0xFFFFu
         && (ngx_initialization::IsEntry(functionName) || IsNgxD3D11InitEntry(functionName)))
         InspectLoadedModule(module, LoadedModulePath(module));
+    PrepareForNgxD3D11Init(resolved, functionName);
     if (resolved && NativeDlssgPresetGpu()) dlssg_preset::PrepareForExport(module, functionName);
     if (!resolved || !functionName
         || reinterpret_cast<uintptr_t>(functionName) <= 0xFFFFu)
@@ -11548,6 +11592,29 @@ void RefreshDlss5OtherMod()
     dlss5::SetOtherMod(static_cast<uint32_t>(active));
 }
 
+// loaderrace.1: a pass that left modules alone because Windows is still loading them asks for the next one. The loader's
+// own notification asks again when each load is done, so the retries may end when a load never finishes.
+void DeferLoadingModules(uint32_t count, const std::wstring& first)
+{
+    static constexpr uint32_t kMaximumPasses = 20;
+    static std::atomic<uint32_t> consecutive{0};
+    static std::atomic<uint32_t> reported{0};
+    if (!count)
+    {
+        consecutive.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const uint32_t passes = consecutive.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (passes < kMaximumPasses)
+        gModuleInventoryDirty.store(true, std::memory_order_release);
+    if (passes == kMaximumPasses)
+        Log(L"Module discovery: Windows has not finished loading %u module(s) after %u passes, first %s",
+            count, passes, first.c_str());
+    else if (passes == 1 && reported.fetch_add(1, std::memory_order_relaxed) < 4)
+        Log(L"Module discovery: %u module(s) still being loaded by another thread left for the next pass, first %s",
+            count, first.c_str());
+}
+
 bool InspectAlreadyLoadedModules()
 {
     // Only consider observations which predate the snapshot for retirement.
@@ -11565,6 +11632,8 @@ bool InspectAlreadyLoadedModules()
     }
 
     std::vector<HMODULE> loadedModules;
+    uint32_t stillLoading = 0;
+    std::wstring firstLoading;
     MODULEENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     if (Module32FirstW(snapshot, &entry))
@@ -11573,8 +11642,20 @@ bool InspectAlreadyLoadedModules()
         {
             HMODULE module = reinterpret_cast<HMODULE>(entry.modBaseAddr);
             loadedModules.push_back(module);
-            single_overlay::application_imports::ArmModule(module);
-            InspectLoadedModule(module, entry.szExePath);
+            // loaderrace.1: the list also holds modules another thread is still loading, and changing their import
+            // pages faults that thread inside the loader. The reference is kept over the inspection, so a module
+            // that reads as ready stays so.
+            if (ScopedModuleReference retained(module); retained
+                && module_load_state::Read(module) == module_load_state::State::eNotReady)
+            {
+                if (stillLoading++ == 0)
+                    firstLoading = entry.szExePath;
+            }
+            else
+            {
+                single_overlay::application_imports::ArmModule(module);
+                InspectLoadedModule(module, entry.szExePath);
+            }
             entry.dwSize = sizeof(entry);
         } while (Module32NextW(snapshot, &entry));
     }
@@ -11586,6 +11667,7 @@ bool InspectAlreadyLoadedModules()
                 record.module) == loadedModules.end())
             RemoveLoadedModule(record);
     }
+    DeferLoadingModules(stillLoading, firstLoading);
     return true;
 }
 
@@ -11608,6 +11690,12 @@ void PatchRecordedCandidates()
     for (const ModuleRecord& record : pending)
     {
         ScopedModuleReference retained(record.module);
+        if (retained && module_load_state::Read(record.module) == module_load_state::State::eNotReady)
+        {
+            // loaderrace.1: unloaded since, and being loaded again at the same address. The next pass patches it.
+            gModuleInventoryDirty.store(true, std::memory_order_release);
+            continue;
+        }
         if (retained && _wcsicmp(LoadedModulePath(record.module).c_str(),
                 record.path.c_str()) == 0)
             InspectLoadedModule(record.module, record.path);
@@ -12254,7 +12342,7 @@ DWORD WINAPI PatchWorker(void* context)
         runtime_log_setting::kSection, runtime_log_setting::kKey,
         statusFileEverySecond ? L"second" : L"30 s and on changes",
         temporal_interval_trace::FileEnabled() ? temporal_interval_trace::FilePath() : L"off");
-    Log(L"RTXMFG build=1.8.0 source=v1.5-flipmeter-20261006 base=intel6.6+optiscaler.1+ring2.3+dltb.2+slhost.1+flipmeter.18+hairdiscovery.1.4.2+reflexfg.2+capture.2+optixell.1+optiout.1+optipace.1+model2x.1+mvfill.1+uioff.1+uistable.1+mfgport.1+hudmatch.1+optiport.1+optcapture.1+optiportdefault.1+xefgdiscovery.1+slrestart.1+nvapipin.1+modeltoggle.1+uirefresh.1+noport.1+optiredirect.1+reflexport.1+portback.1+optionly.1+delayload.1+rtx30.3+xellungated.1+specialk.1a+themidaimports.1+modelchoice.1+xefgmodel.1+splat.2+scenechange.1+xellinput.1+rtx30sl2732.1+mfgunlocker.1+presetc.3+rtx30presetc.1+rtx30stable.1+rtx30ota.1+cudawrapped.2+l10n.8+pin.4+turing.1+sm120.1+unet.1+nvlist.1+rtx30nvapi.1+rtx30buffers.1+gpuname.1+arcnative.3+rtx30flip.2+cudaowner.1+dredtable.1+optidlssg.1+xefgflipmeter.2+releaseleak.1+flipkey.1+cap6.1+optirtx30.1+livepreset.2+routegen.1+hitch.1+xefg134.1+rtx30vulkan.1+vkholes.1+vkvsync.1+vkfps.1+srpreset.1+srpreset.2+srpreset.3+srpreset.4+seam.1+scene.1+logpath.1+rtx20dlssg.1+slinitloop.1+lean160.1+xefgrace.1+latency.1+livepresetall.1+rtx50.1+slinitfg.1+slinitfg.2+psorefused.1+ring2.4+flipqueue.2+vsync.1+coupled.1+wine.1+follow.1+prodtarget.1+menucap.1+vkpreset.1+vsync.2+gatepass.1+vkxefg.1+vkxefg.2+vkxefg.3+vkxefg.4+vkxefg.5+hostgate.1+menu16.1+amdkeep.1+rtx30presetstatus.1+vkswapext.1+presentqueue.1+lockin.1+logkeep.1+amdflip.1+amdqueue.1+presenterlead.1+cudafault.1+mailbox.1+stallguard.1+reflexgate.1+slinitfg.3+dlaalabel.1+crashhost.1+ngxforward.1+vkreflex.1+amdcount.1+hdrpq.1+amdlog.1+amdqueue.2+amdqueue.3+heldrate.1+dlss5.1+dlss5queue.1+dlss5tab.1+dlss5inputs.1+dlss5present.1+dlss5layout.1+dlss5auto.1+dlss5autolabel.1+dlss5rgbamv.1+dlss5unwrap.2+dlss5optiui.1+dlss5optichain.2+dlss5optikey.1+dlss5compare.5+dlss5unwrap.3+dlss5inputs.2+vkdlss5.1+xefgmenu.1+dlss5boost.1+dlss5boost.2+dlss5boost.3+dlss5boost.4+dlss5dots.1+diag171.1+ringcap.1+xemfgsa.1+xemfgsa.2+xemfgsa.3+xemfgsa.4+xemfgsa.5+xemfgsa.6+dlss5adv.1+hairshade.1+hairtrans.3+hairbounce.1+hairalbedo.1+hairtrans.4+hairrefl.1+hairdebug.1+hairstencil.1+hairfold.1+dlss5halfrate.1+dlss5gate.1+vkstages.1+xemfghint.1+underlinetabs.1+halfrateoff.1+firstready.1+interopmenu.3+halfgrid.1+menupoll.1+autoscale.1+autoscale.2+outputwait.1+menufallback.1+dlss5owner.1+runtimesearch.1+startwatch.1+seamstats.1+dlss5cost.1+dx11note.1+faultalive.1+exposureoff.1+amd6x.1+bimodal.1+hdrbridge.1+optiuirevert.1+deepheld.1+smallchain.1+factoryhook.1+smallchain.2+flipkeyoff.1+optimenu.1+admitoffmin.1+dlss5noratio.1+menutab.2+menumouse.1+sapacing.2+admitoff.1+oldruntime.1+nvpresent.1+keybinds.2+debloat.1+debloat.2+slim.1+keybinds.3+winemenu.1+menunotes.1+menuout.1+dlssgtab.1+dlssgtab.2+nrouter.1+optinr.1+menuout.2+nrnames.1+dx11nr.1+nrscale.1+latency.2+pacelock.1+idanchor.1+tabdefault.1+clstate.1+latmon.1+xemfglive.1+latmon.2+latmon.3+xemfglive.2+latmon.4+xemfglive.3+xemfglive.4+xemfglive.6+autorect.1+autofps.1+xemfglive.7+xemfglive.8+xemfglive.9+keyrelease.1+pluginabi.1+diskwrites.1+diskwrites.2+diskwrites.3+pacerfix.3+vmemlog.1+privboot.1+heldprobe.1+wrapbuffers.1+metergate.1+hosthandle.1+rejectlog.1+winequeue.1+rejectlog.2+sleepsight.1+optisleep.1+sdkscan.1+optispace.1+dispoll.1+rtxhair.1+rtxhair.2+rtxhair.3+rtxhair.4+rtxhair.5+rtxhair.6+vkprov.1+vkprov.2+vkprov.3+vkprov.4+hairauto.1+nulltoken.1+discordfix.1+hudlatch.1+portstatus.1+pacediag.1+dlss5presets.1+dlss5presets.2+dlss5tab.1+ngxprov.1+fg95prov.1+vkhair.1+apisetgpa.1+beta2fix.1+ngxrect.1+rtx30ngx.1+ghfix.1+vkhairchain.1+ngxcuda.1+ngxcuda.2+hairmem.2+sl212direct.1+beta3fix.1+pluginprov.2+gatehold.1+xmxdefault.1+hostport.1+slim.2+sl1pass.1+dlss5mips.1+dlss5finite.1+cowtwin.1+cudaheld.1+provkey.1+slprov.1+genswap.1+genswap.2+slshutdown.1+nolzma.1+takeover.1+slshutdown.2+psocache.1+compat.1+genswap30.1+beta2fix.1+hairmenu.1+rtx30optimax.1+rulocale.1+dsretry.1+gpuname.1+vkintermediary.1+witcherlist.1+xemfgcount.1+rtx30ota.1+witcher502.1+discordfix.1+scenefeed.5+scenefeed.6+scenefeed.7+scenefeed.8+scenefeed.9+scenefeed.10+scenefeed.11+scenefeed.12+scenefeed.13+scenefeed.14+scenefeed.15+scenefeed.16+scenefeed.17+scenefeed.18+scenefeed.19+camconst.1+ue4diag.1+ooaimports.1+hdr10bridge.1+fpsseat.1+ue4effects.1+fpsseat.2+ue4cstaa.1+ue4jitter.1+fpsseat.3+noslfactory.1+noslfactory.2+noslfactory.3+eldenfps.1+eldenfps.2+camvec.1+camfov.1+keepproof.1+vsyncdefault.1+fpsseat.4+ue4scale.1+ue4cvars.1+ue4taau.1+ue4steady.1+notaa.1+seatlatency.1+seatlatency.2+xemfgseat.1+d3d12dlss.1+fromsoftres.1+menuinput.1+d3d12taa.3+fromsoftfps.1+d3d11list.1+menucursor.1+ue4view.1+c4723fix.1+slota.1+taawarm.1+slota.2+floor.1+floor.2+mfgfolder.1+discovery.1+gameinputs.1+gameinputs.2+gameinputs.3+gameinputs.4+gameinputs.5+gameinputs.6+menulayout.1+gameinputs.7+gameinputs.8+layerview.1+statuspanel.1+gameinputs.9+gameinputs.10+dynstatus.1+dmfgmax.2+dmfgmax.3+unityview.1+unityview.2+unityview.3+gamecam.1+gamecam.2+xemfgstatus.1+statusgroups.1+statusgroups.2+statusgroups.3+fgoff.1+fgoff.2+camtrust.1+optiinput.5+optiinput.6+optiupscale.2+optiupscale.3+dlss5import.1+dlss5import.2+fromsoftres.2+xemfgcold.1+fromsoftres.3+fromsoftres.4+optiupscale.4+optigaps.1+compatsweep.1+discord173.1+gh7.1+generic.1+opticontrols.1+dlssfetch.1+logline.1+mipbias.1+testdrift.1+globalfix.1+unitymv.5+urpdet.1+nvlist.2" MFG_SESSION_DIAGNOSTICS_LABEL L" outputPullMask=%d occupancyHint=%d "
+    Log(L"RTXMFG build=1.8.1 source=v1.5-flipmeter-20261006 base=intel6.6+optiscaler.1+ring2.3+dltb.2+slhost.1+flipmeter.18+hairdiscovery.1.4.2+reflexfg.2+capture.2+optixell.1+optiout.1+optipace.1+model2x.1+mvfill.1+uioff.1+uistable.1+mfgport.1+hudmatch.1+optiport.1+optcapture.1+optiportdefault.1+xefgdiscovery.1+slrestart.1+nvapipin.1+modeltoggle.1+uirefresh.1+noport.1+optiredirect.1+reflexport.1+portback.1+optionly.1+delayload.1+rtx30.3+xellungated.1+specialk.1a+themidaimports.1+modelchoice.1+xefgmodel.1+splat.2+scenechange.1+xellinput.1+rtx30sl2732.1+mfgunlocker.1+presetc.3+rtx30presetc.1+rtx30stable.1+rtx30ota.1+cudawrapped.2+l10n.8+pin.4+turing.1+sm120.1+unet.1+nvlist.1+rtx30nvapi.1+rtx30buffers.1+gpuname.1+arcnative.3+rtx30flip.2+cudaowner.1+dredtable.1+optidlssg.1+xefgflipmeter.2+releaseleak.1+flipkey.1+cap6.1+optirtx30.1+livepreset.2+routegen.1+hitch.1+xefg134.1+rtx30vulkan.1+vkholes.1+vkvsync.1+vkfps.1+srpreset.1+srpreset.2+srpreset.3+srpreset.4+seam.1+scene.1+logpath.1+rtx20dlssg.1+slinitloop.1+lean160.1+xefgrace.1+latency.1+livepresetall.1+rtx50.1+slinitfg.1+slinitfg.2+psorefused.1+ring2.4+flipqueue.2+vsync.1+coupled.1+wine.1+follow.1+prodtarget.1+menucap.1+vkpreset.1+vsync.2+gatepass.1+vkxefg.1+vkxefg.2+vkxefg.3+vkxefg.4+vkxefg.5+hostgate.1+menu16.1+amdkeep.1+rtx30presetstatus.1+vkswapext.1+presentqueue.1+lockin.1+logkeep.1+amdflip.1+amdqueue.1+presenterlead.1+cudafault.1+mailbox.1+stallguard.1+reflexgate.1+slinitfg.3+dlaalabel.1+crashhost.1+ngxforward.1+vkreflex.1+amdcount.1+hdrpq.1+amdlog.1+amdqueue.2+amdqueue.3+heldrate.1+dlss5.1+dlss5queue.1+dlss5tab.1+dlss5inputs.1+dlss5present.1+dlss5layout.1+dlss5auto.1+dlss5autolabel.1+dlss5rgbamv.1+dlss5unwrap.2+dlss5optiui.1+dlss5optichain.2+dlss5optikey.1+dlss5compare.5+dlss5unwrap.3+dlss5inputs.2+vkdlss5.1+xefgmenu.1+dlss5boost.1+dlss5boost.2+dlss5boost.3+dlss5boost.4+dlss5dots.1+diag171.1+ringcap.1+xemfgsa.1+xemfgsa.2+xemfgsa.3+xemfgsa.4+xemfgsa.5+xemfgsa.6+dlss5adv.1+hairshade.1+hairtrans.3+hairbounce.1+hairalbedo.1+hairtrans.4+hairrefl.1+hairdebug.1+hairstencil.1+hairfold.1+dlss5halfrate.1+dlss5gate.1+vkstages.1+xemfghint.1+underlinetabs.1+halfrateoff.1+firstready.1+interopmenu.3+halfgrid.1+menupoll.1+autoscale.1+autoscale.2+outputwait.1+menufallback.1+dlss5owner.1+runtimesearch.1+startwatch.1+seamstats.1+dlss5cost.1+dx11note.1+faultalive.1+exposureoff.1+amd6x.1+bimodal.1+hdrbridge.1+optiuirevert.1+deepheld.1+smallchain.1+factoryhook.1+smallchain.2+flipkeyoff.1+optimenu.1+admitoffmin.1+dlss5noratio.1+menutab.2+menumouse.1+sapacing.2+admitoff.1+oldruntime.1+nvpresent.1+keybinds.2+debloat.1+debloat.2+slim.1+keybinds.3+winemenu.1+menunotes.1+menuout.1+dlssgtab.1+dlssgtab.2+nrouter.1+optinr.1+menuout.2+nrnames.1+dx11nr.1+nrscale.1+latency.2+pacelock.1+idanchor.1+tabdefault.1+clstate.1+latmon.1+xemfglive.1+latmon.2+latmon.3+xemfglive.2+latmon.4+xemfglive.3+xemfglive.4+xemfglive.6+autorect.1+autofps.1+xemfglive.7+xemfglive.8+xemfglive.9+keyrelease.1+pluginabi.1+diskwrites.1+diskwrites.2+diskwrites.3+pacerfix.3+vmemlog.1+privboot.1+heldprobe.1+wrapbuffers.1+metergate.1+hosthandle.1+rejectlog.1+winequeue.1+rejectlog.2+sleepsight.1+optisleep.1+sdkscan.1+optispace.1+dispoll.1+rtxhair.1+rtxhair.2+rtxhair.3+rtxhair.4+rtxhair.5+rtxhair.6+vkprov.1+vkprov.2+vkprov.3+vkprov.4+hairauto.1+nulltoken.1+discordfix.1+hudlatch.1+portstatus.1+pacediag.1+dlss5presets.1+dlss5presets.2+dlss5tab.1+ngxprov.1+fg95prov.1+vkhair.1+apisetgpa.1+beta2fix.1+ngxrect.1+rtx30ngx.1+ghfix.1+vkhairchain.1+ngxcuda.1+ngxcuda.2+hairmem.2+sl212direct.1+beta3fix.1+pluginprov.2+gatehold.1+xmxdefault.1+hostport.1+slim.2+sl1pass.1+dlss5mips.1+dlss5finite.1+cowtwin.1+cudaheld.1+provkey.1+slprov.1+genswap.1+genswap.2+slshutdown.1+nolzma.1+takeover.1+slshutdown.2+psocache.1+compat.1+genswap30.1+beta2fix.1+hairmenu.1+rtx30optimax.1+rulocale.1+dsretry.1+gpuname.1+vkintermediary.1+witcherlist.1+xemfgcount.1+rtx30ota.1+witcher502.1+discordfix.1+scenefeed.5+scenefeed.6+scenefeed.7+scenefeed.8+scenefeed.9+scenefeed.10+scenefeed.11+scenefeed.12+scenefeed.13+scenefeed.14+scenefeed.15+scenefeed.16+scenefeed.17+scenefeed.18+scenefeed.19+camconst.1+ue4diag.1+ooaimports.1+hdr10bridge.1+fpsseat.1+ue4effects.1+fpsseat.2+ue4cstaa.1+ue4jitter.1+fpsseat.3+noslfactory.1+noslfactory.2+noslfactory.3+eldenfps.1+eldenfps.2+camvec.1+camfov.1+keepproof.1+vsyncdefault.1+fpsseat.4+ue4scale.1+ue4cvars.1+ue4taau.1+ue4steady.1+notaa.1+seatlatency.1+seatlatency.2+xemfgseat.1+d3d12dlss.1+fromsoftres.1+menuinput.1+d3d12taa.3+fromsoftfps.1+d3d11list.1+menucursor.1+ue4view.1+c4723fix.1+slota.1+taawarm.1+slota.2+floor.1+floor.2+mfgfolder.1+discovery.1+gameinputs.1+gameinputs.2+gameinputs.3+gameinputs.4+gameinputs.5+gameinputs.6+menulayout.1+gameinputs.7+gameinputs.8+layerview.1+statuspanel.1+gameinputs.9+gameinputs.10+dynstatus.1+dmfgmax.2+dmfgmax.3+unityview.1+unityview.2+unityview.3+gamecam.1+gamecam.2+xemfgstatus.1+statusgroups.1+statusgroups.2+statusgroups.3+fgoff.1+fgoff.2+camtrust.1+optiinput.5+optiinput.6+optiupscale.2+optiupscale.3+dlss5import.1+dlss5import.2+fromsoftres.2+xemfgcold.1+fromsoftres.3+fromsoftres.4+optiupscale.4+optigaps.1+compatsweep.1+discord173.1+gh7.1+generic.1+opticontrols.1+dlssfetch.1+logline.1+mipbias.1+testdrift.1+globalfix.1+unitymv.5+urpdet.1+nvlist.2+flat2d.5+flat2d.6+vkfeed.8+modeloverride.1+dx12order.2+loaderrace.1+rtx30reshade.1+testercombo.5+dxginame.1+carriedlight.1+motionkeep.3+gameprofile.7+urpdirect.1+indiefix.4+unrealup.1+taatone.1+opticombo.3+fromsoftres.7+enginedll.1+dx12helper.1+atleast.1+nvngxcap.1+pclping.1+depthturns.1+earlyparent.1+reshadescale.1+flat2d.7+dlss11input.1+dlss11preset.1+depthmiss.1+sdkreplace.1+strayfg.1+startnote.1+olddriver.1+modelabels.1" MFG_SESSION_DIAGNOSTICS_LABEL L" outputPullMask=%d occupancyHint=%d "
         L"uiInputs=framed-observations uiRecomposition=game-managed",
         MFG_UNLOCK_OUTPUT_PULL_MASK_ONLY,
         MFG_UNLOCK_OUTPUT_PULL_MASK_OCCUPANCY);
@@ -12559,6 +12647,7 @@ DWORD WINAPI PatchWorker(void* context)
             if (statusFile) statusFileSeconds = 0;
             WriteBridgeStatus(activeControl, pid, statusFile);
             heartbeatTicks = 0;
+            scene_feed::discovery::WatchForGraphics();
 #if MFG_UNLOCK_SESSION_DIAGNOSTICS
             const bool minute = ++stateSeconds >= 60;
             if (minute) stateSeconds = 0;
@@ -12705,6 +12794,8 @@ extern "C" BOOL WINAPI MfgUnlockCoreEntry(HINSTANCE instance, DWORD reason, LPVO
         dlssg_preset::SetSettingFilter(dlss_sr::kDrsRrPresetSetting, &FilterDrsSetting);
         // dmfgmax.1: Streamline's DLSS-G plug-in reads its Dynamic MFG limit at startup, after this point.
         dlssg_preset::SetSettingFilter(dynamic_max_policy::kSettingId, &FilterDrsSetting);
+        // V1.8.1: NGX reads whether it may take a cached model at its first Init, the game's own where it has DLSS.
+        scene_feed::live::AnswerModelOverride();
         if (HMODULE interposer = GetModuleHandleW(L"sl.interposer.dll"))
         {
             const std::wstring path = LoadedModulePath(interposer);

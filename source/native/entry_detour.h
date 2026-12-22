@@ -70,6 +70,11 @@ enum class Kind : uint32_t
     // slshutdown.1: the game's interposer slShutdown (relocation path), where
     // our references on Streamline plug-ins end.
     eSlShutdown = 50,
+    // nvngxcap.1: OptiScaler's own Vulkan NGX exports on RTX 30/20, where its frame-generation features are made
+    // (relocation path).
+    eOptiScalerNgxVulkanCreate = 51,
+    eOptiScalerNgxVulkanCreate1 = 52,
+    eOptiScalerNgxVulkanRelease = 53,
     eCount,
 };
 

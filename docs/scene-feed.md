@@ -4,12 +4,13 @@
 
 MFG Unlocker can run DLSS Super Resolution, DLAA and DLSS Frame Generation in
 64-bit DirectX 11 and DirectX 12 games that never had them, and XeMFG on any
-GPU. While the game draws, it finds the scene's depth, motion vectors and
-camera on its own and hands them to the upscaler and the frame generator. The
-menu calls this the **scene feed**.
+GPU. In [Vulkan games](#vulkan-games) it adds frame generation. While the game
+draws, it finds the scene's depth, motion vectors and camera on its own and hands
+them to the upscaler and the frame generator. The menu calls this the **scene
+feed**.
 
 It starts by itself in games without DLSS Frame Generation and stands aside in
-games that have it. Vulkan, DirectX 9 and 32-bit games are not supported.
+games that have it. DirectX 9 and 32-bit games are not supported.
 
 ## What each GPU can use
 
@@ -25,7 +26,8 @@ games that have it. Vulkan, DirectX 9 and 32-bit games are not supported.
    the **`RTXMFG-Streamline`** folder inside it to where you put MFG Unlocker.
    It holds `sl.interposer.dll`, the NVIDIA file that starts DLSS. Games with
    DLSS bring their own copy, and these games have none. Your NVIDIA driver
-   supplies the rest.
+   supplies the rest: use driver **621.24 or newer**. With an older one, put
+   `nvngx_dlssg.dll` and `nvngx_dlss.dll` in that folder too.
 3. For XeMFG, which AMD and Intel cards need, copy Intel's `libxess_fg.dll` and
    `libxell.dll` into an `RTXMFG-XeSS` folder beside MFG Unlocker, as described
    under [XeMFG standalone](xemfg.md#xemfg-standalone). AMD and Intel cards
@@ -48,16 +50,32 @@ is left out (`GameMotionBlur=1` under `[SceneFeed]` in
 `MFG-Unlocker\RTX40MFG-UI.ini` keeps it). **DLAA** runs DLSS at the game's own
 size. **Quality**, **Balanced**, **Performance** and **Ultra
 Performance** upscale from a lower resolution, which the game has to render at.
-The mod sets that resolution itself where it knows how, for example in Unity
-games running full screen. Otherwise the menu shows the resolution or screen
+The mod sets that resolution itself where it knows how: in Unity games running
+full screen, Unreal Engine games, Elden Ring and Fallout 4. Otherwise the menu shows the resolution or screen
 percentage to pick in the game's options.
 
 Some games keep the lower resolution after the mod is removed. Pick **DLAA**
-before uninstalling to go back to the full size. **Game's resolution** leaves
-the game's setting alone.
+before uninstalling to go back to the full size.
+
+**Performance** is the default, so that heavy games run well from the start.
+Pick **Quality** or **DLAA** for a sharper picture. To turn DLSS off, untick
+**DLSS** above the quality.
+
+Elden Ring's full screen runs as a borderless window, so that its resolution can
+change while you play.
+
+In 2D games DLSS stays off, because there is no depth for it. Frame generation
+works from the picture there.
 
 In DirectX 12 games, a game running full screen below the display's resolution
 is upscaled to the display. At the display's own resolution DLSS runs as DLAA.
+
+Fallout 4 and Skyrim tie their physics to the frame rate and run too fast above
+60 FPS. The mod holds the game itself at 60 FPS there, and frame generation adds
+its frames on top. **Hold game at 60 FPS** under **Latency and display** turns
+that off, for example with another mod that fixes the game's speed. High FPS
+Physics Fix and SSE Display Tweaks are recognized, and the game is then left
+alone.
 
 **Texture mip bias** keeps textures as sharp as they are at the output size
 while DLSS upscales. **Sub-pixel jitter** lets DLSS resolve finer detail; turn
@@ -70,16 +88,46 @@ takes its inputs from the game's own upscaler. Turn that upscaler on and choose
 its quality in the game's options: DLSS then runs in its place, and DLSS Frame
 Generation replaces the game's own FSR or XeSS frame generation.
 
-## Supported games
+## Vulkan games
 
-There is no list of supported games. The scene feed works from how a game draws
-rather than from a profile for each one, so it is made for 64-bit DirectX 11 and
-DirectX 12 games in general: Unity, Unreal Engine, FromSoftware's engine and
-many others. If your game never had DLSS, try it.
+A Vulkan game without DLSS Frame Generation gets it from the scene feed, or
+XeMFG on any GPU. If the game has DLSS, FSR or XeSS upscaling, turn it on: the
+mod takes the depth and motion vectors from it, and the game keeps its own
+upscaling. Without an upscaler, the mod finds them in what the game draws.
 
-`winmm.dll` and `dinput8.dll` are good filenames to start with, and
-[Game compatibility](compatibility.md#games) lists the names we know. If the
-menu's **Engine** row says *new to scene feed*, please
+The setup is the same as above. Vulkan games may not load DirectX filenames, so
+start with `winmm.dll` or `dinput8.dll`. `BridgeVulkan=0` under `[SceneFeed]` in
+`MFG-Unlocker\RTX40MFG-UI.ini` leaves Vulkan games alone.
+
+## Which games can I use it in?
+
+**Try it in any 64-bit DirectX 11, DirectX 12 or Vulkan game.** There is no list
+of supported games: the mod works from how a game draws, so yours doesn't need a
+profile. That covers Unity, Unreal Engine, Creation Engine, Frostbite,
+FromSoftware's engine and many others.
+
+Rename `MFGUnlocker.dll` to `winmm.dll` or `dinput8.dll` to start with. If the
+menu doesn't open, try [another name](install.md#supported-filenames). Here are
+a few examples, with the name each one uses:
+
+| Game | Name | Notes |
+|---|---|---|
+| Elden Ring | `dinput8.dll` | Offline, with Easy Anti-Cheat not running |
+| Enshrouded | `winmm.dll` or `dinput8.dll` | Vulkan; keeps its own DLSS upscaling |
+| Fallout 4 | `winhttp.dll` | |
+| God of War (2018) | `version.dll` | Has its own DLSS upscaling |
+| Kerbal Space Program 2 | `winmm.dll` | |
+| Mirror's Edge Catalyst | `dxgi.dll` | |
+| Red Dead Redemption 2 | `d3d12.dll` | DirectX 12; has its own DLSS upscaling |
+| Sekiro: Shadows Die Twice | `dinput8.dll` | |
+| Star Wars Jedi: Fallen Order | `winhttp.dll` | |
+| Subnautica | `winmm.dll` | |
+| SWORN | Unknown | Only tested [through OptiScaler](optiscaler.md#scene-feed) |
+| The Forest | `winmm.dll` | |
+| Vampire Survivors | `winmm.dll` | A 2D game: frame generation only |
+| XCOM 2 and War of the Chosen | `dinput8.dll` | Beside each game's own executable |
+
+If something doesn't work in your game, please
 [send your log](compatibility.md#reporting-a-game), so support keeps growing.
 
 In Elden Ring and Sekiro the mod also lifts the 60 FPS limit and keeps Sekiro's

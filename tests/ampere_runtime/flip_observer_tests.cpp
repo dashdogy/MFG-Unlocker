@@ -4,6 +4,7 @@
 #include "ampere_flip_metering.h"
 #include "ampere_policy.h"
 #include "ampere_presentation.h"
+#include "overlay_device_identity.h"
 #include <Windows.h>
 #include <cstdio>
 #include <iostream>
@@ -135,6 +136,77 @@ void PresentationCases()
     Check(!flow.Read().generation, "missing publication proof");
 }
 
+// A Direct3D device as far as identity goes: only IUnknown's methods are ever called on it.
+struct TestDevice : IUnknown
+{
+    explicit TestDevice(TestDevice* beneath = nullptr) : beneath(beneath) {}
+    TestDevice* beneath;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
+    {
+        // ReShade 6.8.0 source/com_utils.hpp: IID_UnwrappedObject.
+        constexpr GUID reshadeBase = {0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}};
+        *out = iid == __uuidof(IUnknown) || iid == __uuidof(ID3D12Device) ? this
+            : beneath && iid == reshadeBase ? beneath : nullptr;
+        return *out ? S_OK : E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    ID3D12Device* Device() noexcept { return reinterpret_cast<ID3D12Device*>(static_cast<IUnknown*>(this)); }
+};
+
+// #249, Cyberpunk 2077 with ReShade on an RTX 2080 Ti: V1.8.0 kept every feature at 2x. The base presenter was
+// registered with the runtime's device and the feature with ReShade's, so no presenter ever matched.
+void ReShadeDevice()
+{
+    using single_overlay::dx12::DeviceKey;
+    TestDevice runtime, other, reshade(&runtime), twice(&reshade);
+    const uintptr_t presenterKey = DeviceKey(runtime.Device());
+    Check(presenterKey && DeviceKey(reshade.Device()) == presenterKey
+        && DeviceKey(twice.Device()) == presenterKey, "one device, whichever wrapper answers for it");
+    Check(DeviceKey(other.Device()) != presenterKey && !DeviceKey(nullptr), "another device, or none, stays apart");
+
+    const Presenter base{7, 60, 200, 201, presenterKey};
+    const auto generated = [&](uintptr_t featureDevice, Binding& bound) {
+        Presentation flow;
+        flow.Register(base);
+        const Feature key{featureDevice, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110};
+        flow.Bind(key);
+        bound = flow.Bound();
+        const auto first = flow.BeginEvaluation(key, 541, 3, 1, false);
+        flow.Submitted(first, 541, 3, 1);
+        // sl.dlss_g passes the queue it made the swap chain with: ReShade's object, the presenter's applicationQueue.
+        flow.EndConfig(flow.BeginConfig(201, 20), true);
+        flow.Returned(flow.Forward(7), Outcome::Success, 0);
+        return flow.BeginEvaluation(key, 541, 3, 2, true).reuse;
+    };
+    Binding bound{};
+    Check(generated(DeviceKey(reshade.Device()), bound) && bound == Binding::Matched,
+        "a feature created through ReShade keeps its multiplier");
+    Check(!generated(reinterpret_cast<uintptr_t>(reshade.Device()), bound) && bound == Binding::OtherDevice,
+        "V1.8.0: the wrapper's own address matches no presenter");
+    Check(!generated(DeviceKey(other.Device()), bound) && bound == Binding::OtherDevice,
+        "a presenter on another device still proves nothing");
+}
+
+void Bindings()
+{
+    Presentation flow;
+    const Feature key{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110};
+    Check(flow.Bound() == Binding::NoFeature, "nothing bound yet");
+    flow.Bind(key);
+    Check(flow.Bound() == Binding::NoPresenter, "a feature without any presenter");
+    flow.Register({1, 60, 200, 201, 10});
+    Check(flow.Bound() == Binding::Matched, "its presenter");
+    flow.Register({2, 60, 300, 301, 10});
+    Check(flow.Bound() == Binding::Ambiguous, "two presenters on its device");
+    flow.Retire(2);
+    flow.Enable(false);
+    Check(flow.Bound() == Binding::FgOff, "frame generation off");
+    flow.Enable(true);
+    flow.Bind({});
+    Check(flow.Bound() == Binding::NoFeature, "released");
+}
+
 // The First Descendant: the game's Present spans a batch. Only the base chain
 // returns between generated indices, including when both layers use one device.
 void ManualStreamlineBatch()
@@ -193,6 +265,8 @@ int main()
 {
     PresentationCases();
     ManualStreamlineBatch();
+    ReShadeDevice();
+    Bindings();
     // The ini goes beside this executable, not in %TEMP%: an executable under a
     // folder with a Low mandatory label runs at Low integrity and cannot create
     // files in the user's %TEMP%, but can in its own build folder.

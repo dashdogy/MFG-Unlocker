@@ -23,15 +23,20 @@ using GetSetting = int32_t (__cdecl*)(void*, void*, uint32_t, Setting*);
 using QueryInterface = void* (__cdecl*)(uint32_t);
 constexpr uint32_t kGetSettingInterface = 0x73BF8338u;
 std::atomic<GetSetting> gOriginal{nullptr};
-std::array<std::atomic<uint32_t>, 4> gFilterIds{};
-std::atomic<SettingFilter> gFilter{nullptr};
-
-bool Filtered(uint32_t id) noexcept
+struct KeyFilter
 {
-    if (!id) return false;
-    for (const auto& filtered : gFilterIds)
-        if (filtered.load(std::memory_order_acquire) == id) return true;
-    return false;
+    std::atomic<uint32_t> id{0};
+    std::atomic<SettingFilter> filter{nullptr};
+};
+std::array<KeyFilter, 8> gFilters{};
+std::mutex gFilterMutex; // Writers only; a read takes no lock.
+
+SettingFilter FilterOf(uint32_t id) noexcept
+{
+    if (!id) return nullptr;
+    for (const auto& entry : gFilters)
+        if (entry.id.load(std::memory_order_acquire) == id) return entry.filter.load(std::memory_order_acquire);
+    return nullptr;
 }
 std::atomic<bool> gInstalled{false};
 std::atomic<uint32_t> gFailure{0};
@@ -468,8 +473,7 @@ __declspec(noinline) int32_t __cdecl HookGetSetting(
     // use it for calls racing publication of the fast-path pointer.
     if (!original) original = reinterpret_cast<GetSetting>(detour.original);
     if (!original) return -1;
-    if (const auto filter = gFilter.load(std::memory_order_acquire);
-        filter && id != kSettingId && Filtered(id))
+    if (const auto filter = id != kSettingId ? FilterOf(id) : nullptr)
     {
         const int32_t result = original(session, profile, id, setting);
         return filter(id, result, setting, detour.current && Writable(setting, sizeof(*setting)), Owner(caller));
@@ -710,21 +714,29 @@ void SetNvapiFrameGenerationReads(bool enabled) noexcept
     gNvapiFrameGenerationReads.store(enabled, std::memory_order_release);
 }
 
-void SetSettingFilter(uint32_t id, SettingFilter filter) noexcept
+bool SetSettingFilter(uint32_t id, SettingFilter filter) noexcept
 {
+    std::lock_guard lock(gFilterMutex);
     if (!filter)
     {
-        gFilter.store(nullptr, std::memory_order_release);
-        for (auto& filtered : gFilterIds) filtered.store(0, std::memory_order_release);
-        return;
+        for (auto& entry : gFilters)
+        {
+            entry.id.store(0, std::memory_order_release);
+            entry.filter.store(nullptr, std::memory_order_release);
+        }
+        return true;
     }
-    for (auto& filtered : gFilterIds)
+    if (!id) return false;
+    for (auto& entry : gFilters)
     {
-        uint32_t empty = 0;
-        if (filtered.load(std::memory_order_acquire) == id
-            || filtered.compare_exchange_strong(empty, id, std::memory_order_acq_rel)) break;
+        const uint32_t held = entry.id.load(std::memory_order_relaxed);
+        if (held && held != id) continue;
+        // The filter first: a read that finds the id finds its filter.
+        entry.filter.store(filter, std::memory_order_release);
+        entry.id.store(id, std::memory_order_release);
+        return true;
     }
-    gFilter.store(filter, std::memory_order_release);
+    return false;
 }
 
 bool Prepare() noexcept

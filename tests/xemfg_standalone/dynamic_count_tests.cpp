@@ -9,6 +9,7 @@
 //  - Reflex: OptiScaler's FPS limit through Reflex, GPU bound: the sleep also holds the CPU (8 ms) while the GPU works;
 //  - VSync: V-Sync at the refresh rate, the game waits in the present call;
 //  - VSyncHidden: V-Sync at the refresh rate, the game waits outside OptiScaler (a waitable object), nothing seen;
+//  - VSyncPart: V-Sync at the refresh rate, only gSeenWait of the wait shows in the present call;
 //  - External: V-Sync or an outside limiter, the game's own low latency sleep still reports ~0.5 ms;
 //  - Outside: an outside limiter (refresh 240), ~0.5 ms seen;
 //  - None: no cap, the presented rate may go above the target;
@@ -44,6 +45,7 @@ enum class Cap
     Reflex,
     VSync,
     VSyncHidden,
+    VSyncPart,
     External, // held by V-Sync or an outside limiter while the game's low latency sleep still reports ~0.5 ms
     Outside,
     GpuBound
@@ -75,6 +77,7 @@ double gFgBaseMs = 0.0; // frame generation's own cost, paid whenever it runs (n
 int gMinCount = 1;      // 0 allows 1X (frame generation off)
 bool gVerbose = false; // print every change
 double gLimitFps = 0.0;
+double gSeenWait = 0.5; // share of the wait that shows with Cap::VSyncPart
 // Dynamic MFG's rounding (0 down, 1 nearest = default, 2 up); FG switched off and on every this many seconds (0 = never).
 int gRounding = 1;
 double gRestartEverySec = 0.0;
@@ -114,6 +117,8 @@ Result Run(double seconds, double targetFps, int maxCount, int startCount, Cap c
         double sleep = 0.0;
         if (cap == Cap::Limiter || cap == Cap::VSync)
             sleep = frame - natural;
+        else if (cap == Cap::VSyncPart)
+            sleep = (frame - natural) * gSeenWait;
         else if (cap == Cap::Reflex || cap == Cap::GpuBound)
             sleep = std::max(frame - cpuMs, 0.0);
         else if (cap == Cap::External || cap == Cap::Outside)
@@ -127,7 +132,7 @@ Result Run(double seconds, double targetFps, int maxCount, int startCount, Cap c
         now += reported;
         // What OptiScaler passes: the display refresh (a V-Sync cap) and its own FPS limit.
         const double refreshFps =
-            cap == Cap::VSync || cap == Cap::VSyncHidden || cap == Cap::External ? capFps : 240.0;
+            cap == Cap::VSync || cap == Cap::VSyncHidden || cap == Cap::VSyncPart || cap == Cap::External ? capFps : 240.0;
         const double limitFps = cap == Cap::Limiter || cap == Cap::Reflex ? capFps : gLimitFps;
         if (gRestartEverySec > 0.0 && now >= nextRestart * 1000.0)
         {
@@ -566,6 +571,52 @@ int main()
         r = Run(120, 116, 5, 1, Cap::GpuBound, constant(22.2));
         Print("uncapped GPU bound 116, 1 ms frames, from 2x", r);
         Check(r.finalCount == 2 && r.undos == 0, "GPU bound: up to the nearest, 3x");
+        gGenMs = 0.5;
+    }
+
+    // atleast.1, a 75 Hz display with the driver's V-Sync, "At least" (up), auto target 73: one dip under 37.5 real fps
+    // went to 3x and it never came back to 2x. V-Sync's wait showed only in part, so 2x never looked good enough (it has
+    // to look like 86 for 73) and no try ran. 28 fps for 10 s here, then light enough for 2x again.
+    {
+        const auto afterDip = [](double fps) { return [fps](double t) { return 1000.0 / (t < 10 ? 28.0 : fps); }; };
+        struct Case
+        {
+            double fps;
+            double seen;
+        };
+        static constexpr Case kLight[] = { { 40.0, 0.6 }, { 45.0, 0.5 }, { 50.0, 0.4 }, { 55.0, 0.35 } };
+        gRounding = 2;
+        gGenMs = 0.8;
+
+        for (const int minCount : { 1, 0 })
+        {
+            gMinCount = minCount;
+            const std::string mode = minCount == 0 ? ", 1x allowed" : "";
+
+            for (const Case& light : kLight)
+            {
+                gSeenWait = light.seen;
+                const std::string name = "v-sync 75, up, 28 -> " + std::to_string(static_cast<int>(light.fps)) + " fps, " +
+                                         std::to_string(static_cast<int>(light.seen * 100.0 + 0.5)) + "% of the wait seen" + mode;
+                r = Run(200, 73, 5, 1, Cap::VSyncPart, afterDip(light.fps), 0.0, 75);
+                Print(name.c_str(), r);
+                Check(r.finalCount == 1 && r.undoFrom[2] == 0 && r.lockedShare > 0.95, name + ": back to 2x");
+            }
+
+            // 2x doesn't hold 73 here: 3x stays, its failed 2x tries back off.
+            for (const double seen : { 1.0, 0.5 })
+            {
+                gSeenWait = seen;
+                const std::string name = "v-sync 75, up, 33 fps, " + std::to_string(static_cast<int>(seen * 100.0 + 0.5)) +
+                                         "% of the wait seen" + mode;
+                r = Run(200, 73, 5, 1, Cap::VSyncPart, afterDip(33.0), 0.0, 75);
+                Print(name.c_str(), r);
+                Check(r.finalCount == 2 && r.undoFrom[2] <= 5 && r.lockedShare > 0.93, name + ": 3x stays, tries back off");
+            }
+        }
+
+        gMinCount = defaultMinCount;
+        gRounding = defaultRounding;
         gGenMs = 0.5;
     }
 

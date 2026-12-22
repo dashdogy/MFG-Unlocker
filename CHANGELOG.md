@@ -3,6 +3,76 @@
 What changed in each release. Downloads and the full release notes are on
 [GitHub Releases](https://github.com/dashdogy/MFG-Unlocker/releases).
 
+## [V1.8.1](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.8.1) - 23 Dec 2026
+
+Vulkan games without DLSS Frame Generation can run it up to 6x, or XeMFG on any
+GPU. The mod takes the depth and motion vectors from the game's own DLSS, FSR or
+XeSS upscaling, and finds them in what the game draws where there is no
+upscaler. The game keeps its own upscaling. See
+[Vulkan games](docs/scene-feed.md#vulkan-games).
+
+DLSS upscaling reaches more of the games that never had it. In Fallout 4 the
+DLSS quality drives the engine's own dynamic resolution, and the mod holds the
+game at 60 FPS while frame generation adds its frames on top, so the physics keep
+their speed. **Hold game at 60 FPS** turns that off. In Elden Ring the DLSS
+quality sets the resolution the game renders at, and full screen runs as a
+borderless window. In Unreal Engine games on DirectX 12, DLSS takes the place of
+the game's TAA or TSR and the DLSS quality sets the render scale, also in games
+that already render below the screen's size. Unreal Engine 5's motion vectors are
+read. Unity games on the Universal Render Pipeline upscale without OptiScaler, on
+Unity 6 as well. DLSS also takes the place of anti-aliasing that turns an 8-bit
+picture into floating point, as in Prey, and works in games that draw their scene
+into several depth buffers in turns
+([#254](https://github.com/dashdogy/MFG-Unlocker/issues/254)).
+
+**Performance** is the default DLSS quality in games without DLSS, so that heavy
+games run well from the start. A quality you picked stays, and **Game's
+resolution** is now **DLAA**.
+
+Generated frames are steadier in games without DLSS. Plain walls no longer trail
+in a turning view, good motion vectors are no longer thrown out, and the
+interface, a weapon in hand and subtitles keep still in games that write no
+motion vectors. In 2D games frame generation works from the picture, and DLSS
+stays off because there is no depth for it.
+
+The **SR preset** works in DirectX 11 games with their own DLSS, and the menu
+shows their DLSS. God of War (2018) gets frame generation from its own DLSS.
+
+DLSS and DLSS Frame Generation start in games without DLSS when the NVIDIA app's
+DLSS override is off. Before, they needed it on many PCs. This takes
+NVIDIA driver 621.24 or newer; with an older one, put `nvngx_dlssg.dll` and
+`nvngx_dlss.dll` in the `RTXMFG-Streamline` folder. When DLSS Frame Generation
+can't start, the menu says why. A leftover `nvngx_dlssg.dll` in the game's folder
+no longer keeps the scene feed off.
+
+On RTX 30 and RTX 20, frame generation goes past 2x beside ReShade
+([#249](https://github.com/dashdogy/MFG-Unlocker/issues/249)), and with
+OptiScaler's other frame generators, such as DLSS Enabler.
+
+The multiplier list on RTX 20 and 30 cards now reads 2x to 6x, as on RTX 40 and
+50.
+
+The menu opens in more games: when the DLL is named `dxgi.dll` in a game without
+Streamline, in games whose engine looks DirectX up by itself
+([#251](https://github.com/dashdogy/MFG-Unlocker/issues/251)), in DirectX 11
+games that set up their display before their graphics device, such as God of War
+(2018), where frame generation now runs too, and in DirectX 11 games that
+upscale on a DirectX 12 device of their own
+([#252](https://github.com/dashdogy/MFG-Unlocker/issues/252)). It no longer stays
+at "Waiting for current backend status" after some starts, and some games no
+longer crash while they close.
+
+XeMFG's Dynamic multiplier set to **At least** comes back from 3x to 2x under
+V-Sync. PresentMon, and overlays built on it, show PC latency in games without
+DLSS.
+
+[Our OptiScaler build](docs/optiscaler.md#which-optiscaler-build) for V1.8.1 has
+the same V-Sync change, and The Evil Within 2 no longer crashes when frame
+generation starts. In DirectX 11 games without DLSS, such as SWORN, the quality
+modes stay on when OptiScaler runs together with ReShade. With FakeXEMFG's
+plugin installed too, OptiScaler can use MFGUnlocker again instead of saying it
+can't be loaded. In Vulkan games, restart the game after choosing it.
+
 ## [V1.8.0](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.8.0) - 22 Dec 2026
 
 DLSS Super Resolution, DLAA and DLSS Frame Generation up to 6x now run in

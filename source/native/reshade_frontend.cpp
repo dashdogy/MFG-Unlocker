@@ -4506,7 +4506,7 @@ struct SceneFeedSwitch
     bool held = false, value = false;
     double until = 0.0;
 };
-SceneFeedSwitch gSceneFeedDlss, gSceneFeedJitter;
+SceneFeedSwitch gSceneFeedDlss, gSceneFeedJitter, gSceneFeedSpeed;
 
 // The feed's own reading follows a click by up to a second: until then the click stands, in the control and in its
 // Status row.
@@ -4558,11 +4558,25 @@ void NoteDetail(Tone tone, const char* value, const char* detail)
     ImGui::PopTextWrapPos();
 }
 
-// The feed may act in this game and a generator presents its chain: its DLSS controls and rows are shown.
-bool SceneFeedDlssShown(const scene_feed::live::Status& status) noexcept
+// V1.8.1: the game upscales its own frames and the feed only reads them: DLSS of its own (never replaced), or on Vulkan any
+// upscaler. The feed's DLSS has no frame to work on then, so its switch, quality, mip bias and jitter would do nothing
+// (Enshrouded, 22 Dec 2026: "Starting" for good). The numbers are game_inputs::Runtime's, as in SceneFeedGameInputName.
+bool SceneFeedGameUpscales(const scene_feed::live::Status& status) noexcept
+{
+    return status.gameResolution == 6 || (status.vulkan && status.gameResolution && status.gameResolution < 6);
+}
+
+// The feed may act in this game and a generator presents its chain.
+bool SceneFeedPresents(const scene_feed::live::Status& status) noexcept
 {
     return status.wanted && status.seat != scene_feed::live_policy::Seat::eNone
         && status.seat != scene_feed::live_policy::Seat::eOptiScaler;
+}
+
+// The feed's DLSS controls and rows are shown, unless the game upscales itself (its own DLSS keeps its rows).
+bool SceneFeedDlssShown(const scene_feed::live::Status& status) noexcept
+{
+    return SceneFeedPresents(status) && !SceneFeedGameUpscales(status);
 }
 
 // The feed may act in this game but no generator has its chain. With XeMFG standalone switched on, XeMFG's own notes
@@ -4605,13 +4619,16 @@ void SceneFeedDlssModeControlRow(const scene_feed::live::Status& status)
             "setting comes back when the game's upscaler is off."));
         return;
     }
-    const char* const labels[] = {T("Game's resolution"), "DLAA", T("Quality"), T("Balanced"), T("Performance"),
-        T("Ultra Performance")};
-    static_assert(sizeof(labels) / sizeof(labels[0]) == scene_feed::live_policy::kDlssModes);
+    // gameprofile.6: from DLAA on. The game's own resolution is no choice of its own any more (ParseFeedDlssMode).
+    const char* const labels[] = {"DLAA", T("Quality"), T("Balanced"), T("Performance"), T("Ultra Performance")};
+    constexpr uint32_t kFirst = uint32_t(DlssMode::eDlaa);
+    static_assert(sizeof(labels) / sizeof(labels[0]) + kFirst == scene_feed::live_policy::kDlssModes);
     uint32_t value = SceneFeedModeShown(status);
+    uint32_t picked = value > kFirst ? value - kFirst : 0;
     ControlRow(T("DLSS quality"));
-    if (ChoiceCombo("##scenefeed_dlssmode", value, labels, uint32_t(std::size(labels))))
+    if (ChoiceCombo("##scenefeed_dlssmode", picked, labels, uint32_t(std::size(labels))))
     {
+        value = picked + kFirst;
         gSceneFeedModePick.held = true;
         gSceneFeedModePick.value = value;
         gSceneFeedModePick.until = ImGui::GetTime() + 2.5;
@@ -4623,12 +4640,12 @@ void SceneFeedDlssModeControlRow(const scene_feed::live::Status& status)
     HelpMarker(T("The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full "
         "screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go "
         "back to the window's size. Other games pick their own resolution: set the one shown here in the game's "
-        "options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than "
+        "options. A DirectX 12 game in full screen at a lower resolution than "
         "its display is upscaled to the display's resolution."));
 }
 
-// Where the game's resolution stands for the picked DLSS quality: nothing while the pick waits for the feed, for
-// Game's resolution, or while the game decides the size. size gets the planned size.
+// Where the game's resolution stands for the picked DLSS quality: nothing while the pick waits for the feed, or while the
+// game decides the size. size gets the planned size.
 bool SceneFeedResolutionShown(const scene_feed::live::Status& status, char (&size)[32])
 {
     using scene_feed::live_policy::DlssMode;
@@ -4687,7 +4704,11 @@ void SceneFeedResolutionStatusRow(const scene_feed::live::Status& status)
     else if (!strcmp(why, "game_sets_resolution") || !strcmp(why, "screen_percentage"))
         return;
     else if (!strcmp(why, "d3d12_dlaa_only"))
-        StatusDetail(label, Tone::Dim, T("DLAA only in DirectX 12 games"), "");
+    {
+        // DLAA is what was picked then: nothing to say.
+        if (scene_feed::live_policy::DlssMode(SceneFeedModeShown(status)) != scene_feed::live_policy::DlssMode::eDlaa)
+            StatusDetail(label, Tone::Dim, T("DLAA only in DirectX 12 games"), "");
+    }
     else if (!strcmp(why, "dlss_off"))
         StatusDetail(label, Tone::Dim, T("Needs DLSS"), "");
     else if (*why)
@@ -4751,6 +4772,27 @@ void SceneFeedDlssControlRows(const scene_feed::live::Status& status)
         "resolve fine detail. Turn it off if the picture shakes."));
 }
 
+// gameprofile.7: a game whose physics follow its frame rate (Status::gameSpeedFps) is held at the rate they are made for.
+// Rows of the Latency and display section and of its readbacks; nothing in any other game.
+void SceneFeedGameSpeedControlRow(const scene_feed::live::Status& status)
+{
+    if (!status.gameSpeedFps || *status.gameSpeedMod) return;
+    RowLabel(T("Hold game at 60 FPS"), true);
+    SceneFeedCheckbox("##scenefeed_speed", L"GameSpeed", status.gameSpeedSwitch, gSceneFeedSpeed);
+    HelpMarker(T("This game's physics follow its frame rate: above 60 FPS everything moves too fast. The mod holds the game "
+        "itself at 60 FPS, and frame generation adds its frames on top. Turn it off only if another mod already takes care "
+        "of the game's speed."));
+}
+
+void SceneFeedGameSpeedStatusRow(const scene_feed::live::Status& status)
+{
+    if (!status.gameSpeedFps) return;
+    const char* label = T("Game speed");
+    if (*status.gameSpeedMod) StatusDetail(label, Tone::Normal, T("Left to another mod"), status.gameSpeedMod);
+    else if (SceneFeedSwitchOn(gSceneFeedSpeed, status.gameSpeedSwitch)) StatusDetail(label, Tone::Good, T("Held at 60 FPS"), "");
+    else StatusDetail(label, Tone::Pending, T("Follows the frame rate"), "");
+}
+
 // Notes under the DLSS section's grid.
 void SceneFeedDlssNotes(const scene_feed::live::Status& status)
 {
@@ -4760,6 +4802,11 @@ void SceneFeedDlssNotes(const scene_feed::live::Status& status)
     if (status.mipBiasD3D12 && status.mipBiasHooked && status.mipBiasCenti)
         Note(Tone::Normal, T("DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until "
             "the game sets them up again, for example after loading a save."));
+    // flat2d.4: beside the controls, where a pick would otherwise seem to do nothing. A 3D game's flat menu looks the same.
+    if (status.seat == scene_feed::live_policy::Seat::eDlssg && status.dlssSwitch && status.depthEmpty
+        && status.dlss == scene_feed::live_policy::DlssState::eWaitingDepth)
+        Note(Tone::Normal, T("DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. "
+            "In a 3D game, DLSS starts once the 3D scene is on screen."));
     if (status.seat != scene_feed::live_policy::Seat::eDlssg || !status.dlssSwitch
         || status.dlss != scene_feed::live_policy::DlssState::eUnavailable)
         return;
@@ -4805,6 +4852,8 @@ void SceneFeedDlssStatusRows(const scene_feed::live::Status& status)
             snprintf(detail, sizeof(detail), "%s", sizes);
         StatusDetail(label, Tone::Good, status.dlssQuality == DlssQuality::eDlaa ? "DLAA" : T("Upscaling"), detail);
     }
+    else if (status.dlss == DlssState::eWaitingDepth && status.depthEmpty)
+        StatusDetail(label, Tone::Dim, T("Off"), T("2D, no depth"));
     else if (status.dlss == DlssState::eWaitingDepth)
         StatusDetail(label, Tone::Pending, T("Waiting for the game's depth"), "");
     else if (status.dlss == DlssState::eWaitingMotion)
@@ -4814,7 +4863,8 @@ void SceneFeedDlssStatusRows(const scene_feed::live::Status& status)
     else
         StatusDetail(label, Tone::Pending, T("Starting"), "");
 
-    SceneFeedResolutionStatusRow(status);
+    // flat2d.3: no size is asked of a game DLSS cannot run in.
+    if (!status.depthEmpty) SceneFeedResolutionStatusRow(status);
 
     // mipbias.1: the bias the samplers get now. The reason codes stay English in the log only.
     label = T("Texture mip bias");
@@ -4883,13 +4933,14 @@ void SceneFeedGameRows(const scene_feed::live::Status& status)
         char engine[72]{};
         snprintf(engine, sizeof(engine), "%s%s%s", strcmp(card.engine, "Unknown") ? card.engine : T("Unknown"),
             card.version[0] ? " " : "", card.version);
-        StatusDetail(T("Engine"), card.tested ? Tone::Normal : Tone::Pending, engine,
-            card.tested ? T("tested with scene feed") : T("new to scene feed: please send your log"));
+        if (card.tested) StatusDetail(T("Engine"), Tone::Normal, engine, T("tested with scene feed"));
+        else StatusRow(T("Engine"), Tone::Normal, "%s", engine);
     }
     if (status.seat != scene_feed::live_policy::Seat::eNone && status.bridged)
     {
-        StatusRow(T("Route"), Tone::Normal, "%s", T("DirectX 11 on DirectX 12"));
-        ImGui::SetItemTooltip("%s", T("DirectX 11 game on a DirectX 12 presentation chain"));
+        StatusRow(T("Route"), Tone::Normal, "%s", status.vulkan ? T("Vulkan on DirectX 12") : T("DirectX 11 on DirectX 12"));
+        ImGui::SetItemTooltip("%s", status.vulkan ? T("Vulkan game on a DirectX 12 presentation chain")
+            : T("DirectX 11 game on a DirectX 12 presentation chain"));
     }
 }
 
@@ -4929,6 +4980,9 @@ void SceneFeedStatusRows(const scene_feed::live::Status& status)
     if (!attached) return;
     if (status.depth)
         StatusDetail(T("Depth"), Tone::Good, T("Found"), status.reversedKnown && status.reversed ? T("reversed") : "");
+    // flat2d.4: nothing is missing in a 2D game.
+    else if (status.state == FeedState::ePictureOnly && status.depthEmpty)
+        StatusDetail(T("Depth"), Tone::Normal, T("None"), T("generation runs on the picture alone"));
     // floor.1: no scene depth, and the generator is fed all the same.
     else if (status.state == FeedState::ePictureOnly)
         StatusDetail(T("Depth"), Tone::Normal, T("Not found"), T("generation runs on the picture alone"));
@@ -4951,6 +5005,9 @@ void SceneFeedStatusRows(const scene_feed::live::Status& status)
     }
     else if (status.motion == MotionSource::ePicture)
         StatusDetail(motion, Tone::Normal, T("From the picture"), unaided);
+    // flat2d.4: as it should be in a 2D game.
+    else if (status.motion == MotionSource::eZero && status.depthEmpty)
+        StatusDetail(motion, Tone::Normal, T("None"), T("generation runs on the picture alone"));
     else if (status.motion == MotionSource::eZero)
         StatusDetail(motion, Tone::Normal, T("Zero vectors"), unaided);
     // V1.8 game inputs (game_inputs/game_inputs.h): the game's own upscaler or frame generation hands its depth
@@ -4969,12 +5026,24 @@ void SceneFeedStatusRows(const scene_feed::live::Status& status)
             SceneFeedGameInputName(status.gameFrameGeneration));
 }
 
+// strayfg.1: a file beside the game says that it has DLSS Frame Generation of its own, and the game has loaded nothing of
+// the kind: a leftover of a tool's or of a mod's, as a rule.
+bool SceneFeedBlockedByFile(const scene_feed::live::Status& status) noexcept
+{
+    return !status.wanted && status.refusalFile && *status.refusalFile && !gXessUi.xemfgStandalone;
+}
+
 // What the feed waits for while no generator has the game's chain: notes under the frame generation controls, in
 // place of the generic waits there (FrameGenerationOffNote). d3d11: the menu is on a DirectX 11 chain the bridge did
 // not take, where the XeMFG switch is not offered.
 void SceneFeedGeneratorNotes(const scene_feed::live::Status& status, bool d3d11)
 {
+    if (SceneFeedBlockedByFile(status) && (d3d11 || gXessUi.activeFrameGeneration == "none"))
+        Note(Tone::Pending, T("Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame "
+            "Generation of its own, move that file out of the folder and restart the game."), status.refusalFile);
     if (!SceneFeedNeedsGenerator(status)) return;
+    using scene_feed::live_policy::StartNote;
+    using scene_feed::live_policy::StartNoteFor;
     // slota.1: the interposer ships with the mod and the rest comes from NVIDIA's driver cache; slota.2: NVIDIA's
     // updater fetches the plug-ins when the PC has none.
     const bool notDownloaded = !strcmp(status.dlssgFilesWhy, "driver_files_not_downloaded");
@@ -4996,6 +5065,18 @@ void SceneFeedGeneratorNotes(const scene_feed::live::Status& status, bool d3d11)
         else
             Note(Tone::Pending, T("The RTXMFG-Streamline folder that comes with MFG Unlocker is missing. Put it back beside "
                 "MFG Unlocker and restart the game."));
+        if (!d3d11 && XemfgAvailable())
+            Note(Tone::Pending, T("Or turn on XeMFG standalone."));
+    }
+    // startnote.1: the start failed with the files it looks for in place. The State row has the step.
+    else if (const StartNote start = StartNoteFor(status.dlssgFilesWhy, status.dlssgStartWhy); start != StartNote::eNone)
+    {
+        if (start == StartNote::eDriver)
+            Note(Tone::Bad, T("DLSS Frame Generation needs NVIDIA driver 621.24 or newer in this game. Update the driver "
+                "and restart the game, or put nvngx_dlssg.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder."));
+        else
+            Note(Tone::Bad, T("DLSS Frame Generation could not start in this game. Press \"Save report to the log\", then "
+                "send the log."));
         if (!d3d11 && XemfgAvailable())
             Note(Tone::Pending, T("Or turn on XeMFG standalone."));
     }
@@ -5039,7 +5120,7 @@ void SceneFeedLayerView(const scene_feed::live::Status& status)
 {
     using scene_feed::live_policy::LayerView;
     using scene_feed::live_policy::LayerViewOf;
-    if (!SceneFeedDlssShown(status)) return;
+    if (!SceneFeedPresents(status)) return;
     SceneFeedViewPick& pick = gSceneFeedViewPick;
     const bool held = pick.held && ImGui::GetTime() < pick.until;
     uint32_t view = held ? pick.view : uint32_t(status.layerView);
@@ -5271,6 +5352,8 @@ void DrawOptiSceneFeed(const OptiPluginApi* api, const scene_feed::live::Status&
         else if (status.optiGameUpscales) row(upscalerName, T("Off"), T("the game's own upscaler runs through OptiScaler"));
         else if (status.dlss == DlssState::eRunning)
             row(upscalerName, status.dlssQuality != DlssQuality::eDlaa ? T("Upscaling") : dlssNamed ? "DLAA" : T("Native size"), detail);
+        else if (status.dlss == DlssState::eWaitingDepth && status.depthEmpty)
+            row(upscalerName, T("Off"), T("2D, no depth"));
         else if (status.dlss == DlssState::eWaitingDepth) row(upscalerName, T("Waiting for the game's depth"), "");
         else if (status.dlss == DlssState::eWaitingMotion) row(upscalerName, T("Waiting for proven motion vectors"), "");
         else if (status.dlss == DlssState::eUnavailable || status.dlss == DlssState::eUnsupported)
@@ -5319,12 +5402,12 @@ void DrawOptiSceneFeed(const OptiPluginApi* api, const scene_feed::live::Status&
 // the same sections and order as the frame generation tab.
 void DrawSceneFeedD3D11(const scene_feed::live::Status& status)
 {
-    if (!status.wanted) return;
-    if (SceneFeedNeedsGenerator(status))
+    if (SceneFeedNeedsGenerator(status) || SceneFeedBlockedByFile(status))
     {
         Section(T("Frame generation"));
         SceneFeedGeneratorNotes(status, true);
     }
+    if (!status.wanted) return;
     if (SceneFeedDlssShown(status))
     {
         Section(T("DLSS Super Resolution"));
@@ -5349,7 +5432,7 @@ void DrawSceneFeedD3D11(const scene_feed::live::Status& status)
     }
     SceneFeedReportButton(status);
     // layerview.1: Advanced last, as on the other tabs.
-    if (SceneFeedDlssShown(status))
+    if (SceneFeedPresents(status))
     {
         Section(T("Advanced"));
         SceneFeedLayerView(status);
@@ -5432,6 +5515,7 @@ void DrawXessPanel(const MfgUnlockReShadeSnapshot& snapshot, bool statusStale)
         if (BeginGrid("##xemfglatency"))
         {
             PresentationControlRows(snapshot, statusStale, true);
+            SceneFeedGameSpeedControlRow(feed);
             if (LatencyPacingShown()) LatencyPacingControlRow();
             ImGui::EndTable();
         }
@@ -5449,6 +5533,7 @@ void DrawXessPanel(const MfgUnlockReShadeSnapshot& snapshot, bool statusStale)
             ControlRow(T("V-Sync"));
             vsyncChanged = ImGui::Combo("##xessvsync", &vsync, vsyncModes, IM_ARRAYSIZE(vsyncModes));
             HelpMarker(T("Off submits the game's frames without V-Sync."));
+            SceneFeedGameSpeedControlRow(feed);
             if (LatencyPacingShown()) LatencyPacingControlRow();
             ImGui::EndTable();
         }
@@ -5506,6 +5591,7 @@ void DrawXessPanel(const MfgUnlockReShadeSnapshot& snapshot, bool statusStale)
             if (dlssUpscaling) DlssStatusRows(dlssView, rayReconstructionShown, SceneFeedDlssRuns(feed));
             // The readbacks of the panel's latency and display controls, under that section's title.
             StatusGroup(xemfgLatency ? T("Latency and display") : T("Display"));
+            SceneFeedGameSpeedStatusRow(feed);
             LatencyPacingStatusRow();
             const bool vulkanRow = !xemfgLatency && !statusStale && !vsyncChanged && VulkanVsyncRow(snapshot);
             if (xemfgLatency)
@@ -7269,8 +7355,7 @@ void DrawSettings(reshade::api::effect_runtime* runtime)
             {
                 gDynamicExperimental56 = false;
                 gGeneratedOnlyDebug = false;
-                static const char* ampereModes[]{N_("Off"), "2x FG", "3x MFG", "4x MFG",
-                    N_("5x MFG (experimental)"), N_("6x MFG (experimental)")};
+                static const char* ampereModes[]{N_("Off"), "2x", "3x", "4x", "5x", "6x"};
                 const char* dynamicLabel = T(ui_dynamic_mfg::Label(dynamicAvailability));
                 const char* selectedMode = gFollowGameMode ? T("Follow game")
                     : gDynamicMode ? dynamicLabel : T(ampereModes[std::clamp(gMultiplier, 1, 6) - 1]);
@@ -7513,6 +7598,7 @@ void DrawSettings(reshade::api::effect_runtime* runtime)
         if (BeginGrid("##dlsslatency"))
         {
             PresentationControlRows(snapshot, statusStale);
+            SceneFeedGameSpeedControlRow(feed);
             ImGui::EndTable();
         }
         PresentationNotes(snapshot);
@@ -7651,6 +7737,7 @@ void DrawSettings(reshade::api::effect_runtime* runtime)
                 // statusgroups.1: the readbacks of the Latency and display controls, after the DLSS rows.
                 StatusGroup(T("Latency and display"));
                 PresentationStatusRows(snapshot, statusStale);
+                SceneFeedGameSpeedStatusRow(feed);
                 StatusGroup(T("Game and GPU"));
                 GameRows(snapshot, true, feed);
                 SceneFeedGameRows(feed);

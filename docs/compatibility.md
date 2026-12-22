@@ -19,7 +19,7 @@ stops working, try the next one and [tell us](#reporting-a-game).
 | Intel Arc | No | [Experimental](xemfg.md#intel-arc) |
 
 DLSS MFG runs in games with a Streamline DLSS Frame Generation integration, and
-in DirectX 11 and DirectX 12 [games without DLSS](scene-feed.md). RTX 50, RTX
+in DirectX 11, DirectX 12 and Vulkan [games without DLSS](scene-feed.md). RTX 50, RTX
 40, RTX 30 and RTX 20 have DirectX 12 and experimental Vulkan paths, and Dynamic
 MFG is unavailable on Vulkan. Available modes depend on the GPU, the
 active runtime and NVIDIA's per game MFG override maximum. XeMFG runs through
@@ -62,7 +62,7 @@ with the game or a common mod.
 
 Games marked \* never had DLSS and run through the
 [scene feed](scene-feed.md#setting-it-up). It isn't limited to these games: try
-it in any 64-bit DirectX 11 or DirectX 12 game.
+it in any 64-bit DirectX 11, DirectX 12 or Vulkan game.
 
 Games marked † also need [REFramework](https://github.com/praydog/REFramework-nightly/releases),
 or they usually crash at launch with MFG Unlocker installed. Use the latest
@@ -86,9 +86,11 @@ install it there too if you have problems.
 | Dying Light 2 | `winmm.dll` | `version.dll` | |
 | Dying Light: The Beast | `winmm.dll` | | |
 | Elden Ring \* (offline, Easy Anti-Cheat not running) | `dinput8.dll` | | |
-| Enshrouded (Vulkan) | `winmm.dll` | | |
+| Enshrouded (Vulkan) | `winmm.dll` | `dinput8.dll` | |
+| Fallout 4 \* | `winhttp.dll` | | |
 | Farming Simulator 25 | `dinput8.dll` | `version.dll` | |
 | Final Fantasy VII Rebirth | `version.dll` | `dxgi.dll` | `dsound.dll` if FF7RebirthFix uses it |
+| God of War (2018) | `version.dll` | | |
 | Gothic 1 Remake | `version.dll` | `winmm.dll` | |
 | Hogwarts Legacy | `version.dll` | | |
 | Indiana Jones and the Great Circle (Vulkan) | `dinput8.dll` | | |
@@ -96,6 +98,7 @@ install it there too if you have problems.
 | Marvel's Spider-Man 2 | `version.dll` | | |
 | Microsoft Flight Simulator 2020 | `version.dll` (Steam), `dinput8.dll` (Store) | | |
 | Microsoft Flight Simulator 2024 | `version.dll` | `dinput8.dll`, `d3d12.dll` | |
+| Mirror's Edge Catalyst \* | `dxgi.dll` | | |
 | Monster Hunter Wilds † | `version.dll` | `winmm.dll` | `dinput8.dll` (REFramework) |
 | Onimusha: Way of the Sword | `winmm.dll` | | `version.dll` (crash) |
 | Phantom Blade Zero | `version.dll` | `dxgi.dll` | `winmm.dll` (the game's own) |
@@ -114,6 +117,7 @@ install it there too if you have problems.
 | The Forest \* | `winmm.dll` | | |
 | The Last of Us Part II | `dinput8.dll` | | |
 | The Witcher 3 | `winmm.dll` | `version.dll`, `d3d11.dll` | `dxgi.dll` if ReShade uses it |
+| Vampire Survivors \* | `winmm.dll` | | |
 | Where Winds Meet | `winmm.dll` | | |
 | Wuthering Waves | `version.dll` | `dxgi.dll` | `dinput8.dll`, `winmm.dll`, `d3d12.dll` (no menu on V1.3) |
 | XCOM 2 and War of the Chosen \* | `dinput8.dll`, beside each game's own executable | | |
@@ -129,7 +133,7 @@ Desert, Cyberpunk 2077, DOOM: The Dark Ages, Dying Light 2, Enshrouded,
 Forza Motorsport, GTA: The Trilogy (San Andreas, Vice City), Hitman World of
 Assassination, Marvel's Spider-Man Remastered, Neverness to Everness, No Man's
 Sky, No Rest for the Wicked, Red Dead Redemption 2, Resident Evil Requiem,
-Silent Hill: Townfall, Subnautica 2, Tainted Grail: The Fall of Avalon,
+Silent Hill: Townfall, Subnautica 2, SWORN, Tainted Grail: The Fall of Avalon,
 The Ascent, The Last of Us Part II, The Witcher 3, X4: Foundations.
 
 Arknights: Endfield, DOOM: The Dark Ages and Red Dead Redemption 2 ran with

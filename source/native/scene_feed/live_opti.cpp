@@ -167,6 +167,8 @@ struct Interop
     bool attached = false;
     bool observer = false;
     ComPtr<ID3D11Device5> device11;
+    uint64_t deviceTag = 0;                  // the number Attach11 left on device11 (MarkDevice); 0: none
+    bool wrapperLogged = false;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11DeviceContext4> context4;
     IDXGISwapChain* gameChain = nullptr;     // OptiScaler's, not owned: its buffer 0 is the game's back buffer
@@ -220,6 +222,35 @@ struct Interop
     uint64_t gameImages = 0;
 };
 Interop gInterop;
+
+// reshadescale.1: with ReShade loaded, GetDevice on the game's textures answers with ReShade's wrapper of the device, so
+// two pointers to one device differ and every pass was refused (SWORN: DLSS's modes fell back to the window's size). Only
+// newer ReShades have a call that hands out the wrapped device, but a wrapper passes private data on to it. Attach11 leaves
+// a number of its own on the game's device, and a device that reports that number is the same one. Never the adapter, and
+// a number that could not be written or read back proves nothing.
+constexpr GUID kDeviceMark = {0x1b064526, 0x07d4, 0x4cc9, {0x86, 0x5c, 0x13, 0x48, 0x3c, 0x41, 0xf9, 0x71}};
+
+void MarkDevice(Interop& interop) noexcept
+{
+    static uint64_t last = 0;   // under the feed's lock; never used twice, so an earlier attach's mark is not this one's
+    const uint64_t tag = ++last;
+    interop.deviceTag = SUCCEEDED(interop.device11->SetPrivateData(kDeviceMark, sizeof(tag), &tag)) ? tag : 0;
+}
+
+// Whether `texture` was made on the attached device; `wrapped` is set when only the mark says so.
+bool OnAttachedDevice(const Interop& interop, ID3D11Texture2D* texture, bool& wrapped) noexcept
+{
+    ComPtr<ID3D11Device> device;
+    texture->GetDevice(&device);
+    if (!device) return false;
+    if (device.Get() == interop.device11.Get()) return true;
+    uint64_t tag = 0;
+    UINT bytes = sizeof(tag);
+    if (!interop.deviceTag || device->GetPrivateData(kDeviceMark, &bytes, &tag) != S_OK || bytes != sizeof(tag)
+        || tag != interop.deviceTag) return false;
+    wrapped = true;
+    return true;
+}
 
 // optiupscale.1: OptiScaler's upscaler, from the attach (NoteUpscaler) until the feed lets go (ForgetUpscaler).
 struct Upscaler
@@ -693,6 +724,7 @@ bool Attach11(ID3D11Device* device, ID3D11DeviceContext* context, IDXGISwapChain
             Detach11();
             return false;
         }
+        MarkDevice(interop);
         interop.context = context;
         interop.gameChain = gameChain;
         interop.device12 = device12;
@@ -1008,23 +1040,27 @@ static bool RunPass11(const live11::ColourPass& pass, SceneHandler handler, ID3D
         pass.picture->GetDesc(&input);
         if (input.SampleDesc.Count != 1 || pass.width > input.Width || pass.height > input.Height
             || pass.x > input.Width - pass.width || pass.y > input.Height - pass.height) return skip("taa_bounds");
-        const DXGI_FORMAT format = UnormTwin(pass.format);
+        const DXGI_FORMAT format = UnormTwin(live_policy::TypedColour(pass.format));
         if (!SupportedFormat(format)) return skip("taa_format");
         D3D11_TEXTURE2D_DESC output{};
         pass.output->GetDesc(&output);
-        ComPtr<ID3D11Device> sourceDevice, targetDevice;
-        pass.picture->GetDevice(&sourceDevice);
-        pass.output->GetDevice(&targetDevice);
-        if (sourceDevice.Get() != interop.device11.Get() || targetDevice.Get() != interop.device11.Get()
-            || output.Width != pass.outputWidth || output.Height != pass.outputHeight || output.SampleDesc.Count != 1
+        bool wrapped = false;
+        if (!OnAttachedDevice(interop, pass.picture, wrapped) || !OnAttachedDevice(interop, pass.output, wrapped))
+            return skip("pass_device");
+        if (output.Width != pass.outputWidth || output.Height != pass.outputHeight || output.SampleDesc.Count != 1
             || output.ArraySize != 1 || input.ArraySize != 1 || pass.outputFormat != output.Format)
             return skip("pass_resource");
-        const DXGI_FORMAT targetFormat = scaled ? format : UnormTwin(pass.outputFormat);
+        if (wrapped && !interop.wrapperLogged) {
+            Log(L"the game's textures name a wrapper of its DirectX 11 device (as ReShade's): the same device, the pass is taken");
+            interop.wrapperLogged = true;
+        }
+        const DXGI_FORMAT targetFormat = scaled ? format : UnormTwin(live_policy::TypedColour(pass.outputFormat));
         if (scaled && (input.Width != pass.width || input.Height != pass.height
             || !live_policy::CopiesTo(input.Format, format))) return skip("scale_input_format");
-        if (!scaled && (UnormTwin(input.Format) != format || (targetFormat != format
-            && !(live11::SeparateTaaOutput(format, targetFormat) && pass.width == pass.outputWidth
-                && pass.height == pass.outputHeight && !pass.x && !pass.y)))) return skip("taa_output_format");
+        if (!scaled && (UnormTwin(live_policy::TypedColour(input.Format)) != format || (targetFormat != format
+            && !((live11::SeparateTaaOutput(format, targetFormat) || live_policy::ToneOutput(format, targetFormat))
+                && pass.width == pass.outputWidth && pass.height == pass.outputHeight && !pass.x && !pass.y))))
+            return skip("taa_output_format");
         if (!EnsureSceneTexture(interop, pass.width, pass.height, format)) return skip("texture");
         if (!EnsureUpscaledTexture(interop, pass.outputWidth, pass.outputHeight, targetFormat)) return skip("texture");
         if (scaled && !ScaleRead(interop, pass.format)) return skip("scale_view");
@@ -1053,6 +1089,7 @@ static bool RunPass11(const live11::ColourPass& pass, SceneHandler handler, ID3D
         scene.height = pass.height;
         scene.format = format;
         scene.upsideDown = scaled != nullptr;
+        scene.decodeOutput = !scaled && targetFormat != format && pass.decodedOutput;
         interop.inScene = true;
         const bool upscaled = handler(scene, interop.upscaled12.Get());
         interop.inScene = false;
@@ -1077,8 +1114,8 @@ static bool RunPass11(const live11::ColourPass& pass, SceneHandler handler, ID3D
             return SUCCEEDED(interop.scaleRead.CopyTo(scaled));
         }
         if (targetFormat != format && !interop.hdrLogged) {
-            Log(L"typed TAA replacement: format %u -> %u, %ux%u", unsigned(format), unsigned(targetFormat),
-                pass.outputWidth, pass.outputHeight);
+            Log(L"typed TAA replacement: format %u -> %u, %ux%u%ls", unsigned(format), unsigned(targetFormat),
+                pass.outputWidth, pass.outputHeight, scene.decodeOutput ? L", out of sRGB" : L"");
             interop.hdrLogged = true;
         }
         {

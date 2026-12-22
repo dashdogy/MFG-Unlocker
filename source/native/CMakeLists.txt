@@ -287,9 +287,9 @@ if(MFG_UNLOCK_BUILD_SINGLE_MODULE)
         single_module.cpp session_diagnostics.cpp single_overlay.cpp overlay_application_imports.cpp overlay_platform.cpp caller_scoped_import.cpp
         fromsoft_fps.cpp
         overlay_dx12.cpp overlay_dx11.cpp overlay_dxgi_proxy.cpp scene_feed/census_d3d11.cpp scene_feed/census_d3d12.cpp
-        scene_feed/live.cpp scene_feed/live_d3d12.cpp scene_feed/live_d3d11.cpp scene_feed/live_compose.cpp scene_feed/live_bridge.cpp scene_feed/seat_dlssg.cpp scene_feed/live_opti.cpp
+        scene_feed/live.cpp scene_feed/live_d3d12.cpp scene_feed/live_d3d11.cpp scene_feed/live_compose.cpp scene_feed/live_bridge.cpp scene_feed/bridge_back.cpp scene_feed/vulkan_front.cpp scene_feed/vulkan_input_ring.cpp scene_feed/vulkan_observer.cpp scene_feed/vulkan_game_inputs.cpp scene_feed/seat_dlssg.cpp scene_feed/live_opti.cpp
         scene_feed/layer_view.cpp scene_feed/opti_ngx.cpp
-        scene_feed/unity_screen.cpp scene_feed/unreal_cvars.cpp scene_feed/fromsoft_screen.cpp scene_feed/ue3_screen.cpp scene_feed/discovery.cpp
+        scene_feed/unity_screen.cpp scene_feed/unreal_cvars.cpp scene_feed/fromsoft_screen.cpp scene_feed/ue3_screen.cpp scene_feed/creation_screen.cpp scene_feed/discovery.cpp
         game_inputs/game_inputs.cpp game_inputs/game_inputs_fg.cpp
         overlay_back_buffers.cpp overlay_adapter_parent.cpp gpu_name_override.cpp overlay_vulkan.cpp overlay_install.cpp reshade_frontend.cpp
         localization.cpp
@@ -365,7 +365,9 @@ if(MFG_UNLOCK_BUILD_SINGLE_MODULE)
         bcrypt version wintrust crypt32 advapi32 delayimp d3dcompiler d3d12 dxgi user32 gdi32 imm32 dwmapi psapi)
     target_link_options(RTXMFGUnified PRIVATE /DELAYLOAD:version.dll /DELAYLOAD:d3d12.dll /DELAYLOAD:d3dcompiler_47.dll /DELAYLOAD:dxgi.dll
         /DELAYLOAD:shell32.dll /DELAYLOAD:imm32.dll /DELAYLOAD:bcrypt.dll /DELAYLOAD:wintrust.dll /DELAYLOAD:crypt32.dll
-        /DEBUG:FULL /OPT:REF /OPT:ICF /IGNORE:4222)
+        /DEBUG:FULL /OPT:REF /OPT:ICF /IGNORE:4222
+        # V1.8.1: the DLL names its PDB by file name only, not by the building PC's folders.
+        /PDBALTPATH:MFGUnlocker.pdb)
     target_include_directories(RTXMFGUnified PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     set_target_properties(RTXMFGUnified PROPERTIES PREFIX "" OUTPUT_NAME "MFGUnlocker"
         LINKER_LANGUAGE CXX MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

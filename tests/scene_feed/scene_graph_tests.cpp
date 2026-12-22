@@ -2,7 +2,10 @@
 #include "scene_feed/capture_order.h"
 #include "scene_feed/layer_policy.h"
 #include "scene_feed/live_policy.h"
+#include "scene_feed/view_table.h"
+#include <cstring>
 #include <cstdio>
+#include <memory>
 
 using namespace scene_feed;
 namespace g = scene_feed::graph;
@@ -157,25 +160,28 @@ static void QueuesAndLayouts()
     CHECK(graph.Finished(write));
     CHECK(graph.Ordered(1, write));
     CHECK(!graph.Published(0, 6));
-    CHECK(graph.Signal(0,6,write,3));
+    CHECK(graph.Signal(0,6,graph.Here(1),3));
     CHECK(graph.Published(0,6));
     CHECK(!graph.Wait(2,0,5) && !graph.Wait(2,0,7));
     CHECK(!graph.Ordered(2,write));
     CHECK(graph.Wait(2,0,6) && graph.Ordered(2,write));
     const auto consume = graph.Begin(2);
     graph.Complete(consume);
-    CHECK(graph.Signal(1,1,consume,0) && graph.Wait(3,1,1));
+    CHECK(graph.Signal(1,1,graph.Here(2),0) && graph.Wait(3,1,1));
     CHECK(graph.Ordered(3,write) && graph.Ordered(3,consume));
     const auto again = graph.Begin(1);
     graph.Complete(again);
     CHECK(!graph.Ordered(2,again) && !graph.Ordered(3,again));
-    CHECK(!graph.Signal(0,6,again,5));
+    // The same value again is no news, and nothing of what the first one said is lost.
+    CHECK(graph.Signal(0,6,graph.Here(1),5) && graph.Signal(0,6,graph.Here(1),6) && graph.Why(0) == Refusal::eNone);
+    CHECK(graph.Wait(2,0,6) && graph.Ordered(3,write) && !graph.Ordered(2,again));
+    CHECK(!graph.Signal(0,8,graph.Here(1),7) && graph.Why(0) == Refusal::eElsewhere);
     CHECK(!graph.Wait(2,0,6) && !graph.Ordered(3,write));
-    CHECK(!graph.Signal(1,2,again,1));
-    CHECK(!graph.Signal(2,1,again,1));
-    CHECK(!graph.Signal(3,4,write,0));
+    CHECK(!graph.Signal(1,2,graph.Here(1),1) && graph.Why(1) == Refusal::eTwoQueues);
+    CHECK(!graph.Signal(2,1,graph.Here(1),1) && graph.Why(2) == Refusal::eRewound);
+    CHECK(!graph.Signal(3,4,graph.Here(kQueues),0) && graph.Why(3) == Refusal::eNoQueue);
     CHECK(!graph.Ordered(kQueues,write) && !graph.Wait(0,kFences,1));
-    CHECK(graph.Signal(4,2,again,1) && graph.Wait(2,4,2));
+    CHECK(graph.Signal(4,2,graph.Here(1),1) && graph.Wait(2,4,2));
     graph.Reject(4);
     CHECK(!graph.Ordered(2,again) && graph.Ordered(1,again));
     const auto a = graph.Begin(5), b = graph.Begin(5);
@@ -184,14 +190,180 @@ static void QueuesAndLayouts()
     CHECK(!graph.Finished(b));
     graph.Complete(a);
     CHECK(!graph.Finished(b) && !graph.Ordered(5,a) && !graph.Ordered(5,b));
-    CHECK(graph.Signal(5,1,graph.Snapshot(5),0) && graph.Wait(6,5,1));
+    CHECK(graph.Signal(5,1,graph.Here(5),0) && graph.Wait(6,5,1));
     CHECK(!graph.Ordered(6,a) && !graph.Ordered(6,b));
     const auto fresh = graph.Begin(5);
     graph.Complete(fresh);
     CHECK(graph.Finished(fresh) && graph.Ordered(5,fresh) && !graph.Ordered(6,fresh));
-    CHECK(graph.Signal(5,2,fresh,1) && graph.Wait(6,5,2));
+    CHECK(graph.Signal(5,2,graph.Here(5),1) && graph.Wait(6,5,2));
     CHECK(graph.Ordered(6,fresh) && !graph.Ordered(6,a) && !graph.Ordered(6,b));
     CHECK(graph.Ordered(1,again));
+
+    // V1.8.1, one texture's order: only the calls that used it matter.
+    Order calls;
+    const auto scene = calls.Begin(0);
+    CHECK(calls.Inside(0,scene.value,scene.value) && !calls.Follows(0,scene,scene.value));
+    calls.Complete(scene);
+    CHECK(calls.Follows(0,scene,scene.value) && !calls.Follows(1,scene,scene.value));
+    // Two later calls overlap without it: still known, where the whole queue's order is not.
+    const auto ours = calls.Begin(0), theirs = calls.Begin(0);
+    CHECK(!calls.Reliable(scene) && calls.Follows(0,scene,scene.value));
+    // A call that uses it goes in while another that did is inside: unknown until both are out.
+    CHECK(!calls.Follows(0,ours,ours.value) && !calls.Follows(0,theirs,ours.value));
+    calls.Complete(theirs);
+    CHECK(calls.Follows(0,theirs,theirs.value) && !calls.Follows(0,theirs,ours.value));
+    calls.Complete(ours);
+    CHECK(calls.Follows(0,theirs,ours.value) && !calls.Inside(0,1,theirs.value));
+    // Another queue still needs a fence.
+    CHECK(calls.Signal(0,1,calls.Here(0),0) && calls.Wait(1,0,1) && calls.Follows(1,scene,scene.value));
+    CHECK(!calls.Follows(kQueues,scene,scene.value) && !calls.Follows(0,Ticket{},0));
+    // A queue told to wait for a signal that is not the latest any more, and one told before the signal is made.
+    {
+        static Order queues;   // too large to put many of them on the stack
+        constexpr uint64_t kept = Order::kMarks, all = kept + 2;
+        Ticket work[all + 1];
+        for (uint64_t i = 1; i <= all; ++i) {
+            work[i] = queues.Begin(3);
+            queues.Complete(work[i]);
+            CHECK(queues.Signal(9,i * 10,queues.Here(3),0));
+        }
+        // The first two signals are kept no longer. A value between two signals stands for the one before it.
+        CHECK(queues.Published(9,30) && queues.Published(9,45) && !queues.Published(9,20) && !queues.Published(9,all * 10 + 1));
+        CHECK(queues.Wait(4,9,45) && queues.Follows(4,work[4],work[4].value) && !queues.Follows(4,work[5],work[5].value));
+        CHECK(!queues.Wait(5,9,20) && !queues.Wait(5,9,1000));
+        queues.Await(5,9,20);   // reached by a signal no longer kept: never evidence
+        queues.Await(5,9,1000);
+        CHECK(!queues.Follows(5,work[1],work[1].value));
+        const auto late = queues.Begin(3);
+        queues.Complete(late);
+        CHECK(!queues.Follows(5,late,late.value) && queues.Signal(9,1000,queues.Here(3),0) && queues.Follows(5,late,late.value));
+        queues.Await(6,9,1010);
+        queues.Reject(9);
+        CHECK(queues.Refused() == 1 && queues.Why(9) == Refusal::eCpu && !queues.Published(9,1000) && !queues.Follows(5,late,late.value));
+        queues.Reset();
+        CHECK(!queues.Refused() && !queues.Follows(3,late,late.value));
+
+        // A signal and a wait while another thread's call is inside on the same queue. They used to refuse the fence for
+        // good. The signal stands for what had returned, not for the open call nor for one that returned after it went in.
+        const auto done = queues.Begin(3), open = queues.Begin(3), after = queues.Begin(3);
+        queues.Complete(done);
+        queues.Complete(after);
+        CHECK(queues.Signal(8,1,queues.Here(3),0) && !queues.Refused());
+        const auto busy = queues.Begin(4);
+        CHECK(queues.Wait(4,8,1) && queues.Follows(4,done,done.value));
+        CHECK(!queues.Follows(4,open,open.value) && !queues.Follows(4,after,after.value));
+        queues.Complete(open);
+        queues.Complete(busy);
+        CHECK(!queues.Follows(4,after,after.value) && queues.Signal(8,2,queues.Here(3),1) && queues.Wait(4,8,2));
+        CHECK(queues.Follows(4,after,after.value) && queues.Follows(4,open,open.value));
+        // One signal seen twice, as through a layer that passes it on later: the second sighting comes after newer signals
+        // and after calls the signal did not wait for. Neither refuses the fence, nor adds those calls to it.
+        const auto early = queues.Begin(6);
+        queues.Complete(early);
+        const auto held = queues.Here(6);
+        CHECK(queues.Signal(7,1,held,0));
+        const auto next = queues.Begin(6);
+        queues.Complete(next);
+        CHECK(queues.Signal(7,2,queues.Here(6),0) && queues.Signal(7,1,queues.Here(6),0) && !queues.Refused());
+        CHECK(queues.Wait(8,7,1) && queues.Follows(8,early,early.value) && !queues.Follows(8,next,next.value));
+        CHECK(queues.Wait(8,7,2) && queues.Follows(8,next,next.value));
+        // Passed on before the game's own call was noted, with a call of another thread's in between: the earlier view counts.
+        const auto entered = queues.Here(6);
+        const auto between = queues.Begin(6);
+        queues.Complete(between);
+        CHECK(queues.Signal(7,3,queues.Here(6),2) && queues.Signal(7,3,entered,2) && queues.Wait(9,7,3));
+        CHECK(queues.Follows(9,next,next.value) && !queues.Follows(9,between,between.value));
+        // Values used over again, frame after frame: a wait may be let go by the first round, so only that one counts.
+        CHECK(queues.Signal(7,1,queues.Here(6),3) && queues.Wait(10,7,2) && !queues.Follows(10,between,between.value) && !queues.Refused());
+        // More calls at once than are kept: nothing of that queue is known to have returned.
+        Ticket crowd[10];
+        for (auto& call : crowd) call = queues.Begin(3);
+        CHECK(!queues.Here(3).seen[3] && queues.Here(3).queue == 3 && queues.Here(kQueues).queue == kInvalid);
+        for (const auto& call : crowd) queues.Complete(call);
+        CHECK(queues.Here(3).seen[3] == crowd[9].value);
+        // The fence has a value nobody was seen to signal.
+        CHECK(!queues.Signal(8,9,queues.Here(3),5) && queues.Why(8) == Refusal::eElsewhere);
+        CHECK(std::strcmp(RefusalName(queues.Why(8)), RefusalName(Refusal::eNone)) != 0);
+    }
+    // V1.8.1, Unreal Engine 5: the compute queue (3) reads the depth while the direct one (0) goes on reading it, with no
+    // fence between the two reads. Only what comes after both, once a fence says so, may move the texture.
+    {
+        static Order queues;
+        queues.Reset();
+        Readers depth;
+        CHECK(depth.Ahead(queues,0) == kInvalid && !depth.Mask());
+        const auto drawn = queues.Begin(0);
+        queues.Complete(drawn);
+        CHECK(queues.Signal(0,1,queues.Here(0),0) && queues.Wait(3,0,1));
+        const auto compute = queues.Begin(3);
+        depth.Note(queues,compute);
+        CHECK(depth.Ahead(queues,0) == 3u);
+        queues.Complete(compute);
+        const auto direct = queues.Begin(0);
+        depth.Note(queues,direct);
+        depth.Note(queues,direct);
+        queues.Complete(direct);
+        CHECK(depth.Mask() == 9u && depth.Ahead(queues,0) == 3u && queues.Follows(0,drawn,drawn.value));
+        CHECK(queues.Signal(1,1,queues.Here(3),0) && depth.Ahead(queues,0) == 3u);
+        CHECK(queues.Wait(0,1,1) && depth.Ahead(queues,0) == kInvalid);
+        // Two calls that read it overlap: both have to be out.
+        const auto one = queues.Begin(0), two = queues.Begin(0);
+        depth.Note(queues,one);
+        depth.Note(queues,two);
+        queues.Complete(two);
+        CHECK(depth.Ahead(queues,0) == 0u);
+        queues.Complete(one);
+        CHECK(depth.Ahead(queues,0) == kInvalid);
+        depth.Note(queues,Ticket{});
+        CHECK(depth.Mask() == 9u);
+    }
+
+    // More calls at once than are kept: any may be inside, until none is.
+    Ticket many[10];
+    for (auto& call : many) call = calls.Begin(2);
+    CHECK(calls.Inside(2,1,1) && calls.Inside(2,100,100));
+    calls.Complete(many[0]);
+    CHECK(calls.Inside(2,1,1));
+    for (int i = 1; i < 10; ++i) calls.Complete(many[i]);
+    CHECK(!calls.Inside(2,1,10) && calls.Follows(2,many[9],many[0].value));
+
+    // V1.8.1: two groups of steps in either order, unless they share a picture one of them writes.
+    {
+        using namespace scene_feed;
+        graph::Trace trace;
+        const auto step = [&](graph::Id read, graph::Id write, graph::Id depth = 0) {
+            graph::Step s;
+            s.kind = graph::Kind::Pixel;
+            s.Read(read);
+            s.Write(write);
+            s.depth = depth;
+            trace.Record(s);
+        };
+        step(0x1000,0x2000,0x9000);
+        step(0x2000,0x3000);
+        step(0x5000,0x6000);
+        step(0x1000,0x7000);
+        step(0x3000,0x8000);
+        step(0x5000,0xA000,0x9000);
+        CHECK(trace.Size() == 6);
+        CHECK(!trace.Depends(0,2,2,3) && !trace.Depends(0,2,3,4) && !trace.Depends(0,0,0,6));
+        CHECK(trace.Depends(0,2,4,5) && trace.Depends(4,5,0,2) && trace.Depends(0,1,5,6));
+        CHECK(trace.Depends(0,2,4,7));
+        trace.Invalidate("overlap");
+        trace.Invalidate("aliasing");
+        CHECK(trace.Depends(0,2,2,3) && !std::strcmp(trace.Why(),"overlap"));
+        trace.Reset();
+        CHECK(!trace.Incomplete() && !*trace.Why());
+    }
+
+    // Memory: known to be apart, or nothing is said.
+    int one = 0, two = 0;
+    CHECK(Apart({&one,0,64},{&one,64,64}) && Apart({&one,64,64},{&one,0,64}) && Apart({&one,0,64},{&two,0,64}));
+    CHECK(!Apart({&one,0,65},{&one,64,64}) && !Apart({&one,64,64},{&one,0,65}) && !Apart({&one,8,8},{&one,0,64}));
+    CHECK(!Apart({&one,0,64},{}) && !Apart({},{&one,0,64}) && !Apart({},{}) && !Apart({&one,0,0},{&two,0,64}));
+    const Placement committed{nullptr,0,0,true};
+    CHECK(committed.Known() && Apart(committed,{}) && Apart({},committed) && Apart(committed,{&one,0,64}));
+
     CHECK(IncludesBase({0,0,0,0,0,0}) && IncludesBase({UINT32_MAX,0,0,0,0,0}));
     CHECK(IncludesBase({0,3,0,2,0,1}) && !IncludesBase({1,0,0,0,0,0}));
     CHECK(!IncludesBase({0,1,1,1,0,1}) && !IncludesBase({0,1,0,1,1,1}));
@@ -407,8 +579,256 @@ void ReboundGeometry()
     CHECK(trace.Resolve(5, pool, std::size(pool), feedback, 1).incomplete);
 }
 
+// V1.8.1: an engine whose lighting has temporal passes of its own before the anti-aliasing (Unreal Engine 5's Lumen).
+static void LightingBeforeAntialiasing()
+{
+    using namespace live_policy;
+    const g::Feedback feedback;
+    EffectRead reads[3]{};
+    const auto lighting = [&](g::Id pipeline, DXGI_FORMAT second) {
+        reads[0].id = 1;    // the depth
+        reads[1].id = 90;   // its own history
+        reads[2].id = 2;    // the vectors
+        reads[0].drawn = reads[2].drawn = reads[1].drawnBefore = true;
+        for (auto& r : reads) {
+            r.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            r.width = 1280;
+            r.height = 720;
+        }
+        const EffectWrite writes[2] = {{20,1280,720,DXGI_FORMAT_R16G16B16A16_FLOAT},{21,1280,720,second}};
+        return g::Describe(true,pipeline,reads,3,writes,2);
+    };
+    const auto counted = lighting(50,DXGI_FORMAT_R8_UNORM), pictures = lighting(51,DXGI_FORMAT_R11G11B10_FLOAT);
+    CHECK(counted.temporal && counted.other && pictures.temporal && !pictures.other);
+    const EffectWrite reduced[2] = {{20,1280,720,DXGI_FORMAT_R16G16B16A16_FLOAT},{21,640,360,DXGI_FORMAT_R8_UNORM}};
+    CHECK(!g::Describe(true,52,reads,3,reduced,2).other);
+    const auto aa = Temporal(34,5,6,2,true);
+    // The scene drawn, lit with the lighting pass's image, anti-aliased, and shown through one more pass.
+    const auto resolve = [&](const g::Step& light, uint32_t textures, bool late) {
+        g::Trace trace;
+        g::Step geometry;
+        geometry.depth = 1;
+        geometry.preserves = true;
+        geometry.Write(5);
+        trace.Record(geometry);
+        trace.Record(light);
+        g::Step lit;
+        lit.kind = g::Kind::Pixel;
+        lit.preserves = true;
+        lit.Read(20);
+        lit.Write(5);
+        trace.Record(lit);
+        for (uint32_t pass = 0; pass < textures; ++pass) {
+            g::Step more;
+            more.kind = g::Kind::Pixel;
+            more.preserves = true;
+            for (g::Id id = 0; id < g::kReads; ++id) more.Read(1000 + pass * g::kReads + id);
+            more.Write(5);
+            trace.Record(more);
+        }
+        trace.Record(aa);
+        g::Step shown;
+        shown.kind = g::Kind::Pixel;
+        shown.Read(6);
+        shown.Write(8);
+        shown.clipped = late;
+        trace.Record(shown);
+        return trace.Resolve(8,pool,std::size(pool),feedback,1);
+    };
+    auto result = resolve(counted,0,false);
+    CHECK(!result.incomplete && result.pipeline == 34 && result.temporal == 1 && result.others == 1 && !result.partial);
+    CHECK(result.displayedSlot == 0 && result.motion.Winner() == 102 && result.depth.Winner() == 101 && result.outputs.Has(6));
+    // It writes buffers as well, which are not followed: nothing about the pass before the screen changes.
+    auto buffers = counted;
+    buffers.clipped = true;
+    result = resolve(buffers,0,false);
+    CHECK(!result.incomplete && result.pipeline == 34 && result.partial == 1);
+    // More textures behind the pass than are followed.
+    result = resolve(counted,6,false);
+    CHECK(!result.incomplete && result.pipeline == 34 && result.partial);
+    // Another temporal pass that could be the anti-aliasing: ambiguous, as ever. So is a pass not known after it.
+    result = resolve(pictures,0,false);
+    CHECK(!result.pipeline && result.temporal == 2);
+    CHECK(resolve(counted,0,true).incomplete);
+    // Alone, a pass that writes data beside its picture is still found.
+    {
+        g::Trace trace;
+        trace.Record(counted);
+        result = trace.Resolve(20,pool,std::size(pool),feedback,1);
+        CHECK(result.pipeline == 50 && result.temporal == 1 && !result.others);
+    }
+    // Too many textures without a pass found first: nothing is known.
+    {
+        g::Trace trace;
+        for (uint32_t pass = 0; pass < 6; ++pass) {
+            g::Step more;
+            more.kind = g::Kind::Pixel;
+            more.preserves = true;
+            for (g::Id id = 0; id < g::kReads; ++id) more.Read(1000 + pass * g::kReads + id);
+            more.Write(8);
+            trace.Record(more);
+        }
+        CHECK(trace.Resolve(8,pool,std::size(pool),feedback,1).incomplete);
+    }
+}
+
+// V1.8.1: a view the game made outlives any number of copies into the ring its shaders read.
+static void KeptViews()
+{
+    struct View { int value = 0; };
+    const auto table = std::make_unique<ViewTable<View,16,6400>>();
+    constexpr uintptr_t made = 0x100000, ring = 0x9000000;
+    constexpr size_t step = 32;
+    const auto flood = [&] { for (int i = 0; i < 64; ++i) table->Put(ring + uintptr_t(i) * step,step,View{i},false); };
+    View view;
+    CHECK(!table->Get(made,step,view) && !table->Get(0,step,view));
+    table->Put(made,step,View{7},true);
+    flood();
+    CHECK(table->Get(made,step,view) && view.value == 7 && table->Made() == 1);
+    CHECK(!table->Get(ring,step,view) && table->Get(ring + 63 * step,step,view) && view.value == 63);
+    // Copied over: the old view never comes back, not even once the copy is pushed out.
+    table->Put(made,step,View{9},false);
+    CHECK(table->Get(made,step,view) && view.value == 9 && !table->Made());
+    flood();
+    CHECK(!table->Get(made,step,view));
+    // Made where a copy was.
+    table->Put(made,step,View{1},false);
+    table->Put(made,step,View{3},true);
+    flood();
+    CHECK(table->Get(made,step,view) && view.value == 3);
+    CHECK(table->Erase(made,step,view) && view.value == 3 && !table->Get(made,step,view) && !table->Erase(made,step,view));
+    CHECK(table->Erase(ring + 63 * step,step,view) && view.value == 63 && !table->Get(ring + 63 * step,step,view));
+    // More than are kept: the rest share the ring's places.
+    const auto crowded = std::make_unique<ViewTable<View,16,64>>();
+    for (int i = 0; i < 500; ++i) {
+        crowded->Put(made + uintptr_t(i) * step,step,View{i},true);
+        CHECK(crowded->Get(made + uintptr_t(i) * step,step,view) && view.value == i);
+    }
+    CHECK(crowded->Made() <= 64);
+    table->Put(made,step,View{5},true);
+    table->Reset();
+    CHECK(!table->Get(made,step,view) && !table->Made());
+}
+
+// unrealup.2: Unreal Engine 4 has temporal passes of its own before the anti-aliasing (Grounded): reflections that look at
+// the last frame's reduced picture, and depth of field that smooths itself at half size. Both read the scene's vectors.
+static void EffectsBeforeAntialiasing()
+{
+    using namespace live_policy;
+    const DXGI_FORMAT half4 = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const auto pass = [&](g::Id pipeline, g::Id picture, uint32_t pw, uint32_t ph, g::Id history, uint32_t hw, uint32_t hh,
+        g::Id output, uint32_t ow, uint32_t oh) {
+        EffectRead reads[4]{};
+        reads[0].id = picture;
+        reads[0].width = pw;
+        reads[0].height = ph;
+        reads[1].id = 1;     // the depth
+        reads[2].id = 2;     // the vectors
+        reads[2].vectors = true;
+        reads[1].width = reads[2].width = 1480;
+        reads[1].height = reads[2].height = 832;
+        reads[3].id = history;
+        reads[3].width = hw;
+        reads[3].height = hh;
+        reads[0].drawn = reads[1].drawn = reads[2].drawn = reads[3].drawnBefore = true;
+        for (auto& r : reads) r.format = half4;
+        const EffectWrite write{output,ow,oh,half4};
+        return g::Describe(true,pipeline,reads,4,&write,1);
+    };
+    const auto reflections = pass(60,5,1480,832, 91,740,416, 30,1480,832);
+    const auto blur = pass(61,31,740,416, 92,740,416, 32,740,416);
+    const auto aa = pass(62,5,1480,832, 93,1480,832, 6,1480,832);
+    const auto upsampling = pass(63,5,1480,832, 94,1920,1080, 6,1920,1080);
+    CHECK(reflections.temporal && reflections.other && blur.temporal && blur.other);
+    CHECK(aa.temporal && !aa.other && upsampling.temporal && !upsampling.other);
+    const g::Feedback feedback;
+    const auto resolve = [&](const g::Step* last) {
+        g::Trace trace;
+        const auto over = [&](g::Id from, g::Id to, bool preserves) {
+            g::Step step;
+            step.kind = g::Kind::Pixel;
+            step.preserves = preserves;
+            step.Read(from);
+            step.Write(to);
+            trace.Record(step);
+        };
+        g::Step geometry;
+        geometry.depth = 1;
+        geometry.preserves = true;
+        geometry.Write(5);
+        trace.Record(geometry);
+        trace.Record(reflections);
+        over(30,5,true);
+        over(5,31,false);
+        trace.Record(blur);
+        over(32,5,true);
+        if (last) trace.Record(*last);
+        over(last ? 6 : 5,8,false);
+        return trace.Resolve(8,pool,std::size(pool),feedback,1);
+    };
+    for (const auto* last : {&aa,&upsampling}) {
+        const auto result = resolve(last);
+        CHECK(!result.incomplete && result.pipeline == last->pipeline && result.temporal == 1 && result.others == 2);
+    }
+    // Without the anti-aliasing the two that are left are still ambiguous.
+    CHECK(!resolve(nullptr).pipeline);
+}
+
+// unrealup.4: two depth textures the scene is drawn into alike, and a third one a pass only reads (Prey, in play).
+static void TiedDepth()
+{
+    g::Candidate depths[] = {{1,101,false,1500,0}, {2,102,true,8,1}, {3,103,false,40,0}, {4,104,false,40,0}};
+    g::Discovery d;
+    const auto pass = Temporal(34,5,6,2,false);
+    const auto frame = [&](uint64_t number) {
+        for (g::Id depth : {1,3}) {
+            g::Step geometry;
+            geometry.depth = depth;
+            geometry.preserves = true;
+            geometry.Write(5);
+            d.trace.Record(geometry);
+        }
+        g::Step fog;
+        fog.kind = g::Kind::Pixel;
+        fog.preserves = true;
+        fog.Read(4);
+        fog.Write(5);
+        d.trace.Record(fog);
+        d.trace.Record(pass);
+        d.trace.Transfer(89,6);
+        d.trace.Transfer(8,6);
+        d.Finish(8,depths,std::size(depths),number);
+    };
+    // Nothing has compared the pictures yet: either may be the scene's, the one that is only read is not.
+    for (uint64_t i = 0; i < 3; ++i) {
+        frame(i);
+        CHECK(d.last.depth.tied && !d.Depth() && d.last.leadingCount == 2 && !d.Preferred(false,i));
+        CHECK(d.Accepts(pass,101,102) == (i >= 1) && d.Accepts(pass,103,102) == (i >= 1));
+        CHECK(!d.Accepts(pass,104,102) && !d.Accepts(pass,0,102));
+    }
+    // The pictures speak for one, and it stays the one after their word has run out.
+    d.feedback.Depth(103,3);
+    frame(3);
+    CHECK(!d.last.depth.tied && d.Preferred(false,3) == 103 && d.Accepts(pass,103,102) && !d.Accepts(pass,101,102));
+    for (uint64_t i = 300; i < 303; ++i) {
+        frame(i);
+        CHECK(d.last.depth.tied && !d.feedback.Verified(false,i) && d.Preferred(false,i) == 103);
+        CHECK(d.Accepts(pass,103,102) && !d.Accepts(pass,101,102));
+    }
+    // A frame that does not draw it leaves the other, from that frame on.
+    depths[2].draws = 0;
+    frame(303);
+    CHECK(d.last.leadingCount == 1 && d.Accepts(pass,101,102) && !d.Accepts(pass,103,102));
+    frame(304);
+    CHECK(d.Depth() == 101 && d.Preferred(false,304) == 101 && d.Accepts(pass,101,102));
+}
+
 int main()
 {
+    LightingBeforeAntialiasing();
+    EffectsBeforeAntialiasing();
+    TiedDepth();
+    KeptViews();
     PresentedOutput();
     ReboundGeometry();
     Viewports();

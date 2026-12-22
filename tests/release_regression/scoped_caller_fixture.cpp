@@ -10,7 +10,12 @@
 #include <MinHook.h>
 using Lookup=FARPROC(WINAPI*)(HMODULE,LPCSTR);
 static std::atomic<Lookup> original{nullptr};
-namespace single_module { void Log(const wchar_t* text) { std::wprintf(L"%ls\n",text); } }
+namespace single_module {
+void Log(const wchar_t* text) { std::wprintf(L"%ls\n",text); }
+// No proxy name here: own-name-unaligned covers it.
+HMODULE Self() noexcept { return nullptr; }
+bool OwnExport(const char*, const void*) noexcept { return false; }
+}
 static FARPROC WINAPI ScopedLookup(HMODULE module,LPCSTR name) {
     if(reinterpret_cast<uintptr_t>(name)>0xffff&&!strcmp(name,"MfgScopedFixtureSentinel"))return reinterpret_cast<FARPROC>(uintptr_t(0x12345678));
     return original.load(std::memory_order_acquire)(module,name);

@@ -1585,11 +1585,8 @@ msgstr "Se ajusta en el juego"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS usa el fotograma que el juego envía a su propio reescalador. El juego decide la resolución de partida. Elige la calidad (Calidad, Equilibrado o Rendimiento) en sus opciones gráficas. Este ajuste volverá a aparecer al desactivar el reescalador del juego."
 
-msgid "Game's resolution"
-msgstr "Resolución del juego"
-
-msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
-msgstr "Resolución de partida para DLSS en juegos sin opción de DLSS. En juegos de Unity a pantalla completa con DirectX 11, el mod cambia la resolución y el juego la conserva aunque quites el mod. Elige DLAA para volver al tamaño de la ventana. En otros juegos, selecciona la resolución indicada aquí en las opciones del juego. Resolución del juego mantiene la configuración actual. En DirectX 12, si juegas a pantalla completa a una resolución inferior a la del monitor, la imagen se reescala a la resolución del monitor."
+msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
+msgstr "Resolución de partida para DLSS en juegos sin opción de DLSS. En juegos de Unity a pantalla completa con DirectX 11, el mod cambia la resolución y el juego la conserva aunque quites el mod. Elige DLAA para volver al tamaño de la ventana. En otros juegos, selecciona la resolución indicada aquí en las opciones del juego. En DirectX 12, si juegas a pantalla completa a una resolución inferior a la del monitor, la imagen se reescala a la resolución del monitor."
 
 msgid "Set the game's resolution to %s"
 msgstr "Ajusta la resolución del juego a %s"
@@ -1639,8 +1636,29 @@ msgstr "Desplazamiento subpíxel"
 msgid "Moves the game's view by a fraction of a pixel each frame while DLSS runs, so DLSS can resolve fine detail. Turn it off if the picture shakes."
 msgstr "Desplaza la vista del juego una fracción de píxel en cada fotograma para que DLSS pueda reconstruir detalles finos. Desactívalo si la imagen tiembla."
 
+msgid "Hold game at 60 FPS"
+msgstr "Mantener el juego a 60 FPS"
+
+msgid "This game's physics follow its frame rate: above 60 FPS everything moves too fast. The mod holds the game itself at 60 FPS, and frame generation adds its frames on top. Turn it off only if another mod already takes care of the game's speed."
+msgstr "La física de este juego depende de los FPS: por encima de 60 FPS todo se mueve demasiado rápido. El mod mantiene el propio juego a 60 FPS y la generación de fotogramas añade los suyos. Desactívalo solo si otro mod ya se ocupa de la velocidad del juego."
+
+msgid "Game speed"
+msgstr "Velocidad del juego"
+
+msgid "Left to another mod"
+msgstr "La gestiona otro mod"
+
+msgid "Held at 60 FPS"
+msgstr "Mantenida a 60 FPS"
+
+msgid "Follows the frame rate"
+msgstr "Depende de los FPS"
+
 msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
 msgstr "DirectX 12: las texturas que el juego preparó antes de que DLSS empezara a reescalar conservan su propio sesgo de mip hasta que el juego las vuelve a preparar, por ejemplo al cargar una partida."
+
+msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
+msgstr "DLSS está desactivado: esta imagen es 2D y no tiene profundidad, que DLSS necesita. La generación de fotogramas sigue funcionando. En un juego 3D, DLSS empieza cuando la escena 3D está en pantalla."
 
 msgid "DLSS and DLAA need sl.dlss.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder as well. Add them and restart the game."
 msgstr "DLSS y DLAA también necesitan sl.dlss.dll y nvngx_dlss.dll en la carpeta RTXMFG-Streamline. Añádelos y reinicia el juego."
@@ -1662,6 +1680,9 @@ msgstr "mediante el movimiento de la cámara"
 
 msgid "Upscaling"
 msgstr "Reescalado"
+
+msgid "2D, no depth"
+msgstr "2D, sin profundidad"
 
 msgid "Waiting for the game's depth"
 msgstr "Esperando la profundidad del juego"
@@ -1690,11 +1711,14 @@ msgstr "Motor"
 msgid "tested with scene feed"
 msgstr "probado con datos de escena"
 
-msgid "new to scene feed: please send your log"
-msgstr "motor nuevo para los datos de escena. Envíanos el registro"
+msgid "Vulkan on DirectX 12"
+msgstr "Vulkan sobre DirectX 12"
 
 msgid "DirectX 11 on DirectX 12"
 msgstr "DirectX 11 sobre DirectX 12"
+
+msgid "Vulkan game on a DirectX 12 presentation chain"
+msgstr "Juego de Vulkan con una cadena de presentación de DirectX 12"
 
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "Juego de DirectX 11 con una cadena de presentación de DirectX 12"
@@ -1717,11 +1741,11 @@ msgstr "Detectada"
 msgid "reversed"
 msgstr "invertida"
 
-msgid "Not found"
-msgstr "No detectada"
-
 msgid "generation runs on the picture alone"
 msgstr "se generan fotogramas solo a partir de la imagen"
+
+msgid "Not found"
+msgstr "No detectada"
 
 msgid "Motion vectors"
 msgstr "Vectores de movimiento"
@@ -1762,6 +1786,9 @@ msgstr "Generación del juego"
 msgid "DLSS Frame Generation in its place"
 msgstr "DLSS Frame Generation en su lugar"
 
+msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
+msgstr "Los datos de escena están desactivados por un archivo de la carpeta del juego: %s. Si este juego no tiene DLSS Frame Generation propio, saca ese archivo de la carpeta y reinicia el juego."
+
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "El controlador de NVIDIA está descargando los archivos que necesita DLSS Frame Generation. Reinicia el juego en uno o dos minutos."
 
@@ -1776,6 +1803,12 @@ msgstr "Falta la carpeta RTXMFG-Streamline incluida con MFG Unlocker. Vuelve a c
 
 msgid "Or turn on XeMFG standalone."
 msgstr "También puedes activar XeMFG independiente."
+
+msgid "DLSS Frame Generation needs NVIDIA driver 621.24 or newer in this game. Update the driver and restart the game, or put nvngx_dlssg.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder."
+msgstr "DLSS Frame Generation necesita el controlador de NVIDIA 621.24 o posterior en este juego. Actualiza el controlador y reinicia el juego, o coloca nvngx_dlssg.dll y nvngx_dlss.dll en la carpeta RTXMFG-Streamline."
+
+msgid "DLSS Frame Generation could not start in this game. Press \"Save report to the log\", then send the log."
+msgstr "DLSS Frame Generation no pudo iniciarse en este juego. Pulsa «Guardar informe en el registro» y luego envía el registro."
 
 msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game. Or turn on XeMFG standalone."
 msgstr "Los datos de escena necesitan un generador de fotogramas. Para usar DLSS Frame Generation, coloca los archivos de Streamline en una carpeta RTXMFG-Streamline junto a MFG Unlocker y reinicia el juego. También puedes activar XeMFG independiente."
@@ -2142,12 +2175,6 @@ msgstr "Esperando la generación de fotogramas"
 
 msgid "Restart with the matching single-module build. The current status protocol is older than this UI expects."
 msgstr "Reinicia con la compilación de módulo único correspondiente. El protocolo de estado actual es más antiguo de lo que espera esta interfaz."
-
-msgid "5x MFG (experimental)"
-msgstr "MFG 5x (experimental)"
-
-msgid "6x MFG (experimental)"
-msgstr "MFG 6x (experimental)"
 
 msgid "Follow game"
 msgstr "Seguir al juego"

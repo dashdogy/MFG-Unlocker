@@ -1584,11 +1584,8 @@ msgstr "Đặt trong game"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS lấy khung hình mà game giao cho bộ upscale của chính nó, nên game quyết định độ phân giải mà DLSS upscale từ đó: hãy chọn chất lượng (Chất lượng, Cân bằng, Hiệu năng) trong tùy chọn đồ họa của game. Thiết lập này sẽ trở lại khi bộ upscale của game tắt."
 
-msgid "Game's resolution"
-msgstr "Độ phân giải của game"
-
-msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
-msgstr "Độ phân giải mà DLSS nâng cấp từ đó, cho game không có cài đặt DLSS riêng. Game Unity chạy toàn màn hình qua đường DirectX 11 sẽ được mod đặt độ phân giải này và giữ nguyên sau khi gỡ mod: chọn DLAA để trở về kích thước cửa sổ. Các game khác tự chọn độ phân giải: hãy đặt độ phân giải hiển thị ở đây trong tùy chọn của game. “Độ phân giải của game” giữ nguyên game. Game DirectX 12 ở chế độ toàn màn hình với độ phân giải thấp hơn màn hình sẽ được nâng lên độ phân giải của màn hình."
+msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
+msgstr "Độ phân giải mà DLSS nâng cấp từ đó, cho game không có cài đặt DLSS riêng. Game Unity chạy toàn màn hình qua đường DirectX 11 sẽ được mod đặt độ phân giải này và giữ nguyên sau khi gỡ mod: chọn DLAA để trở về kích thước cửa sổ. Các game khác tự chọn độ phân giải: hãy đặt độ phân giải hiển thị ở đây trong tùy chọn của game. Game DirectX 12 ở chế độ toàn màn hình với độ phân giải thấp hơn màn hình sẽ được nâng lên độ phân giải của màn hình."
 
 msgid "Set the game's resolution to %s"
 msgstr "Đặt độ phân giải của game thành %s"
@@ -1638,8 +1635,29 @@ msgstr "Jitter dưới điểm ảnh"
 msgid "Moves the game's view by a fraction of a pixel each frame while DLSS runs, so DLSS can resolve fine detail. Turn it off if the picture shakes."
 msgstr "Dịch góc nhìn của game đi một phần nhỏ của điểm ảnh ở mỗi khung hình khi DLSS đang chạy, để DLSS tái tạo được các chi tiết nhỏ. Hãy tắt nếu hình ảnh bị rung."
 
+msgid "Hold game at 60 FPS"
+msgstr "Giữ game ở 60 FPS"
+
+msgid "This game's physics follow its frame rate: above 60 FPS everything moves too fast. The mod holds the game itself at 60 FPS, and frame generation adds its frames on top. Turn it off only if another mod already takes care of the game's speed."
+msgstr "Vật lý của game này phụ thuộc vào tốc độ khung hình: trên 60 FPS, mọi thứ chuyển động quá nhanh. Mod giữ bản thân game ở 60 FPS, còn tính năng tạo khung hình thêm các khung hình của nó. Chỉ tắt nếu một mod khác đã xử lý tốc độ của game."
+
+msgid "Game speed"
+msgstr "Tốc độ game"
+
+msgid "Left to another mod"
+msgstr "Do mod khác xử lý"
+
+msgid "Held at 60 FPS"
+msgstr "Giữ ở 60 FPS"
+
+msgid "Follows the frame rate"
+msgstr "Theo tốc độ khung hình"
+
 msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
 msgstr "DirectX 12: các texture mà game chuẩn bị trước khi DLSS bắt đầu nâng độ phân giải sẽ giữ độ lệch mip riêng cho đến khi game chuẩn bị lại chúng, ví dụ sau khi tải bản lưu."
+
+msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
+msgstr "DLSS đang tắt: hình ảnh này là 2D và không có độ sâu mà DLSS cần. Tạo khung hình vẫn hoạt động. Trong game 3D, DLSS sẽ bắt đầu khi cảnh 3D xuất hiện trên màn hình."
 
 msgid "DLSS and DLAA need sl.dlss.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder as well. Add them and restart the game."
 msgstr "DLSS và DLAA còn cần sl.dlss.dll và nvngx_dlss.dll trong thư mục RTXMFG-Streamline. Hãy thêm chúng rồi khởi động lại game."
@@ -1661,6 +1679,9 @@ msgstr "theo chuyển động của camera"
 
 msgid "Upscaling"
 msgstr "Nâng độ phân giải"
+
+msgid "2D, no depth"
+msgstr "2D, không có độ sâu"
 
 msgid "Waiting for the game's depth"
 msgstr "Đang chờ dữ liệu độ sâu của game"
@@ -1689,11 +1710,14 @@ msgstr "Engine trò chơi"
 msgid "tested with scene feed"
 msgstr "đã thử với cấp dữ liệu cảnh"
 
-msgid "new to scene feed: please send your log"
-msgstr "mới với cấp dữ liệu cảnh: hãy gửi log của bạn"
+msgid "Vulkan on DirectX 12"
+msgstr "Vulkan trên DirectX 12"
 
 msgid "DirectX 11 on DirectX 12"
 msgstr "DirectX 11 trên DirectX 12"
+
+msgid "Vulkan game on a DirectX 12 presentation chain"
+msgstr "Game Vulkan trên chuỗi hiển thị DirectX 12"
 
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "Game DirectX 11 trên chuỗi hiển thị DirectX 12"
@@ -1716,11 +1740,11 @@ msgstr "Đã tìm thấy"
 msgid "reversed"
 msgstr "đảo ngược"
 
-msgid "Not found"
-msgstr "Không tìm thấy"
-
 msgid "generation runs on the picture alone"
 msgstr "việc tạo khung hình chạy chỉ dựa trên hình ảnh"
+
+msgid "Not found"
+msgstr "Không tìm thấy"
 
 msgid "Motion vectors"
 msgstr "Motion vector"
@@ -1761,6 +1785,9 @@ msgstr "Tạo khung hình của trò chơi"
 msgid "DLSS Frame Generation in its place"
 msgstr "DLSS Frame Generation thay thế"
 
+msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
+msgstr "Cấp dữ liệu cảnh đang tắt vì một tệp trong thư mục của game: %s. Nếu game này không có sẵn DLSS Frame Generation, hãy chuyển tệp đó ra khỏi thư mục rồi khởi động lại game."
+
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "Driver NVIDIA đang tải các tệp mà DLSS Frame Generation cần. Hãy khởi động lại game sau một hai phút."
 
@@ -1775,6 +1802,12 @@ msgstr "Thiếu thư mục RTXMFG-Streamline đi kèm MFG Unlocker. Hãy đặt 
 
 msgid "Or turn on XeMFG standalone."
 msgstr "Hoặc bật XeMFG độc lập."
+
+msgid "DLSS Frame Generation needs NVIDIA driver 621.24 or newer in this game. Update the driver and restart the game, or put nvngx_dlssg.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder."
+msgstr "Trong game này, DLSS Frame Generation cần driver NVIDIA 621.24 trở lên. Hãy cập nhật driver rồi khởi động lại game, hoặc đặt nvngx_dlssg.dll và nvngx_dlss.dll vào thư mục RTXMFG-Streamline."
+
+msgid "DLSS Frame Generation could not start in this game. Press \"Save report to the log\", then send the log."
+msgstr "Không thể khởi động DLSS Frame Generation trong game này. Hãy nhấn \"Lưu báo cáo vào log\", rồi gửi log."
 
 msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game. Or turn on XeMFG standalone."
 msgstr "Cấp dữ liệu cảnh cần một bộ tạo khung hình. Với DLSS Frame Generation, hãy đặt các tệp Streamline vào thư mục RTXMFG-Streamline cạnh MFG Unlocker rồi khởi động lại game. Hoặc bật XeMFG độc lập."
@@ -2141,12 +2174,6 @@ msgstr "Đang chờ Frame Generation"
 
 msgid "Restart with the matching single-module build. The current status protocol is older than this UI expects."
 msgstr "Hãy restart game với bản build đơn module phù hợp. Giao thức trạng thái hiện tại cũ hơn phiên bản giao diện cần."
-
-msgid "5x MFG (experimental)"
-msgstr "5x MFG (thử nghiệm)"
-
-msgid "6x MFG (experimental)"
-msgstr "6x MFG (thử nghiệm)"
 
 msgid "Follow game"
 msgstr "Theo game"

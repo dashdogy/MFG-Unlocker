@@ -18,6 +18,7 @@
 //     with the camera in the back buffer the game's context waits for the queue and copies it over the back buffer (read
 //     back on DirectX 11), from a render texture the redirect opens on (camera, upscaled, back buffer). A handler that
 //     does not upscale opens nothing, and without an upscaler the target is null.
+// reshadescale.1: the same passes while the textures name a wrapper of the device (ReShade), and one over another device.
 //
 // Exit codes: 0 passed, 77 skipped (WARP does not share between the two APIs on this machine), 1 failed.
 #include "scene_feed/live_opti.h"
@@ -296,6 +297,113 @@ public:
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override { return --refs; }
 };
+
+// reshadescale.1: ReShade's way with a DirectX 11 device: GetDevice on the game's textures (its slot written over in the
+// class's table) answers with a wrapper that has an identity of its own. This one is an older ReShade's: no call hands out
+// the wrapped device, private data goes through to it. Everything else refuses, so the feed is held to that one call.
+class DeviceWrapper final : public ID3D11Device
+{
+public:
+    explicit DeviceWrapper(ID3D11Device* device) : device_(device) {}
+    ULONG refs = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) override
+    {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(ID3D11Device)) return E_NOINTERFACE;
+        AddRef();
+        *result = static_cast<ID3D11Device*>(this);
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+    HRESULT STDMETHODCALLTYPE CreateBuffer(const D3D11_BUFFER_DESC*, const D3D11_SUBRESOURCE_DATA*,
+        ID3D11Buffer**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateTexture1D(const D3D11_TEXTURE1D_DESC*, const D3D11_SUBRESOURCE_DATA*,
+        ID3D11Texture1D**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateTexture2D(const D3D11_TEXTURE2D_DESC*, const D3D11_SUBRESOURCE_DATA*,
+        ID3D11Texture2D**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateTexture3D(const D3D11_TEXTURE3D_DESC*, const D3D11_SUBRESOURCE_DATA*,
+        ID3D11Texture3D**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateShaderResourceView(ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC*,
+        ID3D11ShaderResourceView**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D11Resource*, const D3D11_UNORDERED_ACCESS_VIEW_DESC*,
+        ID3D11UnorderedAccessView**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateRenderTargetView(ID3D11Resource*, const D3D11_RENDER_TARGET_VIEW_DESC*,
+        ID3D11RenderTargetView**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateDepthStencilView(ID3D11Resource*, const D3D11_DEPTH_STENCIL_VIEW_DESC*,
+        ID3D11DepthStencilView**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateInputLayout(const D3D11_INPUT_ELEMENT_DESC*, UINT, const void*, SIZE_T,
+        ID3D11InputLayout**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateVertexShader(const void*, SIZE_T, ID3D11ClassLinkage*,
+        ID3D11VertexShader**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void*, SIZE_T, ID3D11ClassLinkage*,
+        ID3D11GeometryShader**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateGeometryShaderWithStreamOutput(const void*, SIZE_T, const D3D11_SO_DECLARATION_ENTRY*,
+        UINT, const UINT*, UINT, UINT, ID3D11ClassLinkage*, ID3D11GeometryShader**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreatePixelShader(const void*, SIZE_T, ID3D11ClassLinkage*,
+        ID3D11PixelShader**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateHullShader(const void*, SIZE_T, ID3D11ClassLinkage*,
+        ID3D11HullShader**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateDomainShader(const void*, SIZE_T, ID3D11ClassLinkage*,
+        ID3D11DomainShader**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateComputeShader(const void*, SIZE_T, ID3D11ClassLinkage*,
+        ID3D11ComputeShader**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateClassLinkage(ID3D11ClassLinkage**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateBlendState(const D3D11_BLEND_DESC*, ID3D11BlendState**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateDepthStencilState(const D3D11_DEPTH_STENCIL_DESC*,
+        ID3D11DepthStencilState**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateRasterizerState(const D3D11_RASTERIZER_DESC*,
+        ID3D11RasterizerState**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateSamplerState(const D3D11_SAMPLER_DESC*,
+        ID3D11SamplerState**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateQuery(const D3D11_QUERY_DESC*, ID3D11Query**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreatePredicate(const D3D11_QUERY_DESC*, ID3D11Predicate**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateCounter(const D3D11_COUNTER_DESC*, ID3D11Counter**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateDeferredContext(UINT, ID3D11DeviceContext**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE OpenSharedResource(HANDLE, REFIID, void**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CheckFormatSupport(DXGI_FORMAT, UINT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CheckMultisampleQualityLevels(DXGI_FORMAT, UINT, UINT*) override { return E_NOTIMPL; }
+    void STDMETHODCALLTYPE CheckCounterInfo(D3D11_COUNTER_INFO*) override {}
+    HRESULT STDMETHODCALLTYPE CheckCounter(const D3D11_COUNTER_DESC*, D3D11_COUNTER_TYPE*, UINT*, LPSTR, UINT*, LPSTR,
+        UINT*, LPSTR, UINT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CheckFeatureSupport(D3D11_FEATURE, void*, UINT) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* size, void* data) override
+    {
+        return device_->GetPrivateData(guid, size, data);
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    D3D_FEATURE_LEVEL STDMETHODCALLTYPE GetFeatureLevel() override { return D3D_FEATURE_LEVEL_11_0; }
+    UINT STDMETHODCALLTYPE GetCreationFlags() override { return 0; }
+    HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return E_NOTIMPL; }
+    void STDMETHODCALLTYPE GetImmediateContext(ID3D11DeviceContext**) override {}
+    HRESULT STDMETHODCALLTYPE SetExceptionMode(UINT) override { return E_NOTIMPL; }
+    UINT STDMETHODCALLTYPE GetExceptionMode() override { return 0; }
+private:
+    ID3D11Device* device_;
+};
+using GetDeviceCall = void(STDMETHODCALLTYPE*)(ID3D11DeviceChild*, ID3D11Device**);
+GetDeviceCall gGetDevice = nullptr;    // the slot's own function while ReportWrapper stands there
+ID3D11Device* gReported = nullptr;     // the device every texture names meanwhile
+void STDMETHODCALLTYPE ReportWrapper(ID3D11DeviceChild* child, ID3D11Device** device)
+{
+    if (!gReported) {
+        gGetDevice(child, device);
+        return;
+    }
+    gReported->AddRef();
+    *device = gReported;
+}
+bool WriteGetDevice(ID3D11Texture2D* texture, bool wrapped)
+{
+    void** const slot = *reinterpret_cast<void***>(texture) + 3;   // after IUnknown's three: ID3D11DeviceChild::GetDevice
+    DWORD before = 0, ignored = 0;
+    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &before)) return false;
+    if (wrapped) gGetDevice = reinterpret_cast<GetDeviceCall>(*slot);
+    *slot = wrapped ? reinterpret_cast<void*>(&ReportWrapper) : reinterpret_cast<void*>(gGetDevice);
+    return VirtualProtect(slot, sizeof(*slot), before, &ignored) != FALSE;
+}
 
 class MissingOwner final : public ID3D12Resource
 {
@@ -916,6 +1024,67 @@ int main()
         return Fail("mixed HDR TAA result did not reach the game texture");
     --taa.width;
     if (opti_::TaaEvent11(taa, &OnScene)) return Fail("partial mixed TAA pass");
+    ++taa.width;
+
+    // reshadescale.1: both passes with the textures naming a wrapper of the attached device, then one over another device.
+    ComPtr<ID3D11Device> elsewhere;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &elsewhere, nullptr,
+            nullptr)))
+        return Fail("second DirectX 11 device");
+    DeviceWrapper ours(device11.Get()), theirs(elsewhere.Get());
+    const uint32_t noImage[kSize * kSize * 2] = {};
+    context->UpdateSubresource(fp16.Get(), 0, nullptr, noImage, kSize * 8, 0);
+    view.Reset();
+    const int beforeWrapper = gHandled;
+    if (!WriteGetDevice(camera.Get(), true)) return Fail("GetDevice's slot could not be written");
+    gReported = &ours;
+    ComPtr<ID3D11Device> named;
+    fp16->GetDevice(&named);
+    const bool stands = named.Get() == &ours;
+    named.Reset();
+    const bool taaTaken = opti_::TaaEvent11(taa, &OnScene) && gHandlerWrote && !std::strcmp(opti_::SceneWhy(), "taa");
+    const bool scaleTaken = opti_::ScaleEvent11(scale, &OnScene, &view) && view && gHandlerWrote
+        && !std::strcmp(opti_::SceneWhy(), "unity_scale_draw");
+    const int whileOurs = gHandled;
+    view.Reset();
+    gReported = &theirs;
+    const bool taaRefused = !opti_::TaaEvent11(taa, &OnScene) && !std::strcmp(opti_::SceneWhy(), "pass_device");
+    const bool scaleRefused = !opti_::ScaleEvent11(scale, &OnScene, &view) && !view
+        && !std::strcmp(opti_::SceneWhy(), "pass_device");
+    gReported = nullptr;
+    if (!WriteGetDevice(camera.Get(), false)) return Fail("GetDevice's slot could not be put back");
+    if (!stands) return Fail("the textures did not name the wrapper");
+    if (!taaTaken || !scaleTaken || whileOurs != beforeWrapper + 2) return Fail("a wrapper of the attached device was refused");
+    if (!ReadBack11(device11.Get(), context.Get(), fp16.Get(), texel) || texel != kUpscaled)
+        return Fail("the image did not reach the game's texture under a wrapper");
+    if (!taaRefused || !scaleRefused || gHandled != whileOurs) return Fail("a wrapper over another device was accepted");
+    if (ours.refs != 1 || theirs.refs != 1) return Fail("a wrapper's reference was kept");
+    std::printf("wrapped DirectX 11 device passed\n");
+
+    // taatone.1: a finished 8-bit picture, typeless as Prey's, whose pass writes floats. The picture crosses as stored,
+    // the image comes back in the output's format, and the feed is told when it goes out of sRGB.
+    ComPtr<ID3D11Texture2D> finished;
+    if (!MakeColour(device11.Get(), kSize, finished, DXGI_FORMAT_R8G8B8A8_TYPELESS)) return Fail("typeless picture");
+    taa.picture = finished.Get();
+    taa.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    for (const bool decoded : {false, true}) {
+        taa.decodedOutput = decoded;
+        const uint32_t cleared[kSize * kSize * 2] = {};
+        context->UpdateSubresource(fp16.Get(), 0, nullptr, cleared, kSize * 8, 0);
+        if (!opti_::TaaEvent11(taa, &OnScene) || !gHandlerWrote || gHandlerScene.format != DXGI_FORMAT_R8G8B8A8_UNORM
+            || gHandlerScene.decodeOutput != decoded || gHandlerTarget->GetDesc().Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+            || !ReadBack11(device11.Get(), context.Get(), fp16.Get(), texel) || texel != kUpscaled)
+            return Fail("8-bit picture into a float TAA output");
+    }
+    // One format through: nothing to decode, whatever the pass says.
+    ComPtr<ID3D11Texture2D> plain;
+    if (!MakeColour(device11.Get(), kSize, plain, DXGI_FORMAT_R8G8B8A8_TYPELESS)) return Fail("typeless output");
+    taa.output = plain.Get();
+    taa.outputFormat = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    if (!opti_::TaaEvent11(taa, &OnScene) || gHandlerScene.decodeOutput || gHandlerTarget->GetDesc().Format != DXGI_FORMAT_R8G8B8A8_UNORM)
+        return Fail("typeless pair of one family");
+    taa.outputFormat = DXGI_FORMAT_R11G11B10_FLOAT;
+    if (opti_::TaaEvent11(taa, &OnScene)) return Fail("8-bit picture into packed floats");
     opti_::ForgetUpscaler();
 
     // No host attach or FG callbacks. A write on the side queue may reach

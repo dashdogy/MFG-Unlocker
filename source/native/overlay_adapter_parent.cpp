@@ -1,7 +1,9 @@
 #include "overlay_adapter_parent.h"
 #include "process_mitigations.h"
 #include "provider_image.h"
+#include "single_module.h"
 #include "overlay_dxgi_proxy.h"
+#include "overlay_application_imports.h"
 #include "overlay_native.h"
 #include "overlay_platform.h"
 #include "overlay_graphics_api.h"
@@ -33,9 +35,10 @@ std::atomic<uint64_t> observed{0}, parentCalls{0};
 bool SystemDxgi(HMODULE& image) noexcept {
     wchar_t expected[MAX_PATH]{},actual[MAX_PATH]{};
     image=GetModuleHandleW(L"dxgi.dll");
-    return image && GetSystemDirectoryW(expected,MAX_PATH)
-        && !wcscat_s(expected,L"\\dxgi.dll")
-        && GetModuleFileNameW(image,actual,MAX_PATH) && !_wcsicmp(expected,actual);
+    if (!GetSystemDirectoryW(expected,MAX_PATH) || wcscat_s(expected,L"\\dxgi.dll")) return false;
+    // dxginame.1: named dxgi.dll, this module answers the bare name. Windows' own is then asked for by its path.
+    if (image && image==single_module::Self()) image=GetModuleHandleW(expected);
+    return image && GetModuleFileNameW(image,actual,MAX_PATH) && !_wcsicmp(expected,actual);
 }
 bool Current(const Binding& b) noexcept {
     return b.target && b.relay && !memcmp(b.target,b.published.data(),b.published.size())
@@ -58,7 +61,8 @@ template<size_t I> HRESULT STDMETHODCALLTYPE GetParent(IDXGIObject* object,REFII
     if (!original) return E_UNEXPECTED; // Never published before its trampoline.
     const auto caller=_ReturnAddress();
     if (!binding.active.load(std::memory_order_acquire)||gInsideOverlay||native::InsideLoader()
-        ||!slots::ImageEntry(GetModuleHandleW(nullptr),caller)||!Current(binding))
+        // The game's own call: from the executable, or from its engine DLL that looks DirectX up itself (enginedll.1).
+        ||(!slots::ImageEntry(GetModuleHandleW(nullptr),caller)&&!application_imports::EngineCaller(caller))||!Current(binding))
         return original(object,iid,output);
     // The callable is learned only from QI(IDXGIAdapter). Do not route another
     // object's shared method through the overlay, or infer a private layout.
@@ -132,10 +136,15 @@ void ObserveEnumerated(IUnknown* adapter) noexcept {
     ObserveAdapter(adapter,L"MFG_PROXY_UI adapter-parent entry armed from an adapter the menu factory gave the executable (no device gateway); caller=main-executable adapterReplacement=0 nativeTableWrites=0");
 }
 
+void ObserveEnumeratedD3D11(IUnknown* adapter) noexcept {
+    ObserveAdapter(adapter,L"MFG_PROXY_UI adapter-parent entry armed before the D3D11 device, from an adapter the menu factory gave the executable; caller=main-executable adapterReplacement=0 nativeTableWrites=0");
+}
+
 void ObserveD3D11(IUnknown* device) noexcept {
     if (!device||gInsideOverlay||native::InsideLoader()||!single_module::OwnsBackend()) return;
-    // Never in a D3D12 or Vulkan application, whichever API came first: its adapter-parent route stays as it was.
-    if (!graphics_api::D3D11Application()) {
+    // Never in a D3D12 or Vulkan application: its adapter-parent route stays as it was. A D3D11 game whose upscaler
+    // has a D3D12 device is none (dx12helper.1).
+    if (!graphics_api::D3D11Game()) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
             wchar_t line[200]{};

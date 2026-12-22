@@ -7,6 +7,7 @@
 #include "standalone_policy.h"
 #include "sdk_pacing.h"
 #include "module_list.h"
+#include "ngx_provider_policy.h"
 #include <string>
 #include <MinHook.h>
 #include <Psapi.h>
@@ -489,12 +490,25 @@ bool KnownExports(HMODULE module, bool fg, CandidateCheck& check) noexcept
     check.reason = nullptr;
     return true;
 }
+int ExportTableHas(HMODULE module, const char* wanted) noexcept;
+// sdkreplace.1: a DLSS-G replacement with XeFG's public API (FakeXEMFG's dlssg_to_xefg). One pair is kept per process,
+// so taking it for Intel's XeFG, loaded later, left the XeMFG provider refusing (xefg_build_not_profiled).
+bool DlssgReplacement(HMODULE module) noexcept
+{
+    const bool exportsNgx = ExportTableHas(module, "NVSDK_NGX_D3D12_Init") > 0
+        || ExportTableHas(module, "NVSDK_NGX_VULKAN_Init") > 0;
+    wchar_t path[1024]{};
+    const DWORD length = GetModuleFileNameW(module, path, DWORD(std::size(path)));
+    return ngx_provider::IsDlssgReplacement(length < std::size(path) ? std::wstring_view(path, length)
+        : std::wstring_view{}, exportsNgx);
+}
 bool Candidate(HMODULE module, bool fg, CandidateCheck& check) noexcept
 {
     check = {};
     const auto version = RawProc(module, fg ? "xefgSwapChainGetVersion" : "xellGetVersion");
     if (!version) { check.reason = "no_version_export"; return false; }
     check.versioned = true;
+    if (DlssgReplacement(module)) { check.reason = "dlssg_replacement"; return false; }
     if (!OwnCode(module, reinterpret_cast<void*>(version))) { check.reason = "version_outside_code"; return false; }
     if (fg) {
         xefg_swapchain_version_t v{};

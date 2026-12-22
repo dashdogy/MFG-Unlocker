@@ -49,6 +49,36 @@ constexpr bool ReplacementOwnsFrameGeneration(bool replacementOffered,
     return replacementOffered && nvidiaFrameGenerationCreates == 0 && ampereCreatedFeatures == 0;
 }
 
+// nvngxcap.1 (RDR2, RTX 3060, OptiScaler with DLSS Enabler as its Nvngx replacement): only our own provider reports
+// an offer, so any other replacement stayed at the uncertified 2x while OptiScaler asked for up to 5x. OptiScaler
+// holds a live FrameGeneration feature and NVIDIA's runtime has none, live or being created: another generator made
+// it. Live state, so a switch to NVIDIA's DLSS-G hands the options back to the certified ring. An inexact NVIDIA
+// tracker proves nothing and keeps the hold.
+constexpr bool AnotherGeneratorOwnsFrameGeneration(bool hostFeatureLive, uint32_t nvidiaCreatesInFlight,
+    uint32_t nvidiaLiveFeatures, bool nvidiaTrackerExact) noexcept
+{
+    return hostFeatureLive && nvidiaTrackerExact && nvidiaCreatesInFlight == 0 && nvidiaLiveFeatures == 0;
+}
+
+// Whose DLSS-G feature the RTX 30/20 options are for.
+enum class FrameGenerationOwner : uint8_t { eNvidia, eOwnProvider, eOtherGenerator };
+
+constexpr FrameGenerationOwner DecideOwner(bool ownProviderOwns, bool anotherGeneratorOwns) noexcept
+{
+    return ownProviderOwns ? FrameGenerationOwner::eOwnProvider
+        : anotherGeneratorOwns ? FrameGenerationOwner::eOtherGenerator : FrameGenerationOwner::eNvidia;
+}
+
+// The generated frames a replacement takes: our provider's own maximum, else what Streamline last reported for this
+// swap chain (one frame before it reported any). It bounds a fixed choice in our menu; a count OptiScaler asks for
+// itself passes unchanged, already within the limits it knows for its generator.
+constexpr uint32_t ReplacementGeneratedFrames(FrameGenerationOwner owner, uint32_t ownMaximum,
+    uint32_t reportedMaximum) noexcept
+{
+    return owner == FrameGenerationOwner::eOwnProvider ? ownMaximum
+        : owner == FrameGenerationOwner::eOtherGenerator && reportedMaximum ? reportedMaximum : 1;
+}
+
 // genswap30.1: whether the RTX 30/20 options policy governs the game's DLSS-G options: on the translated program,
 // unless a replacement provider owns FrameGeneration, or XeFG behind the game's Streamline owns the game's feature
 // or will own its next one. That ownership is live (the generator swap hands the feature back and forth within a
@@ -277,6 +307,9 @@ struct Feature
     // NGX entry family that created the feature (ampere_backend::GraphicsApi):
     // device/outputFormat then hold Vulkan identities (VkDevice, VkFormat).
     uint32_t api = 0;
+    // The device beneath any wrapper, as the presentation observer names it.
+    // `device` is what the command list answered: ReShade's own object there.
+    uintptr_t presentationDevice = 0;
     static constexpr uint32_t kUnmeteredRepeatAllowance = 4;
     bool LatchRepeatedOutput() noexcept
     {

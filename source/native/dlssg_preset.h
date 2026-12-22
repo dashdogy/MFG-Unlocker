@@ -95,13 +95,14 @@ bool ReadProvidersSupportLiveSwitch() noexcept;
 // Call at a normal initialization/API boundary, outside DllMain. Installs only
 // a process-memory read hook; no NVIDIA profile set/save API is used.
 bool Prepare() noexcept;
-// Reads of up to four other DRS keys (the DLSS SR and RR presets)
-// reach `filter` after the driver answered; its return value is what the caller
-// receives. `writable` is false when the hook is not current or the buffer is
-// not owned. Each call adds `id`; a null filter clears every key.
+// Reads of up to eight other DRS keys (the DLSS SR and RR presets, the Dynamic
+// MFG limit, the DLSS overrides) reach that key's own `filter` after the driver
+// answered; its return value is what the caller receives. `writable` is false
+// when the hook is not current or the buffer is not owned. Each call sets the
+// filter of `id`, false when the table is full; a null filter clears every key.
 using SettingFilter = int32_t (*)(uint32_t id, int32_t result, Setting* setting, bool writable,
     HMODULE caller) noexcept;
-void SetSettingFilter(uint32_t id, SettingFilter filter) noexcept;
+bool SetSettingFilter(uint32_t id, SettingFilter filter) noexcept;
 void PrepareForExport(HMODULE module, const char* name) noexcept;
 // Bounded entry discovery; no NVIDIA initialization is invoked here.
 void ObserveProvider(HMODULE module, uint64_t generation) noexcept;

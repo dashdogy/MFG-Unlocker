@@ -1584,11 +1584,8 @@ msgstr "Oyunda ayarlanır"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS, oyunun kendi ölçekleyicisine verdiği kareyi alır; bu yüzden DLSS'in hangi çözünürlükten ölçekleyeceğine oyun karar verir: kaliteyi (Kalite, Dengeli, Performans) oyunun grafik ayarlarından seçin. Oyunun ölçekleyicisi kapalıyken bu ayar geri gelir."
 
-msgid "Game's resolution"
-msgstr "Oyunun çözünürlüğü"
-
-msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. Game's resolution leaves the game as it is. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
-msgstr "Kendi DLSS ayarı olmayan bir oyunda DLSS'in büyüttüğü çözünürlük. DirectX 11 yolunda tam ekran çalışan bir Unity oyunu mod tarafından bu çözünürlüğe ayarlanır ve mod kaldırıldıktan sonra da onu korur: pencere boyutuna dönmek için DLAA'yı seçin. Diğer oyunlar kendi çözünürlüğünü seçer: burada gösterileni oyunun ayarlarından seçin. “Oyunun çözünürlüğü” oyunu olduğu gibi bırakır. Ekranından daha düşük bir çözünürlükte tam ekran çalışan bir DirectX 12 oyunu, ekranın çözünürlüğüne ölçeklenir."
+msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
+msgstr "Kendi DLSS ayarı olmayan bir oyunda DLSS'in büyüttüğü çözünürlük. DirectX 11 yolunda tam ekran çalışan bir Unity oyunu mod tarafından bu çözünürlüğe ayarlanır ve mod kaldırıldıktan sonra da onu korur: pencere boyutuna dönmek için DLAA'yı seçin. Diğer oyunlar kendi çözünürlüğünü seçer: burada gösterileni oyunun ayarlarından seçin. Ekranından daha düşük bir çözünürlükte tam ekran çalışan bir DirectX 12 oyunu, ekranın çözünürlüğüne ölçeklenir."
 
 msgid "Set the game's resolution to %s"
 msgstr "Oyunun çözünürlüğünü %s olarak ayarlayın"
@@ -1638,8 +1635,29 @@ msgstr "Alt piksel titreşimi"
 msgid "Moves the game's view by a fraction of a pixel each frame while DLSS runs, so DLSS can resolve fine detail. Turn it off if the picture shakes."
 msgstr "DLSS çalışırken oyunun görüşünü her karede pikselin küçük bir kesri kadar kaydırır; böylece DLSS ince ayrıntıları çözebilir. Görüntü titriyorsa kapatın."
 
+msgid "Hold game at 60 FPS"
+msgstr "Oyunu 60 FPS'te tut"
+
+msgid "This game's physics follow its frame rate: above 60 FPS everything moves too fast. The mod holds the game itself at 60 FPS, and frame generation adds its frames on top. Turn it off only if another mod already takes care of the game's speed."
+msgstr "Bu oyunun fiziği kare hızına bağlıdır: 60 FPS'in üzerinde her şey fazla hızlı hareket eder. Mod oyunun kendisini 60 FPS'te tutar, kare üretimi de kendi karelerini ekler. Yalnızca başka bir mod oyunun hızını zaten yönetiyorsa kapatın."
+
+msgid "Game speed"
+msgstr "Oyun hızı"
+
+msgid "Left to another mod"
+msgstr "Başka bir mod yönetiyor"
+
+msgid "Held at 60 FPS"
+msgstr "60 FPS'te tutuluyor"
+
+msgid "Follows the frame rate"
+msgstr "Kare hızına bağlı"
+
 msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
 msgstr "DirectX 12: oyunun DLSS ölçek yükseltmeye başlamadan önce hazırladığı dokular, oyun onları yeniden hazırlayana kadar (örneğin bir kayıt yüklendikten sonra) kendi mip sapmasını korur."
+
+msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
+msgstr "DLSS kapalı: bu görüntü 2D ve DLSS'in ihtiyaç duyduğu derinlik bilgisi yok. Kare oluşturma yine de çalışır. 3D bir oyunda DLSS, 3D sahne ekrana geldiğinde başlar."
 
 msgid "DLSS and DLAA need sl.dlss.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder as well. Add them and restart the game."
 msgstr "DLSS ve DLAA için RTXMFG-Streamline klasöründe sl.dlss.dll ve nvngx_dlss.dll dosyaları da gerekir. Bunları ekleyin ve oyunu yeniden başlatın."
@@ -1661,6 +1679,9 @@ msgstr "kamera hareketiyle"
 
 msgid "Upscaling"
 msgstr "Ölçek yükseltme"
+
+msgid "2D, no depth"
+msgstr "2D, derinlik yok"
 
 msgid "Waiting for the game's depth"
 msgstr "Oyunun derinlik verisi bekleniyor"
@@ -1689,11 +1710,14 @@ msgstr "Motor"
 msgid "tested with scene feed"
 msgstr "sahne beslemesiyle test edildi"
 
-msgid "new to scene feed: please send your log"
-msgstr "sahne beslemesi için yeni: lütfen log dosyanızı gönderin"
+msgid "Vulkan on DirectX 12"
+msgstr "DirectX 12 üzerinde Vulkan"
 
 msgid "DirectX 11 on DirectX 12"
 msgstr "DirectX 12 üzerinde DirectX 11"
+
+msgid "Vulkan game on a DirectX 12 presentation chain"
+msgstr "DirectX 12 sunum zincirinde Vulkan oyunu"
 
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "DirectX 12 sunum zincirinde DirectX 11 oyunu"
@@ -1716,11 +1740,11 @@ msgstr "Bulundu"
 msgid "reversed"
 msgstr "ters"
 
-msgid "Not found"
-msgstr "Bulunamadı"
-
 msgid "generation runs on the picture alone"
 msgstr "oluşturma yalnızca görüntüyle çalışıyor"
+
+msgid "Not found"
+msgstr "Bulunamadı"
 
 msgid "Motion vectors"
 msgstr "Hareket vektörleri"
@@ -1761,6 +1785,9 @@ msgstr "Oyunun kare oluşturması"
 msgid "DLSS Frame Generation in its place"
 msgstr "Yerine DLSS Frame Generation"
 
+msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
+msgstr "Oyun klasöründeki bir dosya nedeniyle sahne beslemesi kapalı: %s. Bu oyunun kendi DLSS Frame Generation özelliği yoksa o dosyayı klasörün dışına taşıyın ve oyunu yeniden başlatın."
+
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "NVIDIA sürücüsü DLSS Frame Generation'ın ihtiyaç duyduğu dosyaları indiriyor. Bir iki dakika sonra oyunu yeniden başlatın."
 
@@ -1775,6 +1802,12 @@ msgstr "MFG Unlocker ile gelen RTXMFG-Streamline klasörü eksik. Klasörü MFG 
 
 msgid "Or turn on XeMFG standalone."
 msgstr "Ya da Bağımsız XeMFG'yi açın."
+
+msgid "DLSS Frame Generation needs NVIDIA driver 621.24 or newer in this game. Update the driver and restart the game, or put nvngx_dlssg.dll and nvngx_dlss.dll in the RTXMFG-Streamline folder."
+msgstr "Bu oyunda DLSS Frame Generation için NVIDIA sürücüsü 621.24 veya daha yenisi gerekir. Sürücüyü güncelleyip oyunu yeniden başlatın ya da nvngx_dlssg.dll ve nvngx_dlss.dll dosyalarını RTXMFG-Streamline klasörüne koyun."
+
+msgid "DLSS Frame Generation could not start in this game. Press \"Save report to the log\", then send the log."
+msgstr "DLSS Frame Generation bu oyunda başlatılamadı. \"Raporu log dosyasına kaydet\" düğmesine basın, ardından log dosyasını gönderin."
 
 msgid "Scene feed needs a frame generator. For DLSS Frame Generation, put the Streamline files in an RTXMFG-Streamline folder beside MFG Unlocker and restart the game. Or turn on XeMFG standalone."
 msgstr "Sahne beslemesi için bir kare oluşturucu gerekir. DLSS Frame Generation için Streamline dosyalarını MFG Unlocker'ın yanındaki bir RTXMFG-Streamline klasörüne koyun ve oyunu yeniden başlatın. Ya da Bağımsız XeMFG'yi açın."
@@ -2141,12 +2174,6 @@ msgstr "Kare oluşturma bekleniyor"
 
 msgid "Restart with the matching single-module build. The current status protocol is older than this UI expects."
 msgstr "Oyunu eşleşen tek modüllü sürümle yeniden başlatın. Mevcut durum protokolü bu arayüzün beklediğinden eski."
-
-msgid "5x MFG (experimental)"
-msgstr "5x MFG (deneysel)"
-
-msgid "6x MFG (experimental)"
-msgstr "6x MFG (deneysel)"
 
 msgid "Follow game"
 msgstr "Oyuna göre"

@@ -51,7 +51,8 @@ When the game runs **DLSS Super Resolution**, the menu shows it and lets you
 pick its **SR preset** (J, K, L or M); with **Ray Reconstruction** the same
 section offers an **RR preset** of D, E or F (F needs NVIDIA driver 580 or
 newer). A new preset applies right away. **Game / driver default** leaves the
-choice to the game and the NVIDIA app. DirectX 12 games, without OptiScaler.
+choice to the game and the NVIDIA app. SR presets work in DirectX 12 and DirectX
+11 games, RR presets in DirectX 12 games, both without OptiScaler.
 
 ## Latency and display
 

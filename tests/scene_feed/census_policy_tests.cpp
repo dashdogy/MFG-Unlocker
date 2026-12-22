@@ -191,6 +191,13 @@ void TestCandidates()
     CHECK(FullscreenDraw(6, 1));
     CHECK(!FullscreenDraw(7, 1));
     CHECK(!FullscreenDraw(6, 2));
+    // compares depth, reads a picture of the scene
+    CHECK(SceneQuad(true, false));
+    CHECK(!SceneQuad(true, true) && !SceneQuad(false, false) && !SceneQuad(false, true));
+    CHECK(PictureFormat(DXGI_FORMAT_R8G8B8A8_TYPELESS) && PictureFormat(DXGI_FORMAT_R11G11B10_FLOAT));
+    CHECK(PictureFormat(DXGI_FORMAT_R16G16B16A16_FLOAT) && PictureFormat(DXGI_FORMAT_R10G10B10A2_UNORM));
+    CHECK(!PictureFormat(DXGI_FORMAT_R8_UNORM) && !PictureFormat(DXGI_FORMAT_R16G16_FLOAT));
+    CHECK(!PictureFormat(DXGI_FORMAT_R32G8X24_TYPELESS) && !PictureFormat(DXGI_FORMAT_R24G8_TYPELESS));
 
     bool found = false;
     for (const wchar_t* name : kAntiCheatPaths) found = found || !_wcsicmp(name, L"EasyAntiCheat");

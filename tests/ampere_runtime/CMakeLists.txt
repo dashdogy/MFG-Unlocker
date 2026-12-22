@@ -33,6 +33,8 @@ target_link_libraries(NvapiResolveTests PRIVATE version psapi)
 add_executable(DriverPathTests driver_path_tests.cpp)
 # winemenu.1: InsideLoader() without RtlIsThreadWithinLoaderCallout (Wine/Proton).
 add_executable(LoaderLockTests loader_lock_tests.cpp)
+# loaderrace.1: modules another thread is still loading, whose imports the worker must leave alone.
+add_executable(ModuleLoadStateTests module_load_state_tests.cpp)
 # cowtwin.1 (issues 170 and 172): a writable protection read back as its copy-on-write twin (Wine/Proton).
 add_executable(ProtectionTwinTests protection_twin_tests.cpp)
 # GitHub issue 158: the per-handle real-frame table reuses its least recently used slot.
@@ -94,7 +96,7 @@ add_executable(EntryOverlayTests entry_overlay_tests.cpp "${NATIVE_SOURCE}/entry
 add_library(EntryOverlayFixture SHARED entry_overlay_fixture.cpp entry_overlay_fixture.asm entry_overlay_fixture.def)
 set_target_properties(EntryOverlayFixture PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_dependencies(EntryOverlayTests EntryOverlayFixture)
-foreach(target AmpereBatchTests AmpereStartupRequirementsTests AmpereOptionsTests AmpereFlipMeteringTests AmpereFlipObserverTests AmpereStatusFieldsTests StreamlineOtaTests AmpereArchitectureTests AmpereWrapperTests DlssgSelectionTests NvapiResolveTests DriverPathTests LoaderLockTests ProtectionTwinTests FirstSampleTableTests AdaGateHoldTests GpuNameOverrideTests OptiScalerPrivateStartupTests DlssgPresetSwitchTests ${MFG_DLSS_SR_TESTS} AmpereVulkanRouteTests DlssgPresetHookInstallTests DlssSrOverrideAudit EntryOverlayTests)
+foreach(target AmpereBatchTests AmpereStartupRequirementsTests AmpereOptionsTests AmpereFlipMeteringTests AmpereFlipObserverTests AmpereStatusFieldsTests StreamlineOtaTests AmpereArchitectureTests AmpereWrapperTests DlssgSelectionTests NvapiResolveTests DriverPathTests LoaderLockTests ModuleLoadStateTests ProtectionTwinTests FirstSampleTableTests AdaGateHoldTests GpuNameOverrideTests OptiScalerPrivateStartupTests DlssgPresetSwitchTests ${MFG_DLSS_SR_TESTS} AmpereVulkanRouteTests DlssgPresetHookInstallTests DlssSrOverrideAudit EntryOverlayTests)
     target_compile_features(${target} PRIVATE cxx_std_20)
     target_include_directories(${target} PRIVATE "${NATIVE_SOURCE}" "${MINHOOK}/include")
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -112,10 +114,17 @@ target_compile_definitions(SelectionSibling PRIVATE FIXTURE_MINOR=9 FIXTURE_BUIL
 # No inputs: run with every build. The flip-metering, wrapper, selection and architecture tests take real
 # Streamline wrappers and DLSS-G providers as arguments (see BUILD.md).
 enable_testing()
-foreach(target AmpereBatchTests AmpereStartupRequirementsTests AmpereOptionsTests AmpereFlipObserverTests AmpereStatusFieldsTests StreamlineOtaTests OptiScalerPrivateStartupTests DlssgPresetSwitchTests ${MFG_DLSS_SR_TESTS} AmpereVulkanRouteTests EntryOverlayTests DriverPathTests LoaderLockTests ProtectionTwinTests FirstSampleTableTests AdaGateHoldTests)
+foreach(target AmpereBatchTests AmpereStartupRequirementsTests AmpereOptionsTests AmpereFlipObserverTests AmpereStatusFieldsTests StreamlineOtaTests OptiScalerPrivateStartupTests DlssgPresetSwitchTests ${MFG_DLSS_SR_TESTS} AmpereVulkanRouteTests EntryOverlayTests DriverPathTests LoaderLockTests ModuleLoadStateTests ProtectionTwinTests FirstSampleTableTests AdaGateHoldTests)
     add_test(NAME ${target} COMMAND ${target})
 endforeach()
 # Exit code 2 is a setup failure (no NVIDIA driver or no split nvapi64_impl.dll), never a pass.
 add_test(NAME NvapiResolveTests COMMAND NvapiResolveTests)
 # Exit code 2 is a setup failure (no NVIDIA DXGI adapter or no GpuNameProbe.dll), never a pass.
 add_test(NAME GpuNameOverrideTests COMMAND GpuNameOverrideTests)
+# indiefix.1: whether the process is ending, asked by every NGX Release entry. Starts itself once as a child.
+add_executable(ProcessExitTests process_exit_tests.cpp)
+target_compile_features(ProcessExitTests PRIVATE cxx_std_20)
+target_include_directories(ProcessExitTests PRIVATE "${NATIVE_SOURCE}")
+target_compile_definitions(ProcessExitTests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+set_target_properties(ProcessExitTests PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_test(NAME ProcessExitTests COMMAND ProcessExitTests)

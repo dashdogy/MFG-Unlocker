@@ -393,7 +393,8 @@ bool IsProvider(HMODULE caller) noexcept
 
 const wchar_t* ApiName(CreateApi api) noexcept
 {
-    return api == CreateApi::eVulkan ? L"vulkan" : api == CreateApi::eVulkan1 ? L"vulkan1" : L"d3d12";
+    return api == CreateApi::eVulkan ? L"vulkan" : api == CreateApi::eVulkan1 ? L"vulkan1"
+        : api == CreateApi::eD3D11 ? L"d3d11" : L"d3d12";
 }
 
 void LogCreate(const CreateRecord& record, NVSDK_NGX_Result result, const wchar_t* what) noexcept
@@ -416,6 +417,7 @@ bool Callable(const CreateCall& call) noexcept
     {
     case CreateApi::eVulkan: return call.vulkan != nullptr;
     case CreateApi::eVulkan1: return call.vulkan1 && call.device;
+    case CreateApi::eD3D11: return call.d3d11 != nullptr;
     default: return call.d3d12 != nullptr;
     }
 }
@@ -428,6 +430,7 @@ NVSDK_NGX_Result Invoke(const CreateCall& call, NVSDK_NGX_Feature feature, const
     {
     case CreateApi::eVulkan: return call.vulkan(call.command, feature, parameters, output);
     case CreateApi::eVulkan1: return call.vulkan1(call.device, call.command, feature, parameters, output);
+    case CreateApi::eD3D11: return call.d3d11(static_cast<ID3D11DeviceContext*>(call.command), feature, parameters, output);
     default: return call.d3d12(static_cast<ID3D12GraphicsCommandList*>(call.command), feature, parameters, output);
     }
 }
@@ -440,8 +443,9 @@ CreateCall RecreateCall(const CreateCall& evaluate, const CreateRecord& creation
     CreateCall call{};
     call.api = creation.api;
     call.command = evaluate.command;
-    const bool vulkan = evaluate.api != CreateApi::eD3D12;
-    if (creation.api == CreateApi::eD3D12 && !vulkan) call.d3d12 = evaluate.d3d12;
+    const bool vulkan = evaluate.api == CreateApi::eVulkan || evaluate.api == CreateApi::eVulkan1;
+    if (creation.api == CreateApi::eD3D12 && evaluate.api == CreateApi::eD3D12) call.d3d12 = evaluate.d3d12;
+    else if (creation.api == CreateApi::eD3D11 && evaluate.api == CreateApi::eD3D11) call.d3d11 = evaluate.d3d11;
     else if (creation.api == CreateApi::eVulkan && vulkan) call.vulkan = evaluate.vulkan;
     else if (creation.api == CreateApi::eVulkan1 && vulkan)
     {
@@ -560,8 +564,9 @@ NVSDK_NGX_Result Create(size_t route, const CreateCall& original, NVSDK_NGX_Feat
     record.keys = ReadKeys(parameters);
     CaptureHints(record,parameters);
     record.gameHint = ReadGameHint(record.kind, parameters, record.keys.perfQuality);
-    // Covers a later NGX initialization of this process.
-    if (!gDrsHookReady.load(std::memory_order_acquire))
+    // Covers a later NGX initialization of this process. Not from D3D11: the scene feed places the hook for its own
+    // NGX start there, and until then the NVIDIA app's preset stands.
+    if (original.api != CreateApi::eD3D11 && !gDrsHookReady.load(std::memory_order_acquire))
     {
         if (original.api != CreateApi::eD3D12) PrepareForVulkan();
         else if (ID3D12Device* device = CommandDevice(static_cast<ID3D12GraphicsCommandList*>(original.command)))
@@ -615,7 +620,7 @@ const NVSDK_NGX_Handle* Evaluate(size_t route, const CreateCall& create, Release
         tracked = gTracker.Tracked(route, game, &kind);
         if (tracked)
         {
-            dueCount = gTracker.DueRetired(now, due);
+            dueCount = gTracker.DueRetired(now, due, create.api == CreateApi::eD3D11);
             Publish();
         }
     }
@@ -724,7 +729,11 @@ int32_t FilterDrsRead(uint32_t id, int32_t result, dlssg_preset::Setting* settin
     // A structurally supported runtime route preserves the NVIDIA app answer.
     // Its selector will ignore that cached value only during our own Creates,
     // so Game/driver works again immediately, including selected-at-start runs.
-    const bool suppressed = !runtimeOverride && SuppressDrsRead(id, result, selection, answer);
+    // V1.8.1: only where the hook went in for an API whose Creates carry our hint (PrepareForDevice, PrepareForVulkan).
+    // The scene feed also places it for a DirectX 11 game's NGX start (seat_dlssg.h PrepareModelOverride) without saying
+    // so here: the driver's preset stands there.
+    const bool suppressed = gDrsHookReady.load(std::memory_order_acquire) && !runtimeOverride
+        && SuppressDrsRead(id, result, selection, answer);
     bool fixed = false;
     {
         std::lock_guard lock(gDrsMutex);

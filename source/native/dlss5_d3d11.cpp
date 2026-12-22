@@ -660,7 +660,7 @@ void UntrackedCreate() noexcept {
 NVSDK_NGX_Result Evaluate(const Api& api,ID3D11DeviceContext* context,const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* params,PFN_NVSDK_NGX_ProgressCallback callback) noexcept {
     if(!api.evaluate)return NVSDK_NGX_Result_FAIL_NotInitialized;
-    const auto original=[&]() noexcept {return api.evaluate(context,handle,params,callback);};
+    const auto original=[&]() noexcept {return api.evaluate(context,api.target?api.target:handle,params,callback);};
     if(!context || !handle || !params)return original();
     if(!dlss5::Owns(kD3D11Route,handle)){
         // Its Create was not seen through the route, and DLSS 5 does not guess its keys.

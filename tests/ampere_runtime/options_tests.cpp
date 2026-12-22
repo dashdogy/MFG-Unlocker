@@ -1,6 +1,10 @@
 #include "ampere_policy.h"
+#include "fg_lifetime_tracker.h"
+#include "host_fg_features.h"
 #include <algorithm>
+#include <atomic>
 #include <iostream>
+#include <thread>
 unsigned checks = 0, failures = 0;
 void Check(bool ok, const char* text)
 { ++checks; failures += !ok; std::cout << (ok ? "PASS " : "FAIL ") << text << '\n'; }
@@ -222,6 +226,87 @@ int main()
                     && ReportedGeneratedFrames(false, reported, advertised) == std::min(reported, advertised);
             }
     Check(reportedBounded, "only a replacement owner skips the offer; otherwise the old min(reported, offer) holds");
+
+    // nvngxcap.1 (RDR2, RTX 3060, OptiScaler with DLSS Enabler as its Nvngx replacement): OptiScaler asked for up to
+    // 5x and Streamline got 2x every time, because only our own provider reports an offer.
+    using ampere_policy::AnotherGeneratorOwnsFrameGeneration;
+    using ampere_policy::DecideOwner;
+    using ampere_policy::ReplacementGeneratedFrames;
+    using Owner = ampere_policy::FrameGenerationOwner;
+    Check(AnotherGeneratorOwnsFrameGeneration(true, 0, 0, true), "OptiScaler's feature is live and NVIDIA made none");
+    Check(!AnotherGeneratorOwnsFrameGeneration(false, 0, 0, true), "no live feature: the hold stays until a Create");
+    Check(!AnotherGeneratorOwnsFrameGeneration(true, 0, 1, true) && !AnotherGeneratorOwnsFrameGeneration(true, 1, 0, true),
+        "a live NVIDIA feature, or one being created, keeps the certified ring");
+    Check(!AnotherGeneratorOwnsFrameGeneration(true, 0, 0, false), "an inexact NVIDIA tracker proves nothing");
+    Check(DecideOwner(false, false) == Owner::eNvidia && DecideOwner(false, true) == Owner::eOtherGenerator
+        && DecideOwner(true, false) == Owner::eOwnProvider && DecideOwner(true, true) == Owner::eOwnProvider,
+        "our own provider's offer comes first");
+    Check(ReplacementGeneratedFrames(Owner::eOwnProvider, 5, 1) == 5, "our provider keeps its own maximum");
+    Check(ReplacementGeneratedFrames(Owner::eOtherGenerator, 5, 3) == 3
+        && ReplacementGeneratedFrames(Owner::eOtherGenerator, 5, 0) == 1,
+        "another generator is bounded by what Streamline reported, and by 2x before that");
+    {
+        const auto safe = [](Owner owner, uint32_t reported) {
+            return SafeMaximumMultiplier(owner != Owner::eNvidia, ReplacementGeneratedFrames(owner, 5, reported),
+                true, 5, 0); };
+        const auto held = DecideOptions(true, 2, false, Mode::eOn, 4, safe(Owner::eNvidia, 5), false);
+        const auto freed = DecideOptions(true, 2, false, Mode::eOn, 4, safe(Owner::eOtherGenerator, 5), false);
+        Check(held.generatedFrames == 1, "control: RDR2's 5x request is the 2x of the 16 Dec log");
+        Check(freed.generatedFrames == 4 && !OptionsApply(true, true, false), "RDR2: the 5x request stays 5x");
+        const auto fixed = DecideOptions(false, 6, false, Mode::eOn, 1, safe(Owner::eOtherGenerator, 1), false);
+        Check(fixed.generatedFrames == 1, "a fixed 6x in our menu stays 2x where Streamline reports one frame");
+    }
+    {
+        fg_lifetime::Tracker<> nvidia;
+        host_fg_features::LiveSet<2> host;
+        const auto other = [&] { return host_fg_features::AnotherGeneratorLive(host, nvidia); };
+        Check(!other(), "nothing was created");
+        host.Add(0);
+        Check(!other(), "a failed Create has no handle");
+        host.Add(0x10);
+        host.Add(0x10);
+        Check(other() && host.Read().live == 1, "DLSS Enabler's feature, once though two exports saw it");
+        nvidia.BeginCreate();
+        Check(!other(), "OptiScaler moves the feature to NVIDIA's DLSS-G: the ring governs from its Create on");
+        nvidia.Created(0, 0x100);
+        nvidia.EndCreate();
+        Check(!other(), "NVIDIA's feature is live");
+        nvidia.Released(0, 0x100);
+        Check(other(), "moved back to the replacement");
+        Check(host.Remove(0x10) && !other(), "Off releases it");
+        Check(!host.Remove(0x10) && !host.Remove(0), "a handle that is not held is not put back");
+        host.Add(0x10); host.Add(0x20); host.Add(0x30);
+        Check(host.Read().live == 2 && !host.Remove(0x30), "a full set leaves a handle out");
+        nvidia.ObserveProviderCreate();
+        Check(!other(), "an NVIDIA Create outside the tracked runtime keeps the hold for the process");
+    }
+    {
+        // NVIDIA's DLSS-G through OptiScaler, switched On and Off while another thread asks.
+        fg_lifetime::Tracker<> nvidia;
+        host_fg_features::LiveSet<> host;
+        std::atomic<bool> stop{false};
+        std::atomic<unsigned> asked{0}, wrong{0};
+        std::thread asking([&] {
+            while (!stop.load())
+            {
+                wrong += host_fg_features::AnotherGeneratorLive(host, nvidia);
+                ++asked;
+            }
+        });
+        while (!asked.load()) std::this_thread::yield();
+        for (unsigned i = 0; i < 200000; ++i)
+        {
+            nvidia.BeginCreate();
+            nvidia.Created(0, 0x100);
+            nvidia.EndCreate();
+            host.Add(0x10);
+            host.Remove(0x10);
+            nvidia.Released(0, 0x100);
+        }
+        stop = true;
+        asking.join();
+        Check(wrong == 0, "NVIDIA's own feature never looks like another generator's, On, Off or in between");
+    }
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }
