@@ -70,6 +70,32 @@ Some games remove their DLSS Frame Generation option on RTX 30 and RTX 20
 cards. Tick **Game FG option: Unlock** in the menu; see
 [Game FG option (RTX 30 and RTX 20)](menu.md#game-fg-option-rtx-30-and-rtx-20).
 
+DLSS Frame Generation also needs **Hardware-accelerated GPU scheduling** on in
+Windows (**Settings** > **System** > **Display** > **Graphics** > **Advanced
+graphics settings**). Restart the PC after turning it on.
+
+## Frame generation stays off on RTX 30 or RTX 20 with an older Streamline
+
+On RTX 30 and RTX 20, MFG Unlocker has to recognise the game's Streamline
+`sl.dlss_g.dll`. Some games ship one it doesn't, such as Black Myth: Wukong
+(Streamline 2.7.4). The log then says `Ampere MFG wrapper allocation layout
+unrecognized`, the menu's Ampere diagnostics show failures 170 and 174, and
+frame generation stays off.
+
+Players reported in
+[#140](https://github.com/dashdogy/MFG-Unlocker/issues/140) that this
+workaround brings it back. It is not a fix for every game:
+
+1. Close the game and back up the folder that holds its `sl.*.dll` files.
+2. From NVIDIA's [Streamline 2.12.0](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.12.0)
+   download, copy `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`,
+   `sl.pcl.dll` and `sl.reflex.dll` from `bin\x64` (not `bin\x64\development`)
+   over the game's copies. Replace all five: `sl.dlss_g.dll` alone left the
+   game at 2x with its Frame Generation option greyed out.
+3. Leave the game's `nvngx_dlssg.dll` as it is.
+
+A game update or a file check in the launcher puts the original files back.
+
 ## RTX 30 pacing
 
 RTX 30 DLSS Frame Generation uses the driver's flip metering by default. To go
