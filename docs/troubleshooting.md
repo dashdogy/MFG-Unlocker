@@ -45,11 +45,12 @@ every game.
 ## RTX 40 stays at 2x
 
 Some games ship a DLSS Frame Generation file older than 310.7, such as
-S.T.A.L.K.E.R. 2 (310.4) and Wuthering Waves (310.6). On RTX 40 that version
-can't generate more than one frame safely: above 2x the picture would freeze.
-MFG Unlocker therefore holds these games at 2x, and from V1.8.0 the menu says
-**The active DLSS-G provider lacks verified multi-frame support**. The log names
-the file:
+Assassin's Creed IV Black Flag Resynced and Wuthering Waves (310.6), or
+S.T.A.L.K.E.R. 2 (310.4). On RTX 40 that version can't generate more than one
+frame safely: above 2x the picture would freeze. MFG Unlocker therefore holds
+these games at 2x, and from V1.8.0 the menu says **The active DLSS-G provider
+lacks verified multi-frame support**; earlier versions said **Waiting for an
+active DLSS-G pipeline**. The log names the file:
 `RTX 40: this DLSS-G provider has no multi-frame count/index check to restore
 (DLSS-G before 310.7); frame generation is held at 2X with it`.
 
