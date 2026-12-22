@@ -42,6 +42,28 @@ For frozen presentation, some users reported that **Preset B** helped in
 restart after changing presets. This is a reported workaround, not a fix for
 every game.
 
+## RTX 40 stays at 2x
+
+Some games ship a DLSS Frame Generation file older than 310.7, such as
+S.T.A.L.K.E.R. 2 (310.4) and Wuthering Waves (310.6). On RTX 40 that version
+can't generate more than one frame safely: above 2x the picture would freeze.
+MFG Unlocker therefore holds these games at 2x, and from V1.8.0 the menu says
+**The active DLSS-G provider lacks verified multi-frame support**. The log names
+the file:
+`RTX 40: this DLSS-G provider has no multi-frame count/index check to restore
+(DLSS-G before 310.7); frame generation is held at 2X with it`.
+
+Restarting the game doesn't change this. To go past 2x, the game needs a newer
+DLSS Frame Generation:
+
+- In the NVIDIA app, under **Graphics** > **Program Settings**, pick the game
+  and set its **DLSS Override** model presets, Frame Generation included, to
+  **Latest**. The driver then uses its own, newer DLSS Frame Generation, and
+  the log says `frame generation above 2X is allowed again`. A driver update
+  can reset this setting, so check it again after updating.
+- Or replace the game's `nvngx_dlssg.dll` with version 310.7 or newer. Some
+  launchers put the original file back when they check the game's files.
+
 ## The game hides Frame Generation on RTX 30 or RTX 20
 
 Some games remove their DLSS Frame Generation option on RTX 30 and RTX 20
