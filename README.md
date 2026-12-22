@@ -53,9 +53,12 @@ a bunch of bugfixes for V1.8.0:
 - **[Vulkan games](docs/scene-feed.md#vulkan-games)** without DLSS Frame
   Generation get it too, up to 6x, or XeMFG. The mod reads the game's own DLSS,
   FSR or XeSS, or finds the depth and motion itself.
-- **Fallout 4** runs with DLSS upscaling and frame generation. The game itself is
-  held at 60 FPS, so its physics keep their speed.
-- **Elden Ring:** the DLSS quality now sets the resolution the game renders at.
+- **2D games** such as Vampire Survivors get frame generation, made from the
+  picture alone.
+- **Creation Engine games** run with DLSS upscaling and frame generation. The game
+  itself is held at 60 FPS, so its physics keep their speed.
+- **Newer FromSoftware games, such as Elden Ring:** the DLSS quality now sets the
+  resolution the game renders at.
 - **Unreal Engine games on DirectX 12:** DLSS takes the place of the game's TAA or
   TSR, and the DLSS quality sets the render scale.
 - **Unity games** on the Universal Render Pipeline upscale with DLSS without
