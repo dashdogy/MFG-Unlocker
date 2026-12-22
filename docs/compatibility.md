@@ -64,6 +64,12 @@ Games marked \* never had DLSS and run through the
 [scene feed](scene-feed.md#setting-it-up). It isn't limited to these games: try
 it in any 64-bit DirectX 11 or DirectX 12 game.
 
+Games marked † also need [REFramework](https://github.com/praydog/REFramework-nightly/releases),
+or they usually crash at launch with MFG Unlocker installed. Use the latest
+nightly, put its `dinput8.dll` beside the game's executable, and give MFG
+Unlocker the name in the table. Resident Evil Requiem can run without it, but
+install it there too if you have problems.
+
 | Game | Use | Also loaded | Don't use |
 |---|---|---|---|
 | Ace Combat 8 | `version.dll` | | |
@@ -76,7 +82,7 @@ it in any 64-bit DirectX 11 or DirectX 12 game.
 | Crimson Desert | `d3d12.dll` | | `version.dll`, `dinput8.dll` (not loaded); `winmm.dll` (game's mod loader) |
 | Cyberpunk 2077 | `xinput9_1_0.dll` | `dxgi.dll`, `d3d12.dll` | `version.dll` (CET), `winmm.dll` (RED4ext), `dinput8.dll` (not loaded) |
 | DOOM: The Dark Ages (Vulkan) | `winmm.dll` | | |
-| Dragon's Dogma 2 | `winmm.dll` | | |
+| Dragon's Dogma 2 † | `winmm.dll` | | `dinput8.dll` (REFramework) |
 | Dying Light 2 | `winmm.dll` | `version.dll` | |
 | Dying Light: The Beast | `winmm.dll` | | |
 | Elden Ring \* (offline, Easy Anti-Cheat not running) | `dinput8.dll` | | |
@@ -90,11 +96,11 @@ it in any 64-bit DirectX 11 or DirectX 12 game.
 | Marvel's Spider-Man 2 | `version.dll` | | |
 | Microsoft Flight Simulator 2020 | `version.dll` (Steam), `dinput8.dll` (Store) | | |
 | Microsoft Flight Simulator 2024 | `version.dll` | `dinput8.dll`, `d3d12.dll` | |
-| Monster Hunter Wilds | `version.dll` | `winmm.dll` | `dinput8.dll` (REFramework) |
+| Monster Hunter Wilds † | `version.dll` | `winmm.dll` | `dinput8.dll` (REFramework) |
 | Onimusha: Way of the Sword | `winmm.dll` | | `version.dll` (crash) |
 | Phantom Blade Zero | `version.dll` | `dxgi.dll` | `winmm.dll` (the game's own) |
 | Planet Zoo 2 | `winmm.dll` | | `dxgi.dll` (breaks HDR) |
-| Pragmata | `version.dll` | | |
+| Pragmata † | `version.dll` | | `dinput8.dll` (REFramework) |
 | Resident Evil Requiem | `version.dll` | `dxgi.dll` | `dinput8.dll` (REFramework) |
 | S.T.A.L.K.E.R. 2 | `version.dll` | `d3d12.dll` | `dxgi.dll` (not loaded) |
 | Sekiro: Shadows Die Twice \* | `dinput8.dll` | | |
