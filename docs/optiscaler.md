@@ -42,15 +42,34 @@ runs without generated frames and shows no error.
 1. Rename `MFGUnlocker.dll` to `MFGUnlocker.asi` and place it in OptiScaler's
    plugins folder (`OptiScaler\plugins` beside OptiScaler).
 2. In `OptiScaler.ini`, set `LoadAsiPlugins = true` under `[Plugins]`.
-3. Choose the frame generation output under `[FrameGen]`: `FGOutput = DLSSG`
-   for DLSS MFG, then pick the multiplier with **Override DLSSG Ratio** in
-   OptiScaler's menu, or `FGOutput = XeFG` for
-   [XeMFG](xemfg.md#xemfg-with-optiscaler). For XeMFG through OptiScaler's
-   DLSS Frame Generation, see
-   [XeMFG as OptiScaler's DLSS Frame Generation](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation).
+3. Choose the frame generation under `[FrameGen]`, then restart the game:
+   - **DLSS MFG:** `FGOutput = DLSSG` and `FGNvngxReplacement = None`. Pick the
+     multiplier with **Override DLSSG Ratio** in OptiScaler's menu.
+   - **[XeMFG](xemfg.md#xemfg-with-optiscaler):** `FGOutput = XeFG`.
+   - **[XeMFG as OptiScaler's DLSS Frame Generation](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation):**
+     `FGOutput = DLSSG` and `FGNvngxReplacement = MFGUnlocker`.
 
 Do not also install MFG Unlocker under a proxy filename. On RTX 30 the DLSS MFG
 route is experimental; if it does not start, use XeMFG.
+
+### Which generator makes the frames
+
+`FGOutput = DLSSG` only sets how the frames are shown. `FGNvngxReplacement`
+decides what makes them, and OptiScaler's menu lists the same choices under
+**FG Nvngx Replacement**:
+
+| `FGNvngxReplacement` | In the menu | Generator |
+|---|---|---|
+| `None` | None (Real DLSSG) | NVIDIA's DLSS MFG |
+| `MFGUnlocker` | MFGUnlocker | XeMFG |
+| `Arturs` | Enabler | FSR, by DLSS Enabler |
+| `Nukems` | Nukem's | FSR 3 |
+| `FFX` | FSR 3/4 FG | FSR 3 or 4 |
+
+Left at `auto`, OptiScaler uses an FSR replacement whenever it finds one, so set
+`None` for DLSS MFG. The menu describes that choice as for RTX 40 and above;
+with MFG Unlocker it is also the one for RTX 30 and RTX 20. If it is greyed out,
+set it in `OptiScaler.ini` and restart.
 
 ## When upscaling or the provider is missing
 
@@ -58,6 +77,11 @@ Some Vulkan games look for `NVSDK_NGX_VULKAN_RequiredExtensions` before
 starting NGX. If upscaling is missing at launch, check that the NGX proxy the
 game loaded exports this name. Our V1.7.2 OptiScaler build lacks it and our
 V1.8.0 build has it.
+
+If frames are generated but not by DLSS MFG, check
+[which generator is selected](#which-generator-makes-the-frames).
+`OptiScaler.log` names it in the line `Nvngx FG provider ... loaded`; with
+`None` there is no such line.
 
 If the provider is listed but frame generation stays off, check the OptiScaler
 log from startup. A game and OptiScaler can each load a different
