@@ -268,8 +268,25 @@ struct BindingView
     bool copyOnly = false;
 };
 
+// How far FSR 2's own passes have come on a list this frame (OnBuiltUpscaler).
+struct BuiltUpscaler
+{
+    uint32_t stage = 0;                // 0 none, 1 its picture is known, 2 its depth and vectors, 3 its accumulated image
+    uint64_t frame = 0;
+    ID3D12Resource* color = nullptr;   // identities, valid while the list records
+    ID3D12Resource* depth = nullptr;
+    ID3D12Resource* motion = nullptr;
+    ID3D12Resource* accumulated = nullptr;
+    uint32_t width = 0, height = 0, outWidth = 0, outHeight = 0;
+    bool lost = false;                 // the memory behind one of them was given away
+    live_policy::Fsr2Constants numbers;
+    float values[48]{};                // the constants as read, for the log
+    uint32_t floats = 0;
+};
+
 struct ListState
 {
+    BuiltUpscaler built;
     uint64_t epoch = 0;                // the attachment its Reset happened in
     Phase phase = Phase::eIdle;
     bool overflowed = false;           // more happened on it than is kept: it counts as a list that was not seen
@@ -819,7 +836,7 @@ void UnpackJitter(uint64_t jitter, float& x, float& y) noexcept
 
 void LogLine(const wchar_t* format, ...) noexcept
 {
-    wchar_t text[512];
+    wchar_t text[1600];
     constexpr size_t prefix = std::size(kLogPrefix) - 1;
     std::memcpy(text, kLogPrefix, sizeof(kLogPrefix));
     va_list arguments;
@@ -1735,6 +1752,7 @@ void Open(ListState& state, bool recorded, bool direct, ID3D12PipelineState* pip
     state.direct = direct;
     ForgetBindings(state, pipeline);
     state.states.clear();
+    state.built = {};
     state.epoch = gEpoch.load(std::memory_order_acquire);
     state.phase = recorded ? Phase::eOpen : Phase::eIdle;
 }
@@ -2668,6 +2686,12 @@ try
                 Push(*state, EventKind::eGone, place.Known() ? uint32_t(state->aliases.size()) : 0u, 0);
             }
             if (after && Interesting(after)) Push(*state, EventKind::eGone, 0, Subject(after));
+            if (BuiltUpscaler& built = state->built; built.stage && after)
+            {
+                const order::Placement taken = PlacementOf(after);
+                for (ID3D12Resource* const held : {built.color, built.depth, built.motion})
+                    if (held && held != after && !order::Apart(PlacementOf(held), taken)) built.lost = true;
+            }
             // V1.8.1: a texture goes out unnamed when only the one coming in is. The game cannot read it again before a
             // barrier brings it back in, so what it does read keeps its state and its place in the trace.
             if (!before && !after) { state->states.clear(); state->trace.Invalidate("aliasing"); }
@@ -4308,6 +4332,229 @@ bool TakePass(List* list, ListState& state, const Pass& pass, const live_policy:
     return leftOut || ran;
 }
 
+// ---------------------------------------------------------------- FSR 2 built into the engine
+// The order of its passes on one list, whichever of FSR 2's versions it was made from:
+//   the luminance pyramid reads the scene's picture alone and writes a 1x1 exposure among its mips;
+//   the first pass after it that reads the vectors (two channels) and the depth (one) at the picture's size;
+//   the accumulation reads that size and an image of the screen's size, and writes one of the screen's size;
+//   the sharpening reads the accumulated image and writes another of that size, in groups of 16x16 pixels.
+// Anything out of place ends the chain, and the game's own passes run as they were made.
+std::atomic<game_inputs::CallHandler> gUpscalerHandler{nullptr};
+std::atomic<uint64_t> gBuiltFrame{0};               // the last frame whose chain went to the handler
+std::mutex gBuiltMutex;
+const char* gBuiltWhy = "";
+uint32_t gBuiltLogs = 0;
+
+void NoteBuilt(const char* why, const BuiltUpscaler& chain, const float* values = nullptr, uint32_t floats = 0) noexcept
+{
+    {
+        std::lock_guard lock(gBuiltMutex);
+        if (!std::strcmp(why, gBuiltWhy) || gBuiltLogs >= 24) return;
+        gBuiltWhy = why;
+        ++gBuiltLogs;
+    }
+    LogLine(L"game upscaler: FSR 2 in the engine, %ux%u -> %ux%u: %hs", chain.width, chain.height, chain.outWidth, chain.outHeight, why);
+    if (!values) return;
+    char line[1200]{};
+    size_t used = 0;
+    for (uint32_t index = 0; index < floats && index < 48 && used + 32 < sizeof(line); ++index) {
+        uint32_t whole = 0;
+        std::memcpy(&whole, values + index, sizeof(whole));
+        const int wrote = whole < 65536 ? std::snprintf(line + used, sizeof(line) - used, " %u", whole)
+            : std::snprintf(line + used, sizeof(line) - used, " %.6g", double(values[index]));
+        if (wrote > 0) used += size_t(wrote);
+    }
+    LogLine(L"game upscaler: its constants (%u floats):%hs", floats, line);
+}
+
+const char* BuiltRefusal(const ListState& state, const Pass& pass) noexcept
+{
+    if (state.overflowed) return "its list holds more than is followed";
+    if (state.inPass || state.predicated) return "a render pass or a predicate is open on its list";
+    if (pass.writeSimultaneous[0]) return "its output allows simultaneous access";
+    if (!gTaaHooked.load(std::memory_order_acquire)) return "the hooks that put the list's bindings back are not placed";
+    if (!state.pipelineKnown || !state.pipeline || !state.heapCount || state.bundled) return "the list's pipeline or heaps are not known";
+    if (!state.compute.signature || !state.compute.layout || (state.graphics.signature && !state.graphics.layout))
+        return "a root signature on the list is not known";
+    if (state.enhancedBarriers) return "its list uses enhanced barriers";
+    return nullptr;
+}
+
+// True: DLSS's image is in the pass's output, and the pass is not recorded.
+bool OnBuiltUpscaler(List* list, ListState& state, const Pass& pass, const PickShape& depth, uint32_t groupsX, uint32_t groupsY, uint64_t now) noexcept
+{
+    const game_inputs::CallHandler handler = gUpscalerHandler.load(std::memory_order_acquire);
+    BuiltUpscaler& chain = state.built;
+    if (!handler || !pass.compute) return false;
+    if (chain.stage && chain.frame != now) chain = {};
+    // One of the textures DLSS would read is written again: it no longer holds what the chain read.
+    if (chain.stage) for (uint32_t index = 0; index < pass.writeCount; ++index)
+        if (pass.writeResources[index] == chain.color || (chain.stage > 1 && (pass.writeResources[index] == chain.depth
+            || pass.writeResources[index] == chain.motion))) { chain = {}; break; }
+
+    // The pyramid. A game's own exposure pass looks the same, so the last one before the inputs counts.
+    if (chain.stage < 2)
+    {
+        bool one = false;
+        int picture = -1;
+        uint32_t pictures = 0;
+        for (uint32_t index = 0; index < pass.writeCount; ++index) one = one || (pass.writes[index].width == 1 && pass.writes[index].height == 1);
+        for (uint32_t index = 0; one && index < pass.readCount; ++index)
+            if (pass.readWhole[index] && live_policy::PictureFormat(pass.readViews[index]) && pass.reads[index].width >= 320
+                && pass.reads[index].height >= 180 && !pass.readSimultaneous[index]) { picture = int(index); ++pictures; }
+        if (pictures == 1)
+        {
+            chain = {};
+            chain.stage = 1;
+            chain.frame = now;
+            chain.color = pass.readResources[picture];
+            chain.width = pass.reads[picture].width;
+            chain.height = pass.reads[picture].height;
+            return false;
+        }
+    }
+    if (chain.stage == 1)
+    {
+        int motion = -1, deep = -1;
+        uint32_t motions = 0, depths = 0;
+        for (uint32_t index = 0; index < pass.readCount; ++index)
+        {
+            if (!pass.readWhole[index] || pass.readSimultaneous[index] || pass.reads[index].width != chain.width
+                || pass.reads[index].height != chain.height || pass.readResources[index] == chain.color) continue;
+            const DXGI_FORMAT view = pass.readViews[index];
+            if (view == DXGI_FORMAT_R16G16_FLOAT || view == DXGI_FORMAT_R32G32_FLOAT || view == DXGI_FORMAT_R16G16_SNORM) { motion = int(index); ++motions; }
+            else if (view == DXGI_FORMAT_R32_FLOAT || view == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS || view == DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+                || view == DXGI_FORMAT_R16_UNORM) { deep = int(index); ++depths; }
+        }
+        if (motions != 1 || depths != 1) return false;
+        chain.stage = 2;
+        chain.motion = pass.readResources[motion];
+        chain.depth = pass.readResources[deep];
+        return false;
+    }
+    if (chain.stage == 2)
+    {
+        if (pass.readCount < 4) return false;
+        for (uint32_t index = 0; index < pass.writeCount; ++index)
+        {
+            const live_policy::EffectWrite& write = pass.writes[index];
+            const float x = float(write.width) / float(chain.width), y = float(write.height) / float(chain.height);
+            if (x < 1.1f || x > 3.2f || std::fabs(x - y) > 0.03f * x || !live_policy::PictureFormat(pass.writeViews[index])
+                || !live_policy::CoversImage(groupsX, groupsY, write.width, write.height, pass.threads)) continue;
+            bool history = false, scene = false;
+            for (uint32_t at = 0; at < pass.readCount; ++at)
+            {
+                history = history || (pass.reads[at].width == write.width && pass.reads[at].height == write.height);
+                scene = scene || (pass.reads[at].width == chain.width && pass.reads[at].height == chain.height);
+            }
+            if (!history || !scene) continue;
+            chain.stage = 3;
+            chain.accumulated = pass.writeResources[index];
+            chain.outWidth = write.width;
+            chain.outHeight = write.height;
+            return false;
+        }
+        return false;
+    }
+    if (chain.stage != 3) return false;
+    bool reads = false;
+    for (uint32_t index = 0; index < pass.readCount; ++index) reads = reads || pass.readResources[index] == chain.accumulated;
+    if (!reads) return false;
+    const BuiltUpscaler made = chain;
+    chain = {};
+    if (pass.writeCount != 1 || pass.unknownWrites || pass.writes[0].width != made.outWidth || pass.writes[0].height != made.outHeight
+        || !pass.writeWhole[0] || pass.writeResources[0] == made.accumulated || groupsX != (made.outWidth + 15) / 16
+        || groupsY != (made.outHeight + 15) / 16)
+    {
+        NoteBuilt("the pass after its accumulation is not its sharpening (sharpening switched off?)", made);
+        return false;
+    }
+    if (const char* const why = BuiltRefusal(state, pass)) { NoteBuilt(why, made); return false; }
+    if (made.lost) { NoteBuilt("the memory of its picture, depth or vectors was given to another texture", made); return false; }
+    // Its numbers, from whichever of the pass's constant buffers is FSR's; the sharpening has it bound beside its own.
+    live_policy::Fsr2Constants numbers;
+    float values[1024]{};
+    uint32_t floats = 0;
+    for (uint32_t index = 0; index < pass.sourceCount && !numbers.found; ++index)
+    {
+        const ConstantSource& source = pass.sources[index];
+        if (source.kind == 1)
+        {
+            floats = source.count;
+            std::memcpy(values, source.values, sizeof(uint32_t) * source.count);
+        }
+        else floats = ReadSource(source, values);
+        numbers = live_policy::ReadFsr2(values, floats, made.width, made.height, made.outWidth, made.outHeight);
+    }
+    if (!numbers.found) numbers = made.numbers;
+    if (!numbers.found)
+    {
+        NoteBuilt(made.floats ? "its constants are not laid out as FSR 2's" : "its constants could not be read", made, made.values, made.floats);
+        return false;
+    }
+    game_inputs::Call call;
+    call.runtime = game_inputs::Runtime::eFsr2;
+    call.list = list;
+    // A texture with no barrier since it was read in compute is still in a state compute can read.
+    const auto image = [&](ID3D12Resource* resource, uint32_t width, uint32_t height, game_inputs::Image12& out) {
+        const auto found = state.states.find(resource);
+        out.resource = resource;
+        out.state = found == state.states.end() ? uint32_t(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) : found->second;
+        out.width = width;
+        out.height = height;
+    };
+    image(made.color, numbers.renderWidth, numbers.renderHeight, call.color);
+    image(made.depth, numbers.renderWidth, numbers.renderHeight, call.depth);
+    image(made.motion, numbers.renderWidth, numbers.renderHeight, call.motion);
+    image(pass.writeResources[0], made.outWidth, made.outHeight, call.output);
+    call.output.state = uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    call.jitterX = numbers.jitterX;
+    call.jitterY = numbers.jitterY;
+    call.motionScaleX = numbers.scaleX * float(numbers.renderWidth);
+    call.motionScaleY = numbers.scaleY * float(numbers.renderHeight);
+    call.flagsKnown = depth.reversedKnown;
+    call.inverted = depth.reversed;
+    const uint64_t before = gBuiltFrame.exchange(now, std::memory_order_acq_rel);
+    call.reset = before + 1 != now;
+    game_inputs::Answer answer = game_inputs::Answer::eNotTaken;
+    {
+        InsideScope inside;
+        answer = handler(call);
+        RestoreBindings(list, state);
+    }
+    const char* const said = answer == game_inputs::Answer::eReplaced ? "DLSS takes its place"
+        : answer == game_inputs::Answer::eTaken ? "its inputs feed the generator, and its own picture stays" : "the feed did not take it";
+    NoteBuilt(said, made, made.values, made.floats);
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true))
+        LogLine(L"game upscaler: read as FSR 2 layout %u: render %ux%u, jitter (%.4f, %.4f) px, vector scale (%.6f, %.6f), reversed=%d/%d, "
+            L"states colour 0x%X depth 0x%X vectors 0x%X", numbers.layout, numbers.renderWidth, numbers.renderHeight, double(numbers.jitterX),
+            double(numbers.jitterY), double(numbers.scaleX), double(numbers.scaleY), int(call.flagsKnown), int(call.inverted), call.color.state,
+            call.depth.state, call.motion.state);
+    return answer == game_inputs::Answer::eReplaced;
+}
+
+// Every pass of the chain binds FSR's constants: read at whichever holds them, for the last one, which may not.
+void ReadBuiltConstants(ListState& state, const Pass& pass) noexcept
+{
+    BuiltUpscaler& chain = state.built;
+    if (chain.stage != 3 || chain.numbers.found) return;
+    for (uint32_t index = 0; index < pass.sourceCount && !chain.numbers.found; ++index)
+    {
+        const ConstantSource& source = pass.sources[index];
+        float values[1024]{};
+        uint32_t floats = source.kind == 1 ? source.count : ReadSource(source, values);
+        if (source.kind == 1) std::memcpy(values, source.values, sizeof(uint32_t) * source.count);
+        if (!floats) continue;
+        chain.numbers = live_policy::ReadFsr2(values, floats, chain.width, chain.height, chain.outWidth, chain.outHeight);
+        if (chain.numbers.found || floats > chain.floats)
+        {
+            chain.floats = (std::min)(floats, uint32_t(std::size(chain.values)));
+            std::memcpy(chain.values, values, sizeof(float) * chain.floats);
+        }
+    }
+}
+
 // A pass about to be recorded while the feed watches: what it reads and writes, judged as the DirectX 11 observer
 // judges its own (live_policy::JudgeComputeEffect for a dispatch, JudgeEffect for a full-screen draw), and taken or
 // left out where it is the frame's anti-aliasing. `groupsX`, `groupsY`: a dispatch's thread groups (0, 0: a draw).
@@ -4347,6 +4594,12 @@ try
         tracedOutputs = gTracedOutputs;
         displayedSlot = gDisplayedSlot;
     }
+    if (compute && recorder.c == 1 && OnBuiltUpscaler(list, *state, pass, depth, groupsX, groupsY, now))
+    {
+        for (uint32_t index = 0; index < pass.writeCount; ++index) NoteWritten(pass.writes[index].id, 0);
+        return true;
+    }
+    if (compute) ReadBuiltConstants(*state, pass);
     int depthRead = -1, motionRead = -1;
     bool touches = false;
     if (velocity.resource && pass.writeCount)
@@ -7098,6 +7351,11 @@ try
 }
 catch (...) {}
 
+void SetUpscalerHandler(game_inputs::CallHandler handler) noexcept
+{
+    gUpscalerHandler.store(handler, std::memory_order_release);
+}
+
 void SetTaaHandler(TaaHandler handler) noexcept
 {
     gTaaHandler.store(handler, std::memory_order_release);
@@ -7422,6 +7680,7 @@ try
     gPassesTouching.store(0, std::memory_order_relaxed);
     gPassesUnknownRoot.store(0, std::memory_order_relaxed);
     gTaaHandler.store(nullptr, std::memory_order_release);
+    gUpscalerHandler.store(nullptr, std::memory_order_release);
     if (gTaa)
     {
         std::lock_guard taaLock(gTaaMutex);

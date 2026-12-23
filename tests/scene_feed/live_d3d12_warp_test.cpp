@@ -2157,6 +2157,348 @@ int RunTaa(bool checked)
     return 0;
 }
 
+// FSR 2 built into an engine as shaders of its own: its order of passes and its constants, small. One pass measures the
+// picture, the next makes its vectors from the scene's depth and vectors, the third builds the large image, and the last
+// one sharpens it into the output.
+const char kUpscalerShaders[] = R"(
+cbuffer cbFSR2 : register(b0)
+{
+    int2 renderSize; int2 maxRenderSize; int2 displaySize; int2 colourSize; int2 lumaSize; int lumaMip; int frameIndex;
+    float4 deviceToView; float2 jitter; float2 vectorScale; float2 downscale;
+};
+Texture2D<float> depth : register(t0);
+Texture2D<float2> vectors : register(t1);
+Texture2D<float4> colour : register(t2);
+Texture2D<float2> dilatedIn : register(t3);
+Texture2D<float4> accumulatedIn : register(t4);
+RWTexture2D<float2> dilated : register(u0);
+RWTexture2D<float4> accumulated : register(u1);
+RWTexture2D<float4> output : register(u2);
+RWTexture2D<float2> exposure : register(u3);
+[numthreads(64, 1, 1)] void MeasureCS(uint3 id : SV_DispatchThreadID) { if (!id.x) exposure[uint2(0, 0)] = colour[uint2(0, 0)].xx; }
+[numthreads(8, 8, 1)] void DilateCS(uint3 id : SV_DispatchThreadID) { dilated[id.xy] = vectors[id.xy] + depth[id.xy] * 1e-30; }
+[numthreads(8, 8, 1)] void AccumulateCS(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 at = id.xy * uint2(renderSize) / uint2(displaySize);
+    accumulated[id.xy] = colour[at] + (accumulatedIn[id.xy] + dilatedIn[at].x + depth[at]) * 1e-30;
+}
+[numthreads(16, 16, 1)] void SharpenCS(uint3 id : SV_DispatchThreadID) { output[id.xy] = accumulatedIn[id.xy]; }
+[numthreads(1, 1, 1)] void AfterCS(uint3 id : SV_DispatchThreadID) { dilated[id.xy] = jitter; }
+)";
+
+struct UpscalerHandled
+{
+    int calls = 0, resets = 0;
+    game_inputs::Call call{};
+    game_inputs::Answer answer = game_inputs::Answer::eReplaced;
+};
+UpscalerHandled gUpscalerHandled;
+
+game_inputs::Answer UpscalerHandler(const game_inputs::Call& call) noexcept
+{
+    ++gUpscalerHandled.calls;
+    gUpscalerHandled.resets += int(call.reset);
+    gUpscalerHandled.call = call;
+    if (gUpscalerHandled.answer != game_inputs::Answer::eReplaced) return gUpscalerHandled.answer;
+    // DLSS's stand-in, as TaaHandler: an image over the output, and other bindings left on the list.
+    D3D12_RESOURCE_BARRIER barrier = Transition(call.output.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    call.list->ResourceBarrier(1, &barrier);
+    call.list->CopyResource(call.output.resource, gTaaHandled.image);
+    barrier = Transition(call.output.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    call.list->ResourceBarrier(1, &barrier);
+    call.list->SetDescriptorHeaps(1, &gTaaHandled.otherHeap);
+    call.list->SetComputeRootSignature(gTaaHandled.otherRoot);
+    call.list->SetPipelineState(gTaaHandled.otherPipeline);
+    return gUpscalerHandled.answer;
+}
+
+int RunUpscaler(bool checked)
+{
+    static constexpr UINT kSceneWidth = kWidth, kSceneHeight = kHeight, kOutWidth = 960, kOutHeight = 540;
+    constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, kStored = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    live12::testing::Reset();
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))
+        || FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return Skip("FSR 2: no Direct3D 12 device on WARP");
+    ComPtr<ID3D12InfoQueue> infoQueue;
+    struct InfoQueueScope { ~InfoQueueScope() { gInfoQueue = nullptr; } } infoQueueScope;
+    if (checked && SUCCEEDED(device.As(&infoQueue)) && infoQueue)
+    {
+        D3D12_MESSAGE_SEVERITY quiet[] = {D3D12_MESSAGE_SEVERITY_WARNING, D3D12_MESSAGE_SEVERITY_INFO, D3D12_MESSAGE_SEVERITY_MESSAGE};
+        D3D12_INFO_QUEUE_FILTER filter{};
+        filter.DenyList.NumSeverities = UINT(std::size(quiet));
+        filter.DenyList.pSeverityList = quiet;
+        infoQueue->PushStorageFilter(&filter);
+        gInfoQueue = infoQueue.Get();
+    }
+    if (!live12::testing::Force(device.Get())) return Fail("FSR 2: the hooks");
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12CommandQueue> queue;
+    if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue)))) return Fail("FSR 2: queue");
+
+    const D3D12_DESCRIPTOR_RANGE ranges[2]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0, 0, 5}};
+    D3D12_ROOT_PARAMETER parameters[2]{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[0].DescriptorTable = {2, ranges};
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{}, emptyDesc{};
+    rootDesc.NumParameters = 2;
+    rootDesc.pParameters = parameters;
+    ComPtr<ID3D12RootSignature> root, otherRoot;
+    const auto rootSignature = [&](const D3D12_ROOT_SIGNATURE_DESC& desc, ComPtr<ID3D12RootSignature>& made) {
+        ComPtr<ID3DBlob> blob;
+        return SUCCEEDED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr))
+            && SUCCEEDED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&made)));
+    };
+    if (!rootSignature(rootDesc, root) || !rootSignature(emptyDesc, otherRoot)) return Fail("FSR 2: root signatures");
+    enum Step { eMeasure, eDilate, eAccumulate, eSharpen, eAfter, eSteps };
+    const char* const entries[eSteps] = {"MeasureCS", "DilateCS", "AccumulateCS", "SharpenCS", "AfterCS"};
+    ComPtr<ID3D12PipelineState> pipelines[eSteps];
+    for (int step = 0; step < eSteps; ++step)
+    {
+        ComPtr<ID3DBlob> code, errors;
+        if (FAILED(D3DCompile(kUpscalerShaders, sizeof(kUpscalerShaders) - 1, nullptr, nullptr, nullptr, entries[step], "cs_5_0", 0, 0, &code, &errors)))
+        {
+            std::printf("shader %s: %s\n", entries[step], errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+            return Fail("FSR 2: shaders");
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root.Get();
+        desc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipelines[step])))) return Fail("FSR 2: pipelines");
+    }
+
+    const auto texture = [&](DXGI_FORMAT format, UINT width, UINT height, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& made) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = width;
+        desc.Height = height;
+        desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = flags;
+        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&made)));
+    };
+    constexpr DXGI_FORMAT kPicture = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    constexpr D3D12_RESOURCE_FLAGS kUav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kTarget = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ComPtr<ID3D12Resource> colour, vectors, depth, dilated, accumulated[2], output, exposure, image;
+    if (!texture(kPicture, kSceneWidth, kSceneHeight, kTarget, D3D12_RESOURCE_STATE_RENDER_TARGET, colour)
+        || !texture(DXGI_FORMAT_R16G16_FLOAT, kSceneWidth, kSceneHeight, kTarget, D3D12_RESOURCE_STATE_RENDER_TARGET, vectors)
+        || !texture(DXGI_FORMAT_R32_TYPELESS, kSceneWidth, kSceneHeight, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, depth)
+        || !texture(DXGI_FORMAT_R16G16_FLOAT, kSceneWidth, kSceneHeight, kUav, kRead, dilated)
+        || !texture(kPicture, kOutWidth, kOutHeight, kUav, kRead, accumulated[0]) || !texture(kPicture, kOutWidth, kOutHeight, kUav, kRead, accumulated[1])
+        || !texture(kPicture, kOutWidth, kOutHeight, kUav, kRead, output) || !texture(DXGI_FORMAT_R32G32_FLOAT, 1, 1, kUav, kRead, exposure)
+        || !texture(kPicture, kOutWidth, kOutHeight, kTarget, D3D12_RESOURCE_STATE_RENDER_TARGET, image)) return Fail("FSR 2: textures");
+
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    heapDesc.NumDescriptors = 3;
+    ComPtr<ID3D12DescriptorHeap> rtvs, dsvs, views, otherHeap;
+    if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvs)))) return Fail("FSR 2: heaps");
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&dsvs)))) return Fail("FSR 2: heaps");
+    // Tables of nine: the frame's passes with one history in turn, and the sharpening of each.
+    constexpr UINT kTable = 9;
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heapDesc.NumDescriptors = 4 * kTable;
+    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&views))) || FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&otherHeap))))
+        return Fail("FSR 2: heaps");
+    const UINT rtvStep = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const UINT viewStep = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const auto rtv = [&](UINT index) { return D3D12_CPU_DESCRIPTOR_HANDLE{rtvs->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(index) * rtvStep}; };
+    device->CreateRenderTargetView(colour.Get(), nullptr, rtv(0));
+    device->CreateRenderTargetView(vectors.Get(), nullptr, rtv(1));
+    device->CreateRenderTargetView(image.Get(), nullptr, rtv(2));
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsv{};
+    dsv.Format = DXGI_FORMAT_D32_FLOAT;
+    dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    device->CreateDepthStencilView(depth.Get(), &dsv, dsvs->GetCPUDescriptorHandleForHeapStart());
+    for (UINT table = 0; table < 4; ++table)
+    {
+        const UINT turn = table / 2;
+        const auto place = [&](UINT index) { return D3D12_CPU_DESCRIPTOR_HANDLE{views->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(table * kTable + index) * viewStep}; };
+        D3D12_SHADER_RESOURCE_VIEW_DESC read{};
+        read.Format = DXGI_FORMAT_R32_FLOAT;
+        read.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        read.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        read.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(depth.Get(), &read, place(0));
+        device->CreateShaderResourceView(vectors.Get(), nullptr, place(1));
+        device->CreateShaderResourceView(colour.Get(), nullptr, place(2));
+        device->CreateShaderResourceView(dilated.Get(), nullptr, place(3));
+        device->CreateShaderResourceView(accumulated[table & 1 ? turn : turn ^ 1].Get(), nullptr, place(4));
+        device->CreateUnorderedAccessView(dilated.Get(), nullptr, nullptr, place(5));
+        device->CreateUnorderedAccessView(accumulated[turn].Get(), nullptr, nullptr, place(6));
+        device->CreateUnorderedAccessView(output.Get(), nullptr, nullptr, place(7));
+        device->CreateUnorderedAccessView(exposure.Get(), nullptr, nullptr, place(8));
+    }
+
+    ComPtr<ID3D12Resource> constants;
+    uint8_t* mapped = nullptr;
+    {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 256;
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&constants)))
+            || FAILED(constants->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) return Fail("FSR 2: constants");
+    }
+    ComPtr<ID3D12CommandAllocator> allocator, feedAllocator;
+    ComPtr<ID3D12GraphicsCommandList> list, feedList;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+        || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))
+        || FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&feedAllocator)))
+        || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, feedAllocator.Get(), nullptr, IID_PPV_ARGS(&feedList)))
+        || FAILED(feedList->Close()) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return Fail("FSR 2: lists and fence");
+    UINT64 fenceValue = 0;
+    const auto submit = [&](ID3D12GraphicsCommandList* made) {
+        if (FAILED(made->Close())) return false;
+        ID3D12CommandList* const lists[] = {made};
+        queue->ExecuteCommandLists(1, lists);
+        return SUCCEEDED(queue->Signal(fence.Get(), ++fenceValue)) && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, nullptr));
+    };
+    const auto move = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        const D3D12_RESOURCE_BARRIER barrier = Transition(resource, from, to);
+        list->ResourceBarrier(1, &barrier);
+    };
+    const float imageColour[4] = {0.75f, 0.5f, 0.25f, 1.0f}, sceneColour[4] = {0.25f, 0.5f, 0.75f, 1.0f}, still[4] = {};
+    list->ClearRenderTargetView(rtv(2), imageColour, 0, nullptr);
+    move(image.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (!submit(list.Get())) return Fail("FSR 2: setup");
+    gTaaHandled = TaaHandled{};
+    gTaaHandled.image = image.Get();
+    gTaaHandled.otherRoot = otherRoot.Get();
+    gTaaHandled.otherPipeline = pipelines[eMeasure].Get();
+    gTaaHandled.otherHeap = otherHeap.Get();
+
+    static void* chainStub[1] = {};
+    IDXGISwapChain* const chain = reinterpret_cast<IDXGISwapChain*>(chainStub);
+    if (!live12::Attach(chain, queue.Get(), kOutWidth, kOutHeight)) return Fail("FSR 2: Attach");
+    live12::SetGameEffects(true, false);
+    UINT index = 0;
+    uint16_t shown[4]{};
+    float after[2]{};
+    // One frame of the game. `side`: the pixels a group of the last pass stands for; `display`: the output's width as told
+    // in its constants. Reads back the output, and what the pass after it wrote with the bindings it inherited.
+    const auto frame = [&](UINT side = 16, int32_t display = int32_t(kOutWidth)) {
+        const UINT turn = ++index & 1;
+        float values[64]{};
+        const int32_t sizes[8] = {kSceneWidth, kSceneHeight, kSceneWidth, kSceneHeight, display, kOutHeight, kSceneWidth, kSceneHeight};
+        std::memcpy(values, sizes, sizeof(sizes));
+        values[16] = kTaaJitterX[index % 8];
+        values[17] = kTaaJitterY[index % 8];
+        values[18] = 1.0f;
+        values[19] = -1.0f;
+        values[20] = float(kSceneWidth) / float(kOutWidth);
+        values[21] = float(kSceneHeight) / float(kOutHeight);
+        std::memcpy(mapped, values, sizeof(values));
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) return false;
+        list->ClearRenderTargetView(rtv(0), sceneColour, 0, nullptr);
+        list->ClearRenderTargetView(rtv(1), still, 0, nullptr);
+        list->ClearDepthStencilView(dsvs->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        move(colour.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
+        move(vectors.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
+        move(depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, kRead);
+        list->SetDescriptorHeaps(1, views.GetAddressOf());
+        list->SetComputeRootSignature(root.Get());
+        list->SetComputeRootConstantBufferView(1, constants->GetGPUVirtualAddress());
+        const auto pass = [&](Step step, UINT table, ID3D12Resource* written, UINT x, UINT y) {
+            move(written, kRead, kStored);
+            list->SetPipelineState(pipelines[step].Get());
+            list->SetComputeRootDescriptorTable(0, {views->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(table * kTable) * viewStep});
+            list->Dispatch(x, y, 1);
+        };
+        pass(eMeasure, turn * 2, exposure.Get(), 1, 1);
+        move(exposure.Get(), kStored, kRead);
+        pass(eDilate, turn * 2, dilated.Get(), (kSceneWidth + 7) / 8, (kSceneHeight + 7) / 8);
+        move(dilated.Get(), kStored, kRead);
+        pass(eAccumulate, turn * 2, accumulated[turn].Get(), (kOutWidth + 7) / 8, (kOutHeight + 7) / 8);
+        move(accumulated[turn].Get(), kStored, kRead);
+        pass(eSharpen, turn * 2 + 1, output.Get(), (kOutWidth + side - 1) / side, (kOutHeight + side - 1) / side);
+        // Only its pipeline is set: the root signature, the heap, the table and the constants are what the pass before had.
+        move(dilated.Get(), kRead, kStored);
+        list->SetPipelineState(pipelines[eAfter].Get());
+        list->Dispatch(1, 1, 1);
+        Readback outputBack, afterBack;
+        if (!RecordReadback(device.Get(), list.Get(), output.Get(), kStored, outputBack)
+            || !RecordReadback(device.Get(), list.Get(), dilated.Get(), kStored, afterBack)) return false;
+        move(output.Get(), kStored, kRead);
+        move(dilated.Get(), kStored, kRead);
+        move(colour.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        move(vectors.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        move(depth.Get(), kRead, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (!submit(list.Get()) || FAILED(feedAllocator->Reset()) || FAILED(feedList->Reset(feedAllocator.Get(), nullptr))) return false;
+        scene_feed::live::SceneCapture capture;
+        live12::Capture(feedList.Get(), capture);
+        if (!submit(feedList.Get())) return false;
+        live12::EndFrame();
+        std::vector<uint8_t> texels;
+        if (!HalfTexel(outputBack, kOutWidth - 1, kOutHeight - 1, shown) || !Texels(afterBack, texels)) return false;
+        uint16_t packed[2]{};
+        std::memcpy(packed, texels.data(), sizeof(packed));
+        for (int axis = 0; axis < 2; ++axis)
+            after[axis] = std::ldexp(float((packed[axis] & 0x3FF) | 0x400), int((packed[axis] >> 10) & 31) - 25) * (packed[axis] & 0x8000 ? -1.0f : 1.0f);
+        return true;
+    };
+    const auto own = [&] { return shown[0] == 0x3400 && shown[1] == 0x3800 && shown[2] == 0x3A00; };
+    const auto bound = [&] { return after[0] == kTaaJitterX[index % 8] && after[1] == kTaaJitterY[index % 8]; };
+    gUpscalerHandled = {};
+    for (int i = 0; i < 3; ++i)
+    {
+        const bool ran = frame();
+        if (ran && own() && bound()) continue;
+        std::printf("FSR 2 without a handler: ran=%d output %04X %04X %04X after (%.4f, %.4f)\n", int(ran), shown[0], shown[1], shown[2],
+            double(after[0]), double(after[1]));
+        return Fail("FSR 2: the game's own frame");
+    }
+
+    live12::SetUpscalerHandler(&UpscalerHandler);
+    for (int i = 0; i < 4; ++i)
+    {
+        if (!frame()) return Fail("FSR 2: a frame in the handler's place");
+        const game_inputs::Call& call = gUpscalerHandled.call;
+        std::printf("FSR 2 frame %d: %d call(s), output %04X %04X %04X, jitter (%.4f, %.4f), reset=%d\n", i, gUpscalerHandled.calls, shown[0], shown[1],
+            shown[2], double(call.jitterX), double(call.jitterY), int(call.reset));
+        if (gUpscalerHandled.calls != i + 1) return Fail("FSR 2: the chain was not recognized once a frame");
+        if (call.color.resource != colour.Get() || call.depth.resource != depth.Get() || call.motion.resource != vectors.Get()
+            || call.output.resource != output.Get()) return Fail("FSR 2: the textures of the call");
+        if (call.runtime != game_inputs::Runtime::eFsr2 || call.color.width != kSceneWidth || call.motion.height != kSceneHeight || call.output.width != kOutWidth
+            || call.color.state != uint32_t(kRead) || call.depth.state != uint32_t(kRead) || call.output.state != uint32_t(kStored)) return Fail("FSR 2: sizes or states of the call");
+        if (call.jitterX != kTaaJitterX[index % 8] || call.jitterY != kTaaJitterY[index % 8] || call.motionScaleX != float(kSceneWidth)
+            || call.motionScaleY != -float(kSceneHeight)) return Fail("FSR 2: the numbers of the call");
+        if (shown[0] != 0x3A00 || shown[1] != 0x3800 || shown[2] != 0x3400) return Fail("FSR 2: the output does not hold the handler's image");
+        if (!bound()) return Fail("FSR 2: the pass after it did not find the game's bindings");
+    }
+    if (gUpscalerHandled.resets != 1) return Fail("FSR 2: the history is reset on the first frame alone");
+
+    // Not taken: the game's sharpening runs as it was made, with its own bindings.
+    gUpscalerHandled.answer = game_inputs::Answer::eNotTaken;
+    if (!frame() || gUpscalerHandled.calls != 5 || !own() || !bound()) return Fail("FSR 2: a call not taken changed the game's frame");
+    gUpscalerHandled.answer = game_inputs::Answer::eReplaced;
+    // Another pass in the sharpening's place, and constants that are not FSR's: neither is offered.
+    if (!frame(8) || gUpscalerHandled.calls != 5 || !own() || !bound()) return Fail("FSR 2: a pass that is not its sharpening was taken");
+    if (!frame(16, int32_t(kOutWidth) + 1) || gUpscalerHandled.calls != 5 || !own() || !bound()) return Fail("FSR 2: constants that are not FSR's were taken");
+    if (!frame() || gUpscalerHandled.calls != 6 || own() || gUpscalerHandled.resets != 2) return Fail("FSR 2: not taken up again with a reset");
+
+    live12::Detach();
+    live12::testing::Reset();
+    constants->Unmap(0, nullptr);
+    if (device->GetDeviceRemovedReason() != S_OK) return Fail("FSR 2: the device was removed");
+    if (checked && LayerErrors()) return Fail("FSR 2: the debug layer reported errors");
+    std::printf("live D3D12 observer, FSR 2 built into the engine on WARP: passed\n");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     const bool checked = argc > 1 && !std::strcmp(argv[1], "--debug-layer");
@@ -2164,5 +2506,7 @@ int main(int argc, char** argv)
     if (observer == 1) return observer;
     const int taa = RunTaa(checked);
     if (taa != 0) return taa;
+    const int upscaler = RunUpscaler(checked);
+    if (upscaler != 0) return upscaler;
     return observer;
 }
