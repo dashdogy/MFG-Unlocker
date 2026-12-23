@@ -367,6 +367,7 @@ void FormatText(DXGI_FORMAT format, char* text, size_t count) noexcept
     case DXGI_FORMAT_R16G16_SNORM: name = "R16G16_SNORM"; break;
     case DXGI_FORMAT_R32G32_FLOAT: name = "R32G32_FLOAT"; break;
     case DXGI_FORMAT_R16G16B16A16_UNORM: name = "R16G16B16A16_UNORM"; break;
+    case DXGI_FORMAT_R16G16B16A16_SNORM: name = "R16G16B16A16_SNORM"; break;
     case DXGI_FORMAT_R8G8_UNORM: name = "R8G8_UNORM"; break;
     case DXGI_FORMAT_R8G8_SNORM: name = "R8G8_SNORM"; break;
     default: break;

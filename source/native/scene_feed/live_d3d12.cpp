@@ -857,6 +857,7 @@ const char* FormatName(DXGI_FORMAT format) noexcept
     case DXGI_FORMAT_R16G16_SNORM: return "R16G16_SNORM";
     case DXGI_FORMAT_R32G32_FLOAT: return "R32G32_FLOAT";
     case DXGI_FORMAT_R16G16B16A16_UNORM: return "R16G16B16A16_UNORM";
+    case DXGI_FORMAT_R16G16B16A16_SNORM: return "R16G16B16A16_SNORM";
     case DXGI_FORMAT_R8G8_UNORM: return "R8G8_UNORM";
     case DXGI_FORMAT_R8G8_SNORM: return "R8G8_SNORM";
     default: return nullptr;
