@@ -51,6 +51,7 @@
 #include "overlay_native.h"
 #endif
 #include <d3d12.h>
+#include "scene_feed_dxbc/depth.h"
 #include "scene_feed_dxbc/taa.h"
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -384,6 +385,7 @@ struct Pick
     live_policy::DepthDirection copyDirection{};
     uint64_t copyJitter = 0;           // what the draws the copy holds were moved by, packed like gJitter
     bool copyMoved = false, copyMixed = false;   // any of them were; not all of them by the one offset
+    bool read = false;                 // the copy is made by a shader that reads the texture as it is (ReadableNow)
     bool copied = false;               // this frame
     Skip why = Skip::eNoCapture;       // this frame
 };
@@ -674,6 +676,12 @@ struct Core
     const uint8_t* copyMapped = nullptr;
     bool copyFailed = false;
     ConstantsPending pending[kConstantsInFlight];
+    // What reads a depth without moving it to another state (RecordReadLocked).
+    ComPtr<ID3D12RootSignature> readRoot;
+    ComPtr<ID3D12PipelineState> readPipeline;
+    ComPtr<ID3D12DescriptorHeap> readHeap;
+    uint32_t readNext = 0;
+    bool readFailed = false;
 };
 
 class SrwExclusive
@@ -5830,8 +5838,26 @@ bool EarlierSegment(const Tracked& target) noexcept
     return target.kept.object && target.kept.draws && (target.discarded || target.kept.draws > target.tail);
 }
 
-Skip CopyRefusal(const Core& core, const Pick& pick, const Tracked& target, const ID3D12Device* listDevice) noexcept
+// Whether a compute shader may read the depth in the state it is in. The copy below moves it to another
+// state, which has to come after every read of it. RE Engine reads its depth on a compute queue, and the fences between
+// its queues tell nothing (Resident Evil 4): the copy was refused in every frame. A read beside other reads needs no order.
+bool ReadableNow(const Tracked& target) noexcept
 {
+    const Shape& shape = target.view.shape;
+    if (target.view.kind != Kind::eDepth || shape.samples != 1 || shape.layers != 1 || (shape.flags & uint32_t(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))) return false;
+    if (shape.format != live_policy::DepthCopyFormat(shape.format)) return false;   // a typed depth has no such view
+    if (!target.enhanced) return target.stateKnown && (UINT(target.state) & UINT(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+    if (!target.layoutKnown) return false;
+    switch (target.layout.after) {
+    case D3D12_BARRIER_LAYOUT_GENERIC_READ: case D3D12_BARRIER_LAYOUT_SHADER_RESOURCE:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ: case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE: return true;
+    default: return false;
+    }
+}
+
+Skip CopyRefusal(const Core& core, const Pick& pick, const Tracked& target, const ID3D12Device* listDevice, bool& read) noexcept
+{
+    read = false;
     const Shape& shape = target.view.shape;
     if (shape.samples != 1) return Skip::eMsaa;
     if (!target.view.Valid()) return Skip::eLayout;
@@ -5846,8 +5872,14 @@ Skip CopyRefusal(const Core& core, const Pick& pick, const Tracked& target, cons
     if (!kept && target.discarded) return Skip::eDiscarded;
     if (!target.draws) return Skip::eIdle;
     if (!kept && !target.tail) return Skip::eCleared;
-    if (target.unorderedFrame == core.frame || !core.ordering.Follows(core.reader, target.access, target.accessFrom)
-        || target.readers.Ahead(core.ordering, core.reader) != order::kInvalid) return Skip::eQueueOrder;
+    if (target.unorderedFrame == core.frame || !core.ordering.Follows(core.reader, target.access, target.accessFrom)) return Skip::eQueueOrder;
+    // A segment kept is a copy of ours, which the game's readers do not touch.
+    if (!kept) {
+        const bool ahead = target.readers.Ahead(core.ordering, core.reader) != order::kInvalid;
+        const bool readable = (ahead || pick.read) && !core.readFailed && ReadableNow(target);
+        if (ahead && !readable) return Skip::eQueueOrder;
+        read = readable;   // once it was needed it stays, so the copy is not made anew each time the order is known
+    }
     if (kept) return pick.held ? Skip::eNone : Skip::eNoReference;
     if (target.enhanced) {
         if (!target.layoutKnown) return Skip::eEnhanced;
@@ -5868,10 +5900,87 @@ void NoteOrderLocked(Core& core, Kind kind, const Tracked& target)
     core.orderNoted = now;
     ++core.orderNotes;
     LogLine(L"%hs target #%llu, queue order: last drawn or moved on queue %d, presented on queue %d (known to come after it: %d, "
-        L"out of order this frame: %d); read on queues 0x%X, not known to be done: %d; %u of %u fences say nothing",
+        L"out of order this frame: %d); read on queues 0x%X, not known to be done: %d; %u of %u fences say nothing; format %u, state %hs0x%X",
         kind == Kind::eDepth ? "depth" : "velocity", static_cast<unsigned long long>(target.view.key), int(target.access.queue),
         int(core.reader), int(after), int(crossed), mask, ahead == order::kInvalid ? -1 : int(ahead), core.ordering.Refused(),
-        KnownFences(core));
+        KnownFences(core), unsigned(target.view.shape.format), target.stateKnown ? "" : "not known ", unsigned(target.state));
+}
+
+constexpr uint32_t kReadViews = 64;   // pairs: two depths a frame, far more frames than are ever in flight
+
+bool EnsureReaderLocked(Core& core) noexcept
+try
+{
+    if (core.readFailed) return false;
+    if (core.readRoot && core.readPipeline && core.readHeap) return true;
+    const auto fail = [&](const char* step, HRESULT hr) {
+        core.readFailed = true;
+        LogLine(L"a depth cannot be read in place: %hs 0x%08X", step, unsigned(hr));
+        return false;
+    };
+    using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    const HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+    const auto serialize = d3d12 ? reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
+    if (!serialize) return fail("root_serializer_unavailable", E_NOINTERFACE);
+    const D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+    D3D12_ROOT_PARAMETER parameters[2]{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[0].Constants.Num32BitValues = 4;
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[1].DescriptorTable = {2, ranges};
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.NumParameters = 2;
+    rootDesc.pParameters = parameters;
+    ComPtr<ID3DBlob> blob;
+    HRESULT hr = serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr);
+    if (FAILED(hr) || !blob) return fail("root_signature", hr);
+    hr = core.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(core.readRoot.ReleaseAndGetAddressOf()));
+    if (FAILED(hr)) return fail("root_signature_object", hr);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
+    pipeline.pRootSignature = core.readRoot.Get();
+    pipeline.CS = dxbc::DepthCS;
+    hr = core.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(core.readPipeline.ReleaseAndGetAddressOf()));
+    if (FAILED(hr)) return fail("pipeline", hr);
+    D3D12_DESCRIPTOR_HEAP_DESC heap{};
+    heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap.NumDescriptors = kReadViews * 2;
+    heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hr = core.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(core.readHeap.ReleaseAndGetAddressOf()));
+    if (FAILED(hr)) return fail("heap", hr);
+    LogLine(L"depth: read by a shader in the state the game left it in, since another queue of the game's may still be reading it");
+    return true;
+}
+catch (...) { core.readFailed = true; return false; }
+
+// The depth plane of `from` into `to` (R32), with no barrier on the game's texture.
+void RecordReadLocked(Core& core, ID3D12GraphicsCommandList* list, const Tracked& target, ID3D12Resource* from, ID3D12Resource* to, uint32_t width, uint32_t height) noexcept
+{
+    const UINT step = core.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const uint32_t pair = core.readNext++ % kReadViews * 2;
+    const SIZE_T cpu = core.readHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(pair) * step;
+    D3D12_SHADER_RESOURCE_VIEW_DESC source{};
+    source.Format = live_policy::DepthReadFormat(target.view.shape.format);
+    source.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    source.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    source.Texture2D.MostDetailedMip = target.view.mip;
+    source.Texture2D.MipLevels = 1;
+    core.device->CreateShaderResourceView(from, &source, {cpu});
+    D3D12_UNORDERED_ACCESS_VIEW_DESC written{};
+    written.Format = DXGI_FORMAT_R32_FLOAT;
+    written.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    core.device->CreateUnorderedAccessView(to, nullptr, &written, {cpu + step});
+    auto barrier = Transition(to, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->ResourceBarrier(1, &barrier);
+    ID3D12DescriptorHeap* const heaps[] = {core.readHeap.Get()};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetComputeRootSignature(core.readRoot.Get());
+    list->SetPipelineState(core.readPipeline.Get());
+    const UINT region[4] = {};
+    list->SetComputeRoot32BitConstants(0, 4, region, 0);
+    list->SetComputeRootDescriptorTable(1, {core.readHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(pair) * step});
+    list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list->ResourceBarrier(1, &barrier);
 }
 
 // Under the core mutex, on the presenting thread: the copy of one pick onto the feed's list. True: recorded.
@@ -5884,7 +5993,9 @@ bool CopyPickLocked(Core& core, Pick& pick, Kind kind, ID3D12GraphicsCommandList
         return false;
     }
     const Tracked* const target = FindTrackedLocked(core, pick.key);
-    pick.why = target ? CopyRefusal(core, pick, *target, listDevice) : Skip::eIdle;
+    bool read = false;
+    pick.why = target ? CopyRefusal(core, pick, *target, listDevice, read) : Skip::eIdle;
+    if (pick.why == Skip::eNone && read && !EnsureReaderLocked(core)) pick.why = Skip::eQueueOrder;
     D3D12_RESOURCE_DESC source{};
     if (pick.why == Skip::eNone && (!SafeDescribe(pick.held.Get(), source) || !(ShapeOf(source) == target->view.shape))) pick.why = Skip::eChanged;
     if (pick.why != Skip::eNone)
@@ -5902,7 +6013,7 @@ bool CopyPickLocked(Core& core, Pick& pick, Kind kind, ID3D12GraphicsCommandList
         return false;
     }
     ComPtr<ID3D12GraphicsCommandList7> enhanced;
-    if (!kept && target->enhanced && (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
+    if (!kept && !read && target->enhanced && (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
         || FAILED(list->QueryInterface(IID_PPV_ARGS(&enhanced))) || !enhanced)) {
         pick.why = Skip::eEnhanced;
         return false;
@@ -5911,8 +6022,9 @@ bool CopyPickLocked(Core& core, Pick& pick, Kind kind, ID3D12GraphicsCommandList
     shape.width = target->view.Width();
     shape.height = target->view.Height();
     const UINT sub = kept ? 0 : target->view.Sub();
-    const DXGI_FORMAT format = kind == Kind::eDepth ? live_policy::DepthCopyFormat(shape.format) : target->view.viewFormat;
-    if (!pick.copy || !(pick.copyOf == shape) || pick.copyFormat != format)
+    const DXGI_FORMAT format = read ? DXGI_FORMAT_R32_TYPELESS
+        : kind == Kind::eDepth ? live_policy::DepthCopyFormat(shape.format) : target->view.viewFormat;
+    if (!pick.copy || pick.read != read || !(pick.copyOf == shape) || pick.copyFormat != format)
     {
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -5926,7 +6038,7 @@ bool CopyPickLocked(Core& core, Pick& pick, Kind kind, ID3D12GraphicsCommandList
         desc.SampleDesc.Count = 1;
         // A depth copy stays a depth-stencil texture of the typeless family, which is what a copy between the two
         // needs, and a shader may read it.
-        desc.Flags = kind == Kind::eDepth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE;
+        desc.Flags = read ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : kind == Kind::eDepth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE;
         ComPtr<ID3D12Resource> fresh;
         if (FAILED(core.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
                 IID_PPV_ARGS(&fresh))) || !fresh)
@@ -5939,6 +6051,7 @@ bool CopyPickLocked(Core& core, Pick& pick, Kind kind, ID3D12GraphicsCommandList
         pick.copy = std::move(fresh);
         pick.copyOf = shape;
         pick.copyFormat = format;
+        pick.read = read;
         pick.copyKey = 0;
     }
 
@@ -5956,6 +6069,8 @@ bool CopyPickLocked(Core& core, Pick& pick, Kind kind, ID3D12GraphicsCommandList
         group.pTextureBarriers = &transition;
         enhanced->Barrier(1, &group);
     };
+    if (read) RecordReadLocked(core, list, *target, from, to, shape.width, shape.height);
+    else {
     changeLayout(false);
     const bool planes = live_policy::DepthCopyFormat(shape.format) == DXGI_FORMAT_R32G8X24_TYPELESS || live_policy::DepthCopyFormat(shape.format) == DXGI_FORMAT_R24G8_TYPELESS;
     D3D12_RESOURCE_BARRIER barriers[2];
@@ -5981,6 +6096,7 @@ bool CopyPickLocked(Core& core, Pick& pick, Kind kind, ID3D12GraphicsCommandList
     if (leave) barriers[count++] = Transition(from, sub, D3D12_RESOURCE_STATE_COPY_SOURCE, found);
     barriers[count++] = Transition(to, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     list->ResourceBarrier(count, barriers);
+    }
 
     pick.copyKey = pick.key;
     pick.copyDraws = kept ? target->kept.draws : target->tail;
@@ -6774,6 +6890,14 @@ void DetachHeld()
         core.copyRoot.Reset();
         core.copyPipeline.Reset();
         core.copyFailed = false;
+        const auto drop = [&](auto& object) {
+            if (object) { if (quiet) released.emplace_back(std::move(object)); else core.parked.emplace_back(std::move(object)); }
+            object.Reset();
+        };
+        drop(core.readRoot);
+        drop(core.readPipeline);
+        drop(core.readHeap);
+        core.readFailed = false;
         core.fence.Reset();
         core.fenceEvent = nullptr;
         core.fenceValue = 0;
