@@ -1559,8 +1559,25 @@ int RunTaa(bool checked)
     farReversed.DepthStencil.Depth = 0.0f;
     ComPtr<ID3D12Resource> depth, velocity, picture, output, image, history[2];
     const D3D12_RESOURCE_FLAGS stored = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (!texture(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &farReversed, depth)
-        || !texture(DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, velocity)
+    // The depth in a heap of its own, as engines place theirs: only such a texture can lose its memory to another.
+    ComPtr<ID3D12Heap> depthMemory;
+    {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_HEAP_DESC heap{};
+        heap.SizeInBytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+        heap.Properties = defaultHeap;
+        heap.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+        if (FAILED(device->CreateHeap(&heap, IID_PPV_ARGS(&depthMemory))) || FAILED(device->CreatePlacedResource(depthMemory.Get(), 0, &desc,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE, &farReversed, IID_PPV_ARGS(&depth)))) return Fail("TAA: a placed depth");
+    }
+    if (!texture(DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, velocity)
         || !texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, picture)
         || !texture(DXGI_FORMAT_R16G16B16A16_FLOAT, stored, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, output)
         || !texture(DXGI_FORMAT_R16G16B16A16_FLOAT, stored, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, history[0])
@@ -1811,6 +1828,10 @@ int RunTaa(bool checked)
                 depthHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(table) * viewIncrement});
             const float nothing[4] = {};
             to->SetComputeRoot32BitConstants(1, 4, nothing, 0);
+            // DLSS-G's own compute lists hold aliasing barriers that name nothing: the scene's depth is still there.
+            D3D12_RESOURCE_BARRIER nameless{};
+            nameless.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            if (to == asyncList.Get()) to->ResourceBarrier(1, &nameless);
             to->Dispatch(kTaaGroupsX, kTaaGroupsY, 1);
             return SUCCEEDED(to->Close());
         };

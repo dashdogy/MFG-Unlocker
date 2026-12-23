@@ -2649,9 +2649,12 @@ try
             else Push(*state, EventKind::eBarrier, uint32_t(transition.StateAfter), Subject(transition.pResource), transition.Subresource);
         }
         else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
-            Flush(*state);
             ID3D12Resource* before = barrier.Aliasing.pResourceBefore;
             ID3D12Resource* after = barrier.Aliasing.pResourceAfter;
+            // DLSS-G records barriers that name nothing, on compute lists of a queue of its own, while
+            // the game draws its next frame. Taken as "every target is gone", they dropped the depth of many frames.
+            if (!before && !after && !state->direct) continue;
+            Flush(*state);
             // V1.8.1: with no texture going out named, what is lost is what shares the memory of the one coming in.
             const order::Placement place = before ? order::Placement{} : PlacementOf(after);
             if ((!before && !place.Known()) || IsOutput(before) || IsOutput(after)) {
