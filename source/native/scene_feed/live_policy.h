@@ -516,6 +516,7 @@ inline uint32_t VelocityRank(DXGI_FORMAT viewFormat) noexcept
     case DXGI_FORMAT_R16G16_SNORM: return 5;
     case DXGI_FORMAT_R32G32_FLOAT: return 4;
     case DXGI_FORMAT_R16G16B16A16_UNORM: return 3;   // Unreal 4.26 and later keep depth beside the vector
+    case DXGI_FORMAT_R16G16B16A16_SNORM: return 3;   // RE Engine (Resident Evil 4)
     case DXGI_FORMAT_R8G8_UNORM: return 2;
     case DXGI_FORMAT_R8G8_SNORM: return 2;
     default: return 0;
@@ -531,7 +532,8 @@ inline DXGI_FORMAT TypedVelocityFormat(DXGI_FORMAT format) noexcept
     case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case DXGI_FORMAT_R8G8_TYPELESS: return DXGI_FORMAT_R8G8_UNORM;
     case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R32G32_FLOAT:
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM:
         return format;
     default:
         return DXGI_FORMAT_UNKNOWN;
