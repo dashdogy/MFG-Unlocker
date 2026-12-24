@@ -61,11 +61,60 @@ For frozen presentation, some users reported that **Preset B** helped in
 restart after changing presets. This is a reported workaround, not a fix for
 every game.
 
+## RTX 40 stays at 2x
+
+Some games ship a DLSS Frame Generation file older than 310.7, such as
+Assassin's Creed IV Black Flag Resynced and Wuthering Waves (310.6), or
+S.T.A.L.K.E.R. 2 (310.4). On RTX 40 that version can't generate more than one
+frame safely: above 2x the picture would freeze. MFG Unlocker therefore holds
+these games at 2x, and from V1.8.0 the menu says **The active DLSS-G provider
+lacks verified multi-frame support**; earlier versions said **Waiting for an
+active DLSS-G pipeline**. The log names the file:
+`RTX 40: this DLSS-G provider has no multi-frame count/index check to restore
+(DLSS-G before 310.7); frame generation is held at 2X with it`.
+
+Restarting the game doesn't change this. To go past 2x, the game needs a newer
+DLSS Frame Generation:
+
+- In the NVIDIA app, under **Graphics** > **Program Settings**, pick the game
+  and set its **DLSS Override** model presets, Frame Generation included, to
+  **Latest**. The driver then uses its own, newer DLSS Frame Generation, and
+  the log says `frame generation above 2X is allowed again`. A driver update
+  can reset this setting, so check it again after updating.
+- Or replace the game's `nvngx_dlssg.dll` with version 310.7 or newer. Some
+  launchers put the original file back when they check the game's files.
+
 ## The game hides Frame Generation on RTX 30 or RTX 20
 
 Some games remove their DLSS Frame Generation option on RTX 30 and RTX 20
 cards. Tick **Game FG option: Unlock** in the menu; see
 [Game FG option (RTX 30 and RTX 20)](menu.md#game-fg-option-rtx-30-and-rtx-20).
+
+DLSS Frame Generation also needs **Hardware-accelerated GPU scheduling** on in
+Windows (**Settings** > **System** > **Display** > **Graphics** > **Advanced
+graphics settings**). Restart the PC after turning it on.
+
+## Frame generation stays off on RTX 30 or RTX 20 with an older Streamline
+
+On RTX 30 and RTX 20, MFG Unlocker has to recognise the game's Streamline
+`sl.dlss_g.dll`. Some games ship one it doesn't, such as Black Myth: Wukong
+(Streamline 2.7.4). The log then says `Ampere MFG wrapper allocation layout
+unrecognized`, the menu's Ampere diagnostics show failures 170 and 174, and
+frame generation stays off.
+
+Players reported in
+[#140](https://github.com/dashdogy/MFG-Unlocker/issues/140) that this
+workaround brings it back. It is not a fix for every game:
+
+1. Close the game and back up the folder that holds its `sl.*.dll` files.
+2. From NVIDIA's [Streamline 2.12.0](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.12.0)
+   download, copy `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`,
+   `sl.pcl.dll` and `sl.reflex.dll` from `bin\x64` (not `bin\x64\development`)
+   over the game's copies. Replace all five: `sl.dlss_g.dll` alone left the
+   game at 2x with its Frame Generation option greyed out.
+3. Leave the game's `nvngx_dlssg.dll` as it is.
+
+A game update or a file check in the launcher puts the original files back.
 
 ## RTX 30 pacing
 
