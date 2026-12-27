@@ -56,6 +56,7 @@ std::atomic<int> gState{kNotAsked};
 std::atomic<const char*> gWhy{""};
 std::atomic<ULONGLONG> gAppliedMs{0};
 std::atomic<bool> gRequested{false};
+std::atomic<float> gRequestedPercent{0.0f};
 // Under gLock.
 float gLastPercent = 0.0f;
 bool gOn = false;
@@ -723,8 +724,11 @@ void Want(bool on, float screenPercentage) noexcept
     if (gState.load(std::memory_order_acquire) != kFound) return;
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG last = gAppliedMs.load(std::memory_order_relaxed);
-    if (last && now - last < kApplyMs && on == gRequested.load(std::memory_order_relaxed)) return;
+    // feeddynamic.1: another percentage at once as well: the dynamic mode's next frame is to have it.
+    if (last && now - last < kApplyMs && on == gRequested.load(std::memory_order_relaxed)
+        && screenPercentage == gRequestedPercent.load(std::memory_order_relaxed)) return;
     gRequested.store(on, std::memory_order_relaxed);
+    gRequestedPercent.store(screenPercentage, std::memory_order_relaxed);
     gAppliedMs.store(now, std::memory_order_relaxed);
     const bool gamesOwn = on && screenPercentage == kGamesOwn;
     float percent = screenPercentage;

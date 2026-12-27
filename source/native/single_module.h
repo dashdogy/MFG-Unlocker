@@ -11,6 +11,12 @@ HMODULE Self() noexcept;
 bool OwnExport(const char* name, const void* entry) noexcept;
 bool OwnsBackend() noexcept;
 bool OverlayAllowed() noexcept;
+// displayscaling.1/.2: tells Windows, once and for good, that the game knows display scaling, unless it says so itself or
+// [SceneFeed] RealPixels=0. Without it a game that says nothing is told of a smaller screen: at 125 % Titanfall 2 takes a
+// 3840x2160 one for 3072x1728 and offers no resolution above 2560x1440. Before the game asks for the screen's size or
+// makes its window; logs nothing, so the loader lock may be held. LogGameRealPixels: its line, once.
+void GiveGameRealPixels() noexcept;
+void LogGameRealPixels() noexcept;
 HMODULE LoadSystemModule(const wchar_t* basename) noexcept;
 void Log(const wchar_t* text) noexcept;
 void DrainLog(void (*sink)(const wchar_t*)) noexcept;

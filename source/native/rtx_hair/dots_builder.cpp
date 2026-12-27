@@ -12,6 +12,13 @@ namespace {
 constexpr uint32_t kVerticesPerPrimitive = kTrianglesPerSegment * 3; // three ribbons, one winding (dots_converter.hlsl)
 constexpr uint64_t kBytesPerPrimitive = kVerticesPerPrimitive * 12; // float3 vertices
 constexpr uint64_t kPoolGranularity = 64 * 1024;
+constexpr uint64_t kSharedGranularity = 4 * 1024 * 1024; // the shared buffer: a strand more is no reason for another one
+constexpr uint64_t kSmallMs = 10000; // the shared buffer is made anew when half of it has been enough for this long
+int KindOf(ID3D12GraphicsCommandList4* list)
+{
+    const auto type = list->GetType();
+    return type == D3D12_COMMAND_LIST_TYPE_DIRECT ? 0 : type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 : -1;
+}
 constexpr UINT kInactiveVertices = 3 * 1024; // BuildInactive: at most this many NaN vertices per geometry
 
 bool PositionFormat(DXGI_FORMAT format, uint32_t& code, uint32_t& bytes, uint32_t& align)
@@ -307,8 +314,12 @@ nvapi::Status DotsBuilder::Build(ID3D12GraphicsCommandList4* list, const nvapi::
             return nvapi::kOk;
         }
         if (!update) inactiveBlas_.erase(desc.destAccelerationStructureData);
+        const int kind = KindOf(list);
         Pool& pool = pools_[desc.destAccelerationStructureData];
+        pool.twoKinds = pool.own.buffer && (pool.twoKinds || pool.kind != kind);
         pool.lastUse = now;
+        pool.need = bytes;
+        pool.kind = kind;
         if (!update)
         {
             pool.refits = 0;
@@ -327,37 +338,43 @@ nvapi::Status DotsBuilder::Build(ID3D12GraphicsCommandList4* list, const nvapi::
                 lastRebuild_ = now;
             }
         }
-        if (!pool.buffer || pool.bytes < bytes)
+        Vertices* place = &pool.own;
+        if (kind >= 0 && sharing_)
         {
-            const uint64_t capacity = std::max<uint64_t>((bytes + kPoolGranularity - 1) / kPoolGranularity * kPoolGranularity, kPoolGranularity);
-            D3D12_HEAP_PROPERTIES heap{};
-            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-            D3D12_RESOURCE_DESC resource{};
-            resource.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            resource.Width = capacity;
-            resource.Height = 1;
-            resource.DepthOrArraySize = 1;
-            resource.MipLevels = 1;
-            resource.SampleDesc.Count = 1;
-            resource.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            resource.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            ComPtr<ID3D12Resource> replacement;
-            if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                    IID_PPV_ARGS(&replacement))) || !replacement)
+            auto& shared = shared_[kind];
+            shared.queue.Record(recording);
+            shared.queue.Look();
+            if (shared.queue.Refused())
+            {
+                if (shared.place.buffer) Retire(shared.place, Why::eMerged);
+            }
+            else if (shared.queue.Proven())
+            {
+                // The largest of those there are becomes the shared one: no other is made while all of them are still there.
+                if (pool.own.buffer && !pool.twoKinds && pool.own.bytes > shared.place.bytes) std::swap(pool.own, shared.place);
+                if (pool.own.buffer) Retire(pool.own, Why::eMerged);
+                shared.lastUse = now;
+                place = &shared.place;
+            }
+        }
+        if (!place->buffer || place->bytes < bytes)
+        {
+            Vertices replacement;
+            if (!(place == &pool.own ? Allocate(replacement, bytes, kPoolGranularity)
+                    : Allocate(replacement, std::max(bytes, Largest(kind)), kSharedGranularity)))
             {
                 // A failed growth leaves the prior allocation and its users intact.
-                if (!pool.buffer) pools_.erase(desc.destAccelerationStructureData);
+                if (!place->buffer) pools_.erase(desc.destAccelerationStructureData);
                 ++failures_;
                 lastError_ = "DOTS vertex buffer allocation failed";
                 return nvapi::kError;
             }
-            if (pool.buffer) Retire(pool, true);
-            pool.bytes = capacity;
-            pool.buffer = std::move(replacement);
-            memory_.Allocate(capacity);
+            if (place->buffer) Retire(*place, Why::eGrowth);
+            *place = std::move(replacement);
+            memory_.Allocate(place->bytes);
         }
-        pool.uses.Record(recording);
-        buffer = pool.buffer;
+        place->uses.Record(recording);
+        buffer = place->buffer;
     }
     std::vector<LssLayout> layouts;
     if (!Translate(desc.inputs, buffer->GetGPUVirtualAddress(), geometries, translated, &layouts, bytes))
@@ -491,35 +508,85 @@ void DotsBuilder::SetRebuildPolicy(uint32_t refits, uint32_t maxPrimitives, uint
     rebuildSpacingMs_ = spacingMs;
 }
 
-void DotsBuilder::Retire(Pool& pool, bool growth)
+bool DotsBuilder::Allocate(Vertices& vertices, uint64_t bytes, uint64_t granularity)
+{
+    const uint64_t capacity = std::max<uint64_t>((bytes + granularity - 1) / granularity * granularity, granularity);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC resource{};
+    resource.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    resource.Width = capacity;
+    resource.Height = 1;
+    resource.DepthOrArraySize = 1;
+    resource.MipLevels = 1;
+    resource.SampleDesc.Count = 1;
+    resource.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    resource.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(vertices.buffer.ReleaseAndGetAddressOf()))) || !vertices.buffer) return false;
+    vertices.bytes = capacity;
+    return true;
+}
+
+uint64_t DotsBuilder::Largest(int kind) const
+{
+    uint64_t largest = 0;
+    for (const auto& [address, pool] : pools_)
+        if (pool.kind == kind) largest = std::max(largest, pool.need);
+    return largest;
+}
+
+void DotsBuilder::SetSharing(bool on)
+{
+    std::lock_guard lock(lock_);
+    sharing_ = on;
+}
+
+void DotsBuilder::Retire(Vertices& vertices, Why why)
 {
     // Allocate a slot before moving any live ownership. Never lose the old
     // reference on a growth failure, including an allocation exception.
     auto& item = retired_.emplace_back();
-    item.buffer = std::move(pool.buffer);
-    item.uses = std::move(pool.uses);
-    pool.uses = {};
-    item.bytes = pool.bytes;
-    memory_.Retire(pool.bytes, growth);
+    const uint64_t bytes = vertices.bytes;
+    item = std::move(vertices);
+    vertices = {};
+    if (why == Why::eMerged) memory_.Merge(bytes);
+    else memory_.Retire(bytes, why == Why::eGrowth);
 }
 
 void DotsBuilder::Collect(uint64_t now)
 {
     // One collector, on the backend worker. Never wait on a game recording.
-    std::vector<Retired> release;
+    std::vector<Vertices> release;
     {
         std::unique_lock lock(lock_, std::try_to_lock);
         if (!lock) return;
         for (auto it = pools_.begin(); it != pools_.end();)
         {
             auto& pool = it->second;
-            pool.uses.Drain();
-            if (pool.buffer && IdleVertices(now, pool.lastUse))
+            pool.own.uses.Drain();
+            if (IdleVertices(now, pool.lastUse))
             {
-                Retire(pool, false);
+                if (pool.own.buffer) Retire(pool.own, Why::eIdle);
                 it = pools_.erase(it);
             }
             else ++it;
+        }
+        for (int kind = 0; kind != 2; ++kind)
+        {
+            auto& shared = shared_[kind];
+            shared.queue.Look();
+            shared.place.uses.Drain();
+            if (!shared.place.buffer) { shared.smallSince = 0; continue; }
+            // Too large for the hair there is now: the next build makes one that fits.
+            const bool needed = Largest(kind) * 2 > shared.place.bytes || shared.place.bytes <= kSharedGranularity;
+            if (needed) shared.smallSince = 0;
+            else if (!shared.smallSince) shared.smallSince = now;
+            if (IdleVertices(now, shared.lastUse) || (shared.smallSince && now - shared.smallSince > kSmallMs))
+            {
+                Retire(shared.place, Why::eIdle);
+                shared.smallSince = 0;
+            }
         }
         release.reserve(retired_.size());
         size_t keep = 0;
@@ -559,7 +626,20 @@ BuilderStats DotsBuilder::Stats() const
     s.skippedUpdates = skippedUpdates_;
     s.rebuilds = rebuilds_;
     std::lock_guard lock(lock_);
-    s.poolBuffers = pools_.size();
+    for (const auto& [address, pool] : pools_)
+    {
+        s.poolBuffers += pool.own.buffer != nullptr;
+        s.neededBytes += pool.need;
+        s.largestBytes = std::max(s.largestBytes, pool.need);
+    }
+    s.models = pools_.size();
+    for (const auto& shared : shared_)
+    {
+        s.poolBuffers += shared.place.buffer != nullptr;
+        s.sharedBytes += shared.place.bytes;
+        s.shareRefused = s.shareRefused || shared.queue.Refused();
+    }
+    s.merged = memory_.merged;
     s.poolBytes = memory_.active;
     s.retiredBytes = memory_.retiring;
     s.retiredBuffers = retired_.size();

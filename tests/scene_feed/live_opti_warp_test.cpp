@@ -1085,6 +1085,61 @@ int main()
         return Fail("typeless pair of one family");
     taa.outputFormat = DXGI_FORMAT_R11G11B10_FLOAT;
     if (opti_::TaaEvent11(taa, &OnScene)) return Fail("8-bit picture into packed floats");
+
+    // optistretch.1: a pass that writes a mask beside its picture (Titanfall 2) is drawn by the game, and DLSS's image is handed
+    // out to go over it. Picture and output are typeless, and the pass names their plain format. The route refused every such
+    // pass, and DLSS ran on the finished picture with the interface in it.
+    ComPtr<ID3D11Texture2D> sceneHdr, maskedOutput;
+    if (!MakeColour(device11.Get(), kSize, sceneHdr, DXGI_FORMAT_R16G16B16A16_TYPELESS)
+        || !MakeColour(device11.Get(), kSize, maskedOutput, DXGI_FORMAT_R16G16B16A16_TYPELESS)) return Fail("typeless HDR pair");
+    const uint32_t untouched[kSize * kSize * 2] = {};
+    context->UpdateSubresource(maskedOutput.Get(), 0, nullptr, untouched, kSize * 8, 0);
+    ComPtr<ID3D11ShaderResourceView> over;
+    live11::TaaPass masked{};
+    masked.width = masked.height = masked.outputWidth = masked.outputHeight = kSize;
+    masked.picture = sceneHdr.Get();
+    masked.output = maskedOutput.Get();
+    masked.format = masked.outputFormat = masked.imageFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    masked.stretched = masked.beside = true;
+    const int beforeMasked = gHandled;
+    if (opti_::TaaEvent11(masked, &OnScene) || gHandled != beforeMasked || std::strcmp(opti_::SceneWhy(), "stretched"))
+        return Fail("a pass with nowhere for the image to go was taken");
+    masked.image = over.GetAddressOf();
+    gHandlerUpscales = false;
+    if (opti_::TaaEvent11(masked, &OnScene) || over) return Fail("an image was handed out for a pass DLSS did not run at");
+    gHandlerUpscales = true;
+    // At the full size, then with the scene in the picture's corner, as below DLAA.
+    for (const UINT side : {kSize, kSize / 2}) {
+        over.Reset();
+        masked.width = masked.height = side;
+        if (!opti_::TaaEvent11(masked, &OnScene) || !over || !gHandlerWrote || std::strcmp(opti_::SceneWhy(), "taa_stretched"))
+            return Fail("a pass with a mask beside its picture was refused");
+        ComPtr<ID3D11Resource> overImage;
+        over->GetResource(&overImage);
+        ComPtr<ID3D11Texture2D> overTexture;
+        if (gHandlerScene.upsideDown || gHandlerScene.display || gHandlerScene.width != side || gHandlerScene.height != side
+            || gHandlerScene.format != DXGI_FORMAT_R16G16B16A16_FLOAT || gHandlerTarget->GetDesc().Width != kSize
+            || gHandlerTarget->GetDesc().Format != DXGI_FORMAT_R16G16B16A16_FLOAT || FAILED(overImage.As(&overTexture))
+            || !ReadBack11(device11.Get(), context.Get(), overTexture.Get(), texel) || texel != kUpscaled)
+            return Fail("the image handed out for a pass with a mask");
+        if (!ReadBack11(device11.Get(), context.Get(), maskedOutput.Get(), texel) || texel)
+            return Fail("the output of a pass the game draws itself was written");
+    }
+    // A pass smaller than the screen, stretched by a draw after it (Dunia): its output has the scene's size.
+    ComPtr<ID3D11Texture2D> smallOutput;
+    if (!MakeColour(device11.Get(), kSize / 2, smallOutput, DXGI_FORMAT_R16G16B16A16_FLOAT)) return Fail("small HDR output");
+    masked.output = smallOutput.Get();
+    over.Reset();
+    if (opti_::TaaEvent11(masked, &OnScene) || over || std::strcmp(opti_::SceneWhy(), "pass_resource"))
+        return Fail("a smaller output passed for one of the screen's size");
+    masked.beside = false;
+    if (!opti_::TaaEvent11(masked, &OnScene) || !over || !gHandlerWrote || gHandlerTarget->GetDesc().Width != kSize)
+        return Fail("a pass the game stretches afterwards was refused");
+    // Unity's draw after it still gets its own kind of image.
+    view.Reset();
+    if (!opti_::ScaleEvent11(scale, &OnScene, &view) || !view || !gHandlerScene.upsideDown
+        || std::strcmp(opti_::SceneWhy(), "unity_scale_draw")) return Fail("Unity's scale draw after a stretched pass");
+    std::printf("stretched anti-aliasing passes passed\n");
     opti_::ForgetUpscaler();
 
     // No host attach or FG callbacks. A write on the side queue may reach

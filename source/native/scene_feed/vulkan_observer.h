@@ -57,6 +57,9 @@ void Begun(VkCommandBuffer command) noexcept;
 void PassBegins(VkCommandBuffer command, const VkRenderPassBeginInfo& info) noexcept;
 const VkRenderingInfo* EditRendering(const VkRenderingInfo* info, VkRenderingInfo& edited, VkRenderingAttachmentInfo& depth) noexcept;
 void RenderingBegins(VkCommandBuffer command, const VkRenderingInfo& info) noexcept;
+// The image a pass draws its depth into, for vulkan_camera.h. Null: it has none, or none of those followed here.
+void DepthOf(const VkRenderPassBeginInfo& info, VkImage& image, uint32_t& width, uint32_t& height) noexcept;
+void DepthOf(const VkRenderingInfo& info, VkImage& image, uint32_t& width, uint32_t& height) noexcept;
 void Drawn(VkCommandBuffer command, uint32_t draws) noexcept;
 void ClearedInside(VkCommandBuffer command, uint32_t count, const VkClearAttachment* attachments) noexcept;
 void ClearedDepth(VkImage image, float value) noexcept;

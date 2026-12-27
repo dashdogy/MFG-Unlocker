@@ -24,7 +24,9 @@
 // its flip-metering flag is set (setFlipConfig, 2.14.1/2.14.16), so a repeated
 // output inside one batch also requires a current observation on the exact
 // D3D12 presentation queue and a successful, ordered Present of the preceding
-// index (ampere_presentation.h). Other paths retain distinct outputs.
+// index (ampere_presentation.h). Where the mod has no layer on the output to see
+// that Present (OptiScaler's own Streamline), the observation alone decides
+// (AdmitsUnobserved). Other paths retain distinct outputs.
 namespace ampere_flip_metering
 {
 inline constexpr uint32_t kSetFlipConfig = 0xF3148C42u;
@@ -106,7 +108,8 @@ bool Observe(uint32_t version, uint32_t framesPerBatch, int32_t status) noexcept
 // SetFlipConfig is forwarded through the observer (flip-metering path only).
 void MarkObserving() noexcept;
 bool Observing() noexcept;
-// Telemetry only. This raw mode flag never authorizes an output reuse.
+// The last classified call was metered. Authorizes an output reuse only where
+// there is no presenter to observe (AdmitsUnobserved), telemetry elsewhere.
 bool Active() noexcept;
 
 struct Counters

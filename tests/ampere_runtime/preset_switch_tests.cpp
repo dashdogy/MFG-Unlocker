@@ -443,22 +443,28 @@ void RouteOwnedCases()
             reinterpret_cast<uintptr_t>(provider))));
     };
     {
-        std::lock_guard lock(gPresetCMutex);
-        for (auto& support : gPresetC)
-            if (!support.module || support.module == module) { support = {module, true}; break; }
+        std::lock_guard lock(gVersionsMutex);
+        for (auto& entry : gVersions)
+            if (!entry.module || entry.module == module) { entry = {module, {310, 9, 16}}; break; }
     }
     snapshot = status(0, true, module);
     Check(snapshot.observedPresetValid && snapshot.observedPreset == kPresetC && snapshot.overrideReads > 0
         && snapshot.providerReads > 0 && snapshot.presetCAvailable && snapshot.cachedReaderInstalled,
         "RTX 30/20 status: observed Preset C, its reads and C support come from the route's provider");
+    // presetletter.1: what DLSS-G says of its own feature comes before what the driver's answer means.
+    Check(snapshot.presetInUse == kPresetC, "preset in use: the configuration read names it for a checked version");
+    RecordInUse(module, kPresetA);
+    Check(ReadSnapshot(module).presetInUse == kPresetA, "preset in use: DLSS-G's own word comes first");
+    RecordInUse(module, 0);
+    Check(ReadSnapshot(module).presetInUse == kPresetC, "preset in use: without its word, the read again");
     snapshot = status(0, false, module);
     Check(!snapshot.observedPresetValid && snapshot.observedPreset == 0 && snapshot.providerReads == 0
         && !snapshot.presetCAvailable && !snapshot.cachedReaderInstalled,
         "without a selected provider the RTX 40/50 status stays empty, as before");
     {
-        std::lock_guard lock(gPresetCMutex);
-        for (auto& support : gPresetC)
-            if (support.module == module) support = {};
+        std::lock_guard lock(gVersionsMutex);
+        for (auto& entry : gVersions)
+            if (entry.module == module) entry = {};
     }
 
     const HMODULE other = reinterpret_cast<HMODULE>(0x7200000);

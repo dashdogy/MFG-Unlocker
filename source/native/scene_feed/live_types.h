@@ -31,6 +31,9 @@ struct SceneCapture
     CandidateCapture otherDepth, otherVelocity;
     ID3D12Resource* beforeUi = nullptr; // candidate only, evaluated against the actual display image
     D3D12_RESOURCE_STATES beforeUiState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    // offscreenhud.2: `beforeUi` is from before the game's last copy to the screen, which may change it (live12::RedrawLastCopy);
+    // and nothing was drawn over the picture on the screen at all this frame, so it is its own clean one.
+    bool beforeUiRaw = false, nothingOver = false;
     // The frame's main depth, values as the game wrote them.
     ID3D12Resource* depth = nullptr;
     DXGI_FORMAT depthRead = DXGI_FORMAT_UNKNOWN;   // what a shader view reads it with (live_policy::DepthReadFormat)
@@ -64,8 +67,14 @@ struct SceneCapture
     bool taaLeftOut = false;
     float gameJitterX = 0.0f, gameJitterY = 0.0f;
     uint32_t gameJitterPeriod = 0;
+    // respawn.1: this frame's camera offset as the vectors hold it (live11::Capture::vectorOffsetX), 0 where they hold none.
+    float vectorOffsetX = 0.0f, vectorOffsetY = 0.0f;
     // The game's anti-aliasing pass was found and ran on this frame (live11::Capture::taaKept): no DLSS on top of it.
     bool taaKept = false;
+    // kcdcamera.1: it was kept when it was last found, and this frame could not show it (live11::Capture::taaHidden).
+    bool taaHidden = false;
+    // listtaa.1: it is in the game's command lists and ran (live11::Capture::taaRecorded): no offset of ours below it.
+    bool taaRecorded = false;
     // unrealup.1, DirectX 12: the pass as the game recorded it, kept or left out: the part of its picture the scene
     // fills, and its output. 0: none found.
     uint32_t taaWidth = 0, taaHeight = 0, taaOutputWidth = 0, taaOutputHeight = 0;
@@ -76,8 +85,16 @@ struct SceneCapture
     // rows (live_policy::TurnCameraRows) where that depth is read mirrored, and drops it while [SceneFeed] CameraRead
     // is off or the camera disagrees with the game's own vectors (live_policy::CameraTrust).
     bool gameCameraKnown = false;
+    // camerasubmit.1 (DirectX 12): the game offsets its camera from frame to frame, or did since its chain is served. The feed's
+    // own offset has no place beside it, also where no scene is drawn (a loading screen, a menu).
+    bool gameCameraJitters = false;
     float gameCamera[11]{};
     bool gameCameraStored = false;
+    // camerasolve.1: the lens of the camera at this frame's scene draws (its focal lengths in NDC, live_policy::SceneCamera), and
+    // how it turned since the frame before (live_policy::CameraTurn), in the depth's own rows as gameCameraStored's camera.
+    // All there is of a camera whose matrix does not say where it is; the composer solves the rest (compose::Inputs::lensX).
+    bool gameLensKnown = false, gameTurnKnown = false;
+    float gameLens[2]{}, gameTurn[3]{};
 
     // For the periodic log line only.
     uint32_t depthTargets = 0;                     // scene-sized depth targets drawn to this frame

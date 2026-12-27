@@ -8,32 +8,38 @@ plugin, for both DLSS MFG and XeMFG. Use a current OptiScaler 10 build; the
 
 ## Which OptiScaler build
 
-MFG Unlocker V1.8.1 works with a current upstream OptiScaler 10 nightly,
+MFG Unlocker V1.8.2 works with a current upstream OptiScaler 10 nightly,
 nightly-20261122 or newer: DLSS MFG, XeMFG, and
 [XeMFG as OptiScaler's DLSS Frame Generation](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation),
 which is also how XeMFG runs in Vulkan games. The **MFG Unlocker** tab in
 OptiScaler's menu (OptiScaler's plugin tabs) needs a nightly from 4 November
 2026 on.
 
-**[OptiScaler for MFG Unlocker V1.8.1](https://github.com/dashdogy/OptiScaler/releases/tag/mfgunlocker-v1.8.1)**
-(dashdogy/OptiScaler) is needed for one thing: the **Plugin** FG input, through
-which MFG Unlocker feeds [games without DLSS](#scene-feed) to OptiScaler's
-upscalers and frame generation. Install OptiScaler as usual from its
-nightly-20261219, then replace `OptiScaler.dll` with the one from that release,
-keeping the name it was installed under. It also fixes crashes in DirectX 11
-games when frame generation starts, as in The Evil Within 2, or while
-OptiScaler's menu is open, missing upscaling in Vulkan games that look for NGX's
-extension list before starting it, and XeFG's Dynamic multiplier staying at 3x
-under V-Sync. If you use our V1.8.0 build, replace it with this one.
+**[OptiScaler for MFG Unlocker V1.8.2](https://github.com/dashdogy/OptiScaler/releases/tag/mfgunlocker-v1.8.2)**
+(dashdogy/OptiScaler) adds two things:
+
+- **[Switching frame generation while you play](#switch-while-you-play)**, without
+  a restart.
+- **The Plugin FG input**, through which MFG Unlocker feeds
+  [games without DLSS](#scene-feed) to OptiScaler's upscalers and frame
+  generation.
+
+Install OptiScaler as usual from its nightly-20261227, then replace
+`OptiScaler.dll` with the one from that release, keeping the name it was
+installed under. It also fixes crashes in DirectX 11 games when frame generation
+starts, as in The Evil Within 2, or while OptiScaler's menu is open, missing
+upscaling in Vulkan games that look for NGX's extension list before starting it,
+and XeFG's Dynamic multiplier staying at 3x under V-Sync. If you use our V1.8.0
+or V1.8.1 build, replace it with this one.
 
 The earlier build,
 [OptiScaler for MFG Unlocker V1.7.2](https://github.com/dashdogy/OptiScaler/releases/tag/mfgunlocker-v1.7.2),
 stays available. Keep it if you use Dynamic MFG with the `DLSSG` output, its
 **Use as FPS limit** option, or its game fixes that are not in OptiScaler yet:
-the V1.8.1 build has none of these.
+the V1.8.2 build has none of these.
 
 **Vulkan games with `FGOutput = XeFG`:** only the V1.7.2 build can do this, and
-it is deprecated. Before you move to the V1.8.1 build or a nightly, switch those
+it is deprecated. Before you move to the V1.8.2 build or a nightly, switch those
 games to
 [XeMFG as OptiScaler's DLSS Frame Generation](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation)
 (`FGOutput = DLSSG` and `FGNvngxReplacement = MFGUnlocker`). Otherwise the game
@@ -43,7 +49,8 @@ runs without generated frames and shows no error.
 
 1. Rename `MFGUnlocker.dll` to `MFGUnlocker.asi` and place it in OptiScaler's
    plugins folder (`OptiScaler\plugins` beside OptiScaler).
-2. In `OptiScaler.ini`, set `LoadAsiPlugins = true` under `[Plugins]`.
+2. OptiScaler loads plugins by default since nightly-20261221. With an older one,
+   set `LoadAsiPlugins = true` under `[Plugins]` in `OptiScaler.ini`.
 3. Choose the frame generation under `[FrameGen]`, then restart the game:
    - **DLSS MFG:** `FGOutput = DLSSG` and `FGNvngxReplacement = None`. Pick the
      multiplier with **Override DLSSG Ratio** in OptiScaler's menu.
@@ -73,12 +80,32 @@ Left at `auto`, OptiScaler uses an FSR replacement whenever it finds one, so set
 with MFG Unlocker it is also the one for RTX 30 and RTX 20. If it is greyed out,
 set it in `OptiScaler.ini` and restart.
 
+## Switch while you play
+
+With our V1.8.2 build, **FG Input** and **FG Output** in OptiScaler's menu change
+while the game runs. Point at an entry to see whether it **Applies immediately**
+or **Needs a restart**. The game freezes for a moment: one to three seconds for
+XeFG, and up to about five the first time you pick DLSSG.
+
+- **DirectX 12 games** switch between None, OptiFG, DLSSG and FSR FG as the
+  input, with any output except Flip Meter. After picking the FSR FG input, turn
+  the game's own FSR Frame Generation off and on once.
+- **DirectX 11 games** switch between None and OptiFG.
+- **A restart is still needed** in Vulkan games, and to pick **Plugin**, Nvngx or
+  XeFG as the input. A game that started with **Plugin** can switch away from it
+  and back. In exclusive fullscreen the output stays as it is; use borderless.
+- **XeFG as the output** also needs a restart once a DLSSG replacement from the
+  `custom` folder, such as dlssg-to-xefg, has generated frames.
+
+It costs one copy of each frame, and is on whenever an FG input is set.
+`LiveSwitching = false` under `[FrameGen]` turns it off.
+
 ## When upscaling or the provider is missing
 
 Some Vulkan games look for `NVSDK_NGX_VULKAN_RequiredExtensions` before
 starting NGX. If upscaling is missing at launch, check that the NGX proxy the
-game loaded exports this name. Our V1.7.2 OptiScaler build lacks it and our
-V1.8.1 build has it.
+game loaded exports this name. Our V1.7.2 OptiScaler build lacks it; our builds
+since V1.8.0 have it.
 
 If frames are generated but not by DLSS MFG, check
 [which generator is selected](#which-generator-makes-the-frames).
@@ -88,7 +115,7 @@ If frames are generated but not by DLSS MFG, check
 If the provider is listed but frame generation stays off, check the OptiScaler
 log from startup. A game and OptiScaler can each load a different
 `sl.dlss_g.dll`. If the same address and mapped path appear under both roles
-before a feature lookup fails, use our V1.8.1 build, which keeps one role per
+before a feature lookup fails, use our V1.8.2 build, which keeps one role per
 loaded module. Include the log from that launch and the
 [provider messages](xemfg.md#xemfg-as-optiscalers-dlss-frame-generation) when
 reporting a failure.

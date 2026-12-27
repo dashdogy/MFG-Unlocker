@@ -7,6 +7,8 @@
 #include "optiscaler_host.h"
 #include "optiscaler_menu_tab.h"
 #include "host_process_policy.h"
+#include "display_scaling.h"
+#include "overlay_application_imports.h"
 #include "session_diagnostics.h"
 #include "proxy_generated/proxy_export_names.h"
 #include "proxy_generated/renamable_names.h"
@@ -474,6 +476,30 @@ bool OwnsBackend() noexcept { return gOwnsBackend; }
 // capturing input.
 bool OverlayAllowed() noexcept { return gOwnsBackend && !optiscaler_host::UiHidden(); }
 
+namespace
+{
+constexpr int kUndecided = -1, kLogged = -2;
+std::atomic<int> gRealPixels{kUndecided}; // Then a display_scaling::Told, until its line is in the log.
+}
+
+void GiveGameRealPixels() noexcept
+{
+    const auto& feed = scene_feed::live::Config();
+    if (!feed.enabled || !feed.bridgeD3D11 || !feed.realPixels || optiscaler_host::Detected()
+        || gRealPixels.load(std::memory_order_acquire) != kUndecided) return;
+    gRealPixels.store(static_cast<int>(display_scaling::GiveRealPixels()), std::memory_order_release);
+}
+
+void LogGameRealPixels() noexcept
+{
+    int told = gRealPixels.load(std::memory_order_acquire);
+    if (told < 0 || !gRealPixels.compare_exchange_strong(told, kLogged, std::memory_order_acq_rel)) return;
+    if (told == static_cast<int>(display_scaling::Told::eGiven))
+        Log(L"Display scaling: this game does not say it knows Windows' display scaling, which would give it a smaller screen and window than there are; it gets real pixels ([SceneFeed] RealPixels=0 leaves it to Windows).");
+    else if (told != static_cast<int>(display_scaling::Told::eKnown))
+        Log(L"Display scaling: this game does not say it knows Windows' display scaling, and Windows did not take that from the mod. Above 100 % its picture may not fill the screen, and it may offer smaller resolutions only.");
+}
+
 HMODULE LoadSystemModule(const wchar_t* basename) noexcept
 {
     if (!basename || wcschr(basename, L'\\') || wcschr(basename, L'/'))
@@ -771,6 +797,14 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         single_module::Log(L"OptiScaler detected at startup; its menu owns the frame-generation controls unless optiScalerUi is \"rtxmfg\" (without the key, RTXMFG's tab in OptiScaler's menu offers Scene feed, the DLSS presets and DLSS 5 once OptiScaler hands its plugin API, else RTXMFG's shared menu when available; \"shared\" keeps RTXMFG's menu, \"optiscaler\" only the tab).");
         if (optiscaler_host::DefaultUiMode() == optiscaler_host::UiMode::Hidden)
             single_module::Log(L"ForzaTech executable: RTXMFG's menu stays hidden beside OptiScaler (no factory, swapchain or input wrapping) unless optiScalerUi is \"shared\".");
+    }
+    // displayscaling.1: before the game makes its window, and only where the DirectX 11 bridge may imitate its full screen.
+    // A launcher beside the game draws with something else and stays as it is. Where a DLL of the game's draws, as that
+    // DLL is loaded (displayscaling.2, ArmLinkedRenderer). The settings are read here either way, once.
+    if (scene_feed::live::Config().realPixels && single_overlay::application_imports::ExecutableLinks("d3d11.dll"))
+    {
+        single_module::GiveGameRealPixels();
+        single_module::LogGameRealPixels();
     }
     if (!MfgUnlockCoreEntry(instance, reason, reserved))
     {

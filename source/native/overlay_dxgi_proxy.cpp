@@ -33,6 +33,7 @@
 #if MFG_UNLOCK_XESS
 #include "overlay_back_buffers.h"
 #include "scene_feed/fullscreen_policy.h"
+#include "scene_feed/output_gamma.h"
 #include "scene_feed/closing_window.h"
 #include "scene_feed/fromsoft_screen.h"
 #include "scene_feed/discovery.h"
@@ -392,7 +393,7 @@ public:
         }
         // fromsoftres.6: FromSoftware's engine gets a borderless window for its exclusive fullscreen here too.
         namespace fp=scene_feed::fullscreen_policy;
-        const bool emulate=fp::EmulateSeat(scene_feed::live::Config().emulateFullscreen,scene_feed::fromsoft_screen::Detect());
+        const bool emulate=fp::EmulateSeat(scene_feed::live::Config().emulateFullscreen,scene_feed::fromsoft_screen::DetectCs());
         const auto creation=fp::AtCreation(emulate,!f||f->Windowed);
         DXGI_SWAP_CHAIN_FULLSCREEN_DESC windowed{};
         if (creationFullscreen&&creation.windowed&&!creationFullscreen->Windowed) {
@@ -1802,6 +1803,8 @@ public:
                 savedExStyle=GetWindowLongPtrW(hwnd,GWL_EXSTYLE);
                 windowSaved=GetWindowRect(hwnd,&savedRect)!=FALSE;
             }
+            // gammaramp.1: before the game can see that it is in fullscreen.
+            scene_feed::output_gamma::StandIn(scene_feed::output_gamma::Owner::eProxy,true,output.Get());
             const fp::Placement placement=PlaceBorderless(hwnd,display);
             {
                 std::lock_guard lock(fullscreenMutex);
@@ -1816,6 +1819,7 @@ public:
                 emulatedOutput.Reset();
                 emulatedFullscreen=false;
             }
+            scene_feed::output_gamma::StandIn(scene_feed::output_gamma::Owner::eProxy,false,nullptr);
             const bool restored=windowSaved;
             if (windowSaved) {
                 SetWindowLongPtrW(hwnd,GWL_STYLE,savedStyle);
@@ -2603,7 +2607,7 @@ void SceneHostChain(IDXGISwapChain* wrapped,bool emulate,bool startFullscreen,ID
         emulate&&startFullscreen?L", the chain asked for in fullscreen starts as a borderless window over the display":L"",
         tearing?L"on":L"off");
     single_module::Log(line);
-    if (emulate&&scene_feed::fromsoft_screen::Detect()) proxy->closingWindow=proxy->GameWindow();   // fromsoftres.7
+    if (emulate&&scene_feed::fromsoft_screen::DetectCs()) proxy->closingWindow=proxy->GameWindow();   // fromsoftres.7
     if (emulate&&startFullscreen) proxy->EmulateFullscreen(TRUE,output);
 }
 // V1.8 SceneFeed: a proxy over the chain the private Streamline returned for the game's window (scene_feed/

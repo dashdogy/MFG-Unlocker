@@ -31,8 +31,8 @@ FOCUS_STANDIN = {'factory-revision-menu', 'first-launch', 'first-launch-zh', 'fi
                  'interposer-entry-menu', 'interposer-host-menu', 'd3d11-menu', 'd3d11-mt-menu', 'd3d11-adapter-menu',
                  'd3d11-chain-menu', 'd3d11-after-d3d12', 'd3d12-with-d3d11-menu', 'engine-menu', 'keybinds-menu',
                  'unreadable-imports-menu', 'own-name-d3d11-menu', 'own-name-d3d11-adapter-menu',
-                 'd3d11-engine-menu', 'd3d11-engine-adapter-menu',
-                 'd3d11-early-parent-menu', 'd3d11-early-with-d3d12-menu'}
+                 'd3d11-engine-menu', 'd3d11-engine-adapter-menu', 'd3d11-linked-engine-menu',
+                 'd3d11-early-parent-menu', 'd3d11-early-with-d3d12-menu', 'd3d11-reshade-early-menu', 'd3d11-unaligned-menu'}
 # These move the real mouse through the low-level hook, raw input or DirectInput: only the real desktop proves them.
 FOCUS_CLAIM = {'directinput-menu', 'slowpump-menu', 'ownpump-menu', 'rawsink-menu'}
 
@@ -188,6 +188,12 @@ def main():
               ('keybinds-menu', 'WarpPresentHarness', 'keybinds-menu', 'winmm.dll')]
     # menuinput.1: what the game reads through DirectInput and raw input while the menu holds input.
     cases += [('menu-input-gate', 'MenuInputGateTests', '', 'winmm.dll')]
+    # overlayhooks.1: its hooks, alone and beside an overlay that checks its own on the same entries (EA's, Titanfall 2).
+    cases += [('menu-input-hooks', 'MenuInputHookTests', 'plain', 'winmm.dll'),
+              ('menu-input-hooks-overlay', 'MenuInputHookTests', 'overlay', 'winmm.dll'),
+              ('menu-input-hooks-overlay-through', 'MenuInputHookTests', 'overlay-through', 'winmm.dll')]
+    # displayscaling.1: real pixels for a program that does not know Windows' display scaling.
+    cases += [('display-scaling', 'DisplayScalingTests', '', 'winmm.dll')]
     cases += [('small-stack-resolver', 'SmallStackResolverTests', 'small-stack', 'winmm.dll')]
     # V1.8.1: a DXVK runtime's own Vulkan resolver reaches the menu's gateways; a DLL of the same name without DXVK's
     # version resource keeps the native entries.
@@ -198,10 +204,20 @@ def main():
     cases += [('engine-lookup', 'EngineLookupTests', 'engine-lookup', 'winmm.dll'),
               ('d3d11-engine-menu', 'D3D11PresentHarness', 'd3d11-engine-menu', 'winmm.dll'),
               ('d3d11-engine-adapter-menu', 'D3D11PresentHarness', 'd3d11-engine-adapter-menu', 'winmm.dll')]
+    # hiddenimports.1: a protected engine DLL, whose import table no header names (Far Cry 5). engine-lookup covers the
+    # table, this one the menu through it.
+    cases += [('d3d11-hidden-engine-menu', 'D3D11PresentHarness', 'd3d11-hidden-engine-menu', 'winmm.dll')]
+    # linkeddx11.1: an engine DLL that links D3D11CreateDevice and takes the factory from the device's adapter (Titanfall
+    # 2). engine-lookup covers its import and the display scaling, this one the menu through it.
+    cases += [('d3d11-linked-engine-menu', 'D3D11PresentHarness', 'd3d11-linked-engine-menu', 'winmm.dll')]
     # earlyparent.1: a game that links D3D11 and takes its factory from the enumerated adapter before it creates its device
     # (God of War, 2018), and the same executable with an upscaler's D3D12 device: the route is armed early, and once.
     cases += [('d3d11-early-parent-menu', 'D3D11LinkedPresentHarness', 'd3d11-early-parent-menu', 'winmm.dll'),
               ('d3d11-early-with-d3d12-menu', 'D3D11LinkedPresentHarness', 'd3d11-with-d3d12-menu', 'winmm.dll')]
+    # packeddx11.1 (Assassin's Creed Origins, GitHub issue 269): the first of those with a ReShade beside the game as
+    # dxgi.dll, and a packed executable whose import slots can't be written: the D3D11 device and factory entries are relayed.
+    cases += [('d3d11-reshade-early-menu', 'D3D11LinkedPresentHarness', 'd3d11-early-parent-menu', 'winmm.dll'),
+              ('d3d11-unaligned-menu', 'D3D11LinkedPresentHarness', 'd3d11-unaligned-menu', 'winmm.dll')]
     cases += [('log-retention', 'LogRetentionTests', 'retention', 'winmm.dll')]
     cases += [('interval-retention', 'LogRetentionTests', 'interval-retention', 'winmm.dll')]
     cases += [('log-location', 'LogRetentionTests', 'log-location', 'winmm.dll')]
@@ -247,16 +263,26 @@ def main():
     unrouted = {'ownpump-menu', 'rawsink-menu'}
     # dx11menu.1: the D3D11 chains got the DirectX 11 renderer.
     d3d11_menus = {'d3d11-menu', 'd3d11-mt-menu', 'd3d11-adapter-menu', 'd3d11-chain-menu',
-                   'own-name-d3d11-menu', 'own-name-d3d11-adapter-menu', 'd3d11-engine-menu', 'd3d11-engine-adapter-menu'}
+                   'own-name-d3d11-menu', 'own-name-d3d11-adapter-menu', 'd3d11-engine-menu', 'd3d11-engine-adapter-menu',
+                   'd3d11-hidden-engine-menu', 'd3d11-linked-engine-menu'}
     # enginedll.1: what the log must say about the DLLs that look DirectX up themselves.
     engine_lines = {name: ('renderer-imports result=armed (engine)',)
-                    for name in ('engine-lookup', 'd3d11-engine-menu', 'd3d11-engine-adapter-menu')}
+                    for name in ('engine-lookup', 'd3d11-engine-menu', 'd3d11-engine-adapter-menu', 'd3d11-hidden-engine-menu')}
     engine_lines['engine-lookup'] += ('result=left-native reason=named_as_a_windows_dll',
-                                      'result=left-native reason=exports_directx_itself')
+                                      'result=left-native reason=exports_directx_itself',
+                                      # hiddenimports.1: every entry taken, one that holds a stub, and none filled
+                                      'unlisted-imports tables=1 entries=4 taken=4', 'unlisted-imports tables=1 entries=4 taken=3',
+                                      'left-native symbol=CreateDXGIFactory1', 'in=StubEngine.dll', 'in=no_module')
+    engine_lines['d3d11-hidden-engine-menu'] += ('unlisted-imports tables=1 entries=4 taken=4',)
+    # linkeddx11.1: the renderer that links D3D11, and the real pixels the game gets with it (displayscaling.2).
+    linked_lines = ('renderer-imports result=armed (linked) imports=1 published=1', 'Display scaling: this game does not say')
+    engine_lines['engine-lookup'] += linked_lines
+    engine_lines['d3d11-linked-engine-menu'] = linked_lines
     # and the route each case must have taken.
     d3d11_routes = {'d3d11-adapter-menu': 'adapter-parent entry armed from application D3D11 device adapter',
                     'own-name-d3d11-adapter-menu': 'adapter-parent entry armed from application D3D11 device adapter',
                     'd3d11-engine-adapter-menu': 'adapter-parent entry armed from application D3D11 device adapter',
+                    'd3d11-linked-engine-menu': 'adapter-parent entry armed from application D3D11 device adapter',
                     'd3d11-chain-menu': 'MFG_PROXY_UI state=active boundary=d3d11-swapchain-return',
                     'd3d11-after-d3d12': 'DirectX 11 swap chain in a D3D12 or Vulkan application',
                     'd3d11-with-d3d12-menu': 'DirectX 11 game with a DirectX 12 device of its own',
@@ -268,8 +294,14 @@ def main():
     d3d11_menus.add('d3d11-with-d3d12-menu')
     # earlyparent.1: armed from the enumerated adapter, and by nothing after it. Every other case keeps its own route: the
     # line must not appear in a D3D12 application, beside OptiScaler, or where D3D11 is not linked.
-    early_parent = {'d3d11-early-parent-menu', 'd3d11-early-with-d3d12-menu'}
+    early_parent = {'d3d11-early-parent-menu', 'd3d11-early-with-d3d12-menu', 'd3d11-reshade-early-menu'}
     d3d11_menus |= early_parent
+    # packeddx11.1: what the log must say about the packed executable's imports.
+    packed_lines = {'d3d11-unaligned-menu': ('MFG_UNALIGNED_IMPORT prepared symbol=D3D11CreateDevice caller=main-executable',
+                                             'MFG_UNALIGNED_IMPORT prepared symbol=CreateDXGIFactory1 caller=main-executable',
+                                             'MFG_PROXY_UI deferred factory imports armed outside the loader: no Streamline')}
+    d3d11_menus |= set(packed_lines)
+    d3d11_routes.update({name: 'adapter-parent entry armed from application D3D11 device adapter' for name in packed_lines})
     d3d11_routes['d3d11-early-with-d3d12-menu'] = d3d11_routes['d3d11-with-d3d12-menu']
     # noslfactory.1: which boundary armed the factory imports DllMain deferred. With sl.interposer.dll beside the
     # executable (MSFS 2024's layout) they stay with slInit; with no Streamline (Elden Ring) the first boundary outside
@@ -302,7 +334,7 @@ def main():
                          'ControlWrapperFixture.dll', 'ExistingOverlayFixture.dll', 'ScopedCallerFixture.dll', 'EngineFactoryFixture.dll',
                          'OptiScalerHostFixture.dll', 'OptiScalerMenuTabFixture.dll', 'FakeNvapiFixture.dll', 'MaximumClampFixture.dll',
                          'RendererHostFixture.dll', 'RendererDynamicFixture.dll'):
-            if filename == 'sl.interposer.dll' and name in no_interposer | early_parent:
+            if filename == 'sl.interposer.dll' and name in no_interposer | early_parent | set(packed_lines):
                 continue
             shutil.copy2(harness/filename, destination/filename)
         for filename in ('LateEngineFixture.dll', 'sl.enginefixture.dll'):
@@ -311,7 +343,8 @@ def main():
             for filename in ('DxvkRuntimeFixture.dll', 'DxvkImpostorFixture.dll'):
                 shutil.copy2(harness/filename, destination/filename)
         if name in engine_lines:
-            for filename in ('EngineLookupFixture.dll', 'EngineLinkedFixture.dll', 'EngineWrapperFixture.dll'):
+            for filename in ('EngineLookupFixture.dll', 'EngineLinkedFixture.dll', 'EngineWrapperFixture.dll',
+                             'EngineHiddenFixture.dll'):
                 shutil.copy2(harness/filename, destination/filename)
         if (harness/'hotpatch'/'sl.interposer.dll').is_file():
             (destination/'hotpatch').mkdir()
@@ -320,6 +353,8 @@ def main():
         if (harness/'streamline1'/'sl.interposer.dll').is_file():
             (destination/'streamline1').mkdir()
             shutil.copy2(harness/'streamline1'/'sl.interposer.dll', destination/'streamline1'/'sl.interposer.dll')
+        if name == 'd3d11-reshade-early-menu':
+            shutil.copy2(harness/'ReShadeDxgiFixture.dll', destination/'dxgi.dll')
         candidate = destination/proxy
         shutil.copy2(dll, candidate)
         if mode.startswith('xefg-'):
@@ -391,6 +426,7 @@ def main():
             row = dict(name=label, pid=process.pid, exit=code, focus=focus, seconds=seconds,
                        passed=code == 0 and not any(line.startswith('FAIL ') for line in text.splitlines()),
                        assertions=sum(line.startswith('PASS ') for line in text.splitlines()),
+                       notChecked=[line for line in text.splitlines() if line.startswith('NOT CHECKED ')],
                        dllSHA256=sha(candidate), harnessSHA256=sha(Path(command[0])), directory=str(destination))
             log = destination/(label+'.runtime.log')
             log = log.read_bytes().decode('utf-16' if log.read_bytes()[:2] == b'\xff\xfe' else 'utf-8', errors='replace') if log.is_file() else ''
@@ -418,6 +454,9 @@ def main():
             if label in engine_lines:
                 row['engineLogged'] = all(text in log for text in engine_lines[label])
                 row['passed'] &= row['engineLogged']
+            if label in packed_lines:
+                row['packedImports'] = all(text in log for text in packed_lines[label])
+                row['passed'] &= row['packedImports']
             if label in d3d11_absent:
                 row['d3d11Absent'] = not any(text in log for text in d3d11_absent[label])
                 row['passed'] &= row['d3d11Absent']
@@ -475,7 +514,11 @@ def main():
             run_case(*case)
     if failed:
         raise SystemExit(f'Failed {", ".join(failed)}: see {output}')
-    print(f'COMPLETE cases={len(rows)} assertions={sum(row["assertions"] for row in rows)}')
+    for row in rows:
+        for line in row.get('notChecked', []):
+            print(f'{row["name"]}: {line}')
+    print(f'COMPLETE cases={len(rows)} assertions={sum(row["assertions"] for row in rows)}'
+          f' not_checked={sum(len(row.get("notChecked", [])) for row in rows)}')
 
 
 if __name__ == '__main__':

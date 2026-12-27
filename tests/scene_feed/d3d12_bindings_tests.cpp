@@ -115,6 +115,15 @@ void TestStream()
     D3D12_SHADER_BYTECODE shader{};
     bool compute = true;
     CHECK(StreamShader(desc, shader, compute) && !compute && shader.pShaderBytecode == &ps && shader.BytecodeLength == sizeof(ps));
+    stream.formats.formats.NumRenderTargets = 1;
+    stream.formats.formats.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    stream.mask.mask = 5;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC output{};
+    StreamOutput(desc, output);     // what a stream leaves out is at the default
+    CHECK(output.NumRenderTargets == 1 && output.RTVFormats[0] == DXGI_FORMAT_R8G8B8A8_UNORM && output.SampleMask == 5 && output.SampleDesc.Count == 1
+        && output.PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && !output.DepthStencilState.DepthEnable && !output.BlendState.RenderTarget[0].BlendEnable
+        && output.BlendState.RenderTarget[0].RenderTargetWriteMask == D3D12_COLOR_WRITE_ENABLE_ALL);
+    stream.mask.mask = ~0u;
     stream.vs.tag = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
     CHECK(StreamShader(desc, shader, compute) && !compute && shader.pShaderBytecode == &ps);
     stream.cs.shader = {&cs, sizeof(cs)};

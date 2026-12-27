@@ -48,8 +48,12 @@ bool Capture(ID3D12GraphicsCommandList* list, live::SceneCapture& out) noexcept;
 void EndFrame() noexcept;
 void PresentedTexture(ID3D12Resource* target) noexcept;
 void MotionAudit(uint64_t key, bool accepted) noexcept;
+void MotionStands(uint64_t key) noexcept;   // choicehold.1: its proof still stands, and it was drawn in this frame
 void DepthAudit(uint64_t key) noexcept;
 uint64_t PassLayout() noexcept;
+// offscreenhud.2: the picture before the interface that the game had in its own texture (SceneCapture::beforeUiRaw) is not what its last
+// copy makes of it on the screen. From here on that copy is recorded once more from it. Until the chain or its size changes.
+void RedrawLastCopy() noexcept;
 
 // Sub-pixel jitter for DLSS / DLAA (V1.8). This is the one thing the observer changes in what the game draws, and
 // only while the feed asks for it: with a non-zero offset set, a viewport the game sets (or has set) while the
@@ -65,10 +69,13 @@ void SetJitter(float x, float y) noexcept;
 // mipbias.1: the texture mip bias, in hundredths of a mip level, while the feed's DLSS upscales (0: none). A sampler
 // mip_bias::Classify says is a material's is made (CreateSampler, CreateSampler2) with it added to the game's own bias,
 // and a copy of one the game made (CopyDescriptors, CopyDescriptorsSimple) is written again with it where the one it
-// came from carries another. Descriptors already in place are never written: those keep their bias until the game
-// writes them again. Static samplers in root signatures are left alone. Called by the feed every frame; held at 0
+// came from carries another. mipbias.2: what the game had put into a shader-visible heap before that, and has not written again
+// some frames later (mip_bias::Renewal), is written again in place, with the game's submissions held and every queue idle.
+// Static samplers in root signatures are left alone. Called by the feed every frame, on the presenting thread; held at 0
 // without a chain or when the samplers' hooks could not be placed.
 void SetMipBias(int32_t centi) noexcept;
+// mipbias.2: whether the game drew into a depth with a root signature that has a material's static sampler: its bias is the game's.
+bool MipBiasFixed() noexcept;
 // Whether the samplers' hooks are placed (the bias can be applied at all).
 bool MipBiasHooked() noexcept;
 // One line for the feed's log: the bias, the samplers made per verdict, copies written again.
@@ -166,6 +173,13 @@ void SetTaaEvent(bool on) noexcept;
 // makes (which places the hooks only where the feed is wanted, as from a gateway). An earlier enumeration without
 // d3d12.dll can be followed by another once the game has loaded it. Does nothing once the hooks are placed.
 void WatchDeviceCreation() noexcept;
+
+// queueshare.1: one more of this module's at the queues' submissions, DLSS 5 (dlss5.h SetQueueShare), which cannot hook a method
+// the observer hooked. Where `target` is that method, `inner` is called in the runtime's place from then on, outside the
+// observer's locks but for the shared one of a submission, whether or not a chain is attached, and `original` is the runtime's.
+// One at a time; false otherwise.
+using SubmitFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+bool ShareSubmit(void* target, SubmitFn inner, SubmitFn* original) noexcept;
 
 #if defined(MFG_SCENEFEED_TESTING)
 namespace testing

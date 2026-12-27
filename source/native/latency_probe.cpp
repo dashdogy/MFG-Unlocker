@@ -274,10 +274,11 @@ void LogReadout(const latency_monitor::Stats& stats) noexcept
     // seatlatency.2: frames started at the game's input pump (input=/1000 of the window; input_starts= measured), how
     // their pump was found (same_thread, ahead = one frame back on the game thread, bumped), and hand-overs while the
     // pumps were not one per hand-over (uneven).
-    wchar_t line[896]{};
+    // flipfloor.1: flips known only not to be before their Present (floored=); with every first flip such a one, state=5.
+    wchar_t line[928]{};
     swprintf_s(line, L"Latency monitor: state=%u frames=%u widened=%u mean=%.1f ms 1%%high=%.1f ms real=%.1f ms "
         L"game=%.1f fg=%.1f display=%.1f ms exact=%u/1000 measured=%llu no_start=%llu no_flip=%llu no_outputs=%llu "
-        L"implausible=%llu (before_start=%llu before_present=%llu too_long=%llu) clamped=%llu between=%llu "
+        L"implausible=%llu (before_start=%llu before_present=%llu too_long=%llu) clamped=%llu between=%llu floored=%llu "
         L"inferred=%llu unassigned=%llu overwritten=%llu resyncs=%llu input=%u/1000 input_starts=%llu "
         L"(same_thread=%llu ahead=%llu bumped=%llu uneven=%llu) pump_thread=%lu",
         static_cast<uint32_t>(stats.state), stats.frames, stats.widened ? 1u : 0u, Microseconds(stats.meanFirst) / 1000.0,
@@ -289,6 +290,7 @@ void LogReadout(const latency_monitor::Stats& stats) noexcept
         static_cast<unsigned long long>(counters.implausible), static_cast<unsigned long long>(counters.beforeStart),
         static_cast<unsigned long long>(counters.beforePresent), static_cast<unsigned long long>(counters.tooLong),
         static_cast<unsigned long long>(counters.clamped), static_cast<unsigned long long>(counters.interpolated),
+        static_cast<unsigned long long>(counters.floored),
         static_cast<unsigned long long>(counters.inferred), static_cast<unsigned long long>(counters.unassigned),
         static_cast<unsigned long long>(counters.overwritten), static_cast<unsigned long long>(gResyncs),
         stats.inputPermille, static_cast<unsigned long long>(counters.inputStarts),

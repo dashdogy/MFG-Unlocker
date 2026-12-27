@@ -208,6 +208,8 @@ def flip_times(outputs: list[Output], stats_by_output: dict[int, Event], frequen
                 placed = from_flip + (t1 - from_flip) * (present - from_present) // (p1 - from_present)
                 output = by_count.get((chain, present))
                 if output is not None:
+                    # flipfloor.1: before its Present began: the earliest it can have been up, not when it was.
+                    coverage["floored"] += placed < output.event.qpc
                     placed = max(placed, output.event.qpc)
                 if placed > t1:
                     continue

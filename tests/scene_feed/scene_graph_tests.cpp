@@ -5,6 +5,7 @@
 #include "scene_feed/view_table.h"
 #include <cstring>
 #include <cstdio>
+#include <initializer_list>
 #include <memory>
 
 using namespace scene_feed;
@@ -120,6 +121,65 @@ void Replay(bool compute)
     DepthUse picks[] = {{101,70},{103,2000}};
     CHECK(picker.Update(picks,2) == 103);
     CHECK(picker.Update(picks,2,d.Depth()) == 101);
+}
+
+// choicehold.1: a proof that stands keeps its texture in use for as long as it does. It neither holds a texture against the pass
+// found, nor keeps others from being compared with it.
+void StandingProof()
+{
+    g::Discovery d;
+    d.feedback.Observe(104,true,10);
+    CHECK(d.Preferred(true,249) == 104 && !d.Preferred(true,250));   // the proof alone, as before
+    for (uint64_t frame = 11; frame <= 2000; ++frame) {
+        d.Stands(104,frame);
+        CHECK(d.Preferred(true,frame) == 104);
+    }
+    CHECK(d.Preferred(true,2239) == 104 && !d.Preferred(true,2240));
+    // Compared with others again once its proof is 240 frames old, whether it stands or not.
+    CHECK(!d.Alternative(pool,4,true,104,128) && d.Alternative(pool,4,true,104,320) == 102);
+    // The word of a texture that was not the one proven last says nothing.
+    d.Stands(102,3000);
+    CHECK(!d.Preferred(true,3000));
+    // Back after a long time: the proof still stands.
+    d.Stands(104,5000);
+    CHECK(d.Preferred(true,5000) == 104);
+    // Another is proven: the one before has no say any more.
+    d.feedback.Observe(102,true,5001);
+    d.Stands(104,5002);
+    CHECK(d.Preferred(true,5002) == 102 && !d.Preferred(true,5241));
+    // Rejected: nor has it then.
+    d.feedback.Observe(104,true,6000);
+    d.Stands(104,6001);
+    d.feedback.Observe(104,false,6002);
+    d.Stands(104,6003);
+    CHECK(!d.Preferred(true,6003));
+
+    // The anti-aliasing found reads others (102), and the proven ones (104) only lead to the screen by another way: the pass gets
+    // its own once the proof is 240 frames old, however long that stands.
+    g::Discovery followed;
+    const auto frame = [&followed](uint64_t number) {
+        g::Step geometry, blur;
+        geometry.depth = 1;
+        geometry.Write(5);
+        followed.trace.Record(geometry);
+        blur.kind = g::Kind::Pixel;
+        blur.preserves = true;
+        blur.Read(4);
+        blur.Write(5);
+        followed.trace.Record(blur);
+        followed.trace.Record(Temporal(34,5,6,2,true));
+        followed.trace.Transfer(89,6);
+        followed.trace.Transfer(8,6);
+        followed.Finish(8,pool,std::size(pool),number);
+    };
+    for (uint64_t number = 0; number < 4; ++number) frame(number);
+    CHECK(followed.Motion() == 102 && followed.last.Linked(104) && !followed.MotionFits(104));
+    followed.feedback.Observe(104,true,4);
+    for (uint64_t number = 5; number < 300; ++number) {
+        followed.Stands(104,number);
+        frame(number);
+        CHECK(followed.Preferred(true,number) == (number < 244 ? 104u : 102u));
+    }
 }
 
 void Cache()
@@ -469,6 +529,15 @@ void ScreenLayers()
     CHECK(boundary.Complete(11) && !boundary.Complete(12));
     CHECK(boundary.Observe(11,Draw::Unknown,6,1) == Step::Cancel && !boundary.Complete(11));
     CHECK(Storage(DXGI_FORMAT_R8G8B8A8_TYPELESS) == DXGI_FORMAT_UNKNOWN);
+    // apartlayer.1: which of the pictures the last pass joins is the interface.
+    uint32_t score = 0;
+    for (uint32_t i = 0; i < kSureApart; ++i) score = Apartness(score,{16,2,0,true});
+    CHECK(score == kSureApart);
+    CHECK(Apartness(score,{0,0,0,true}) == score);            // it is hidden
+    CHECK(Apartness(score,{20,0,1,true}) == score);           // a menu with a background of its own
+    CHECK(Apartness(score,{16,2,0,false}) == score - 1);      // nobody clears it: a scene with things laid over it
+    CHECK(Apartness(score,{16,400,0,true}) == score - 1);     // a scene drawn there
+    CHECK(Apartness(0,{0,0,1,true}) == 0 && Apartness(0,{3,0,0,false}) == 0 && Apartness(30,{16,0,0,true}) == 30);
     Proof proof;
     std::array<uint32_t,kPoints> grid{};
     auto paint = [&](uint32_t n,uint32_t start,uint32_t count,uint32_t luma) {
@@ -478,7 +547,7 @@ void ScreenLayers()
     };
     for (unsigned i = 1; i < 8; ++i) CHECK(!paint(i,4,50,128)); // no movement
     for (unsigned i = 8; i < 13; ++i) CHECK(paint(i,4,50,10*i) == (i >= 10));
-    CHECK(!paint(13,80,50,130));
+    CHECK(paint(13,80,50,130));   // a part of it slides
     for (unsigned i = 14; i < 20; ++i) CHECK(!paint(i,0,kPoints,10*i));
     for (unsigned i = 20; i < 25; ++i) CHECK(paint(i,4,50,10*i) == (i >= 23));
     CHECK(!proof.Ready(23) && proof.Ready(25) && !proof.Ready(37));
@@ -488,6 +557,79 @@ void ScreenLayers()
     CHECK(!proof.Count(50,51,51,400,39));
     CHECK(!proof.Count(kPoints+1,0,0,0,40));
     CHECK(!proof.Count(300,200,300,kPoints,41));
+    // offscreenhud.1: an interface that comes and goes. While nothing is over the picture it is its own clean one, and when the
+    // interface is there again the proof goes on; what spreads over the whole picture then still ends it.
+    Proof shy;
+    CHECK(!shy.Count(0,0,0,0,1) && !shy.Count(0,0,0,500,2) && shy.Count(1,0,0,500,3) && shy.Count(0,0,1,500,4));
+    CHECK(shy.Count(50,0,0,500,5) && shy.Count(50,50,50,500,6) && shy.Count(0,0,50,500,7));
+    CHECK(!shy.Count(kPoints,0,0,0,8) && !shy.Count(50,50,kPoints,0,9));
+    Proof moves;
+    for (uint64_t i = 1; i <= 4; ++i) moves.Count(0,0,0,500,i);
+    CHECK(moves.Count(50,0,0,500,5));
+    // steadylayer.1: something that slides in is let go by for 16 frames, and what never stays where it is is no interface.
+    for (uint64_t i = 6; i < 22; ++i) CHECK(moves.Count(50,2,50,500,i));
+    CHECK(!moves.Count(50,2,50,500,22) && !moves.Count(50,2,50,500,23));
+    Proof slides;
+    for (uint64_t i = 1; i <= 5; ++i) slides.Count(50,i > 1 ? 50 : 0,i > 1 ? 50 : 0,500,i);
+    CHECK(slides.Ready(5));
+    for (uint64_t i = 6; i < 46; ++i) CHECK(slides.Count(50,i % 2 ? 50 : 2,50,500,i));   // half the time it stands
+    CHECK(!slides.Count(kPoints,50,50,0,46));                                              // over all of the picture it is none
+    Proof never;
+    for (uint64_t i = 1; i < 30; ++i) CHECK(!never.Count(50,2,i > 1 ? 50 : 2,500,i));
+
+    // Which texture a full-screen draw makes its picture from, on a screen of 3840 x 2160.
+    constexpr auto light = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    constexpr auto plain = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const auto from = [](std::initializer_list<Read> reads) { return Picture(reads.begin(),uint32_t(reads.size()),3840,2160); };
+    CHECK(from({}) == kNoPicture && from({{1,512,512,plain},{2,960,540,light}}) == kNoPicture);
+    CHECK(from({{1,512,512,plain},{2,3840,2160,light}}) == 1 && from({{1,1920,1080,plain}}) == 0);
+    CHECK(from({{1,1920,1080,light},{2,3840,2160,light},{3,960,540,light}}) == 1);             // with its bloom
+    CHECK(from({{1,3840,2160,light},{2,3840,2160,plain}}) == kSeveralPictures);                  // the interface beside the scene
+    CHECK(from({{1,1920,1080,light},{2,3840,2160,plain}}) == kSeveralPictures);
+    CHECK(from({{1,3840,2160,light},{2,3840,2160,light}}) == kSeveralPictures);
+    Offscreen texture;
+    CHECK(texture.Whole() && !texture.Kept());                                                    // written without a draw
+    CHECK(texture.Draw(false) == Step::Ignore && !texture.Whole());                              // a scene drawn there itself
+    CHECK(texture.Draw(true) == Step::Cancel && texture.Whole() && !texture.Kept());
+    CHECK(texture.Draw(false) == Step::Save && !texture.Whole() && !texture.Kept());
+    texture.saved = true;
+    CHECK(texture.Draw(false) == Step::Continue && texture.Kept());
+    CHECK(texture.Draw(true) == Step::Cancel && texture.Whole() && !texture.Kept());
+    texture.id = 7;
+    texture.Draw(false);
+    texture.Clear();
+    CHECK(texture.Whole() && texture.id == 7);
+
+    // offscreenhud.2: the same frame out of several lists, in the order they run.
+    const auto list = [](bool picture, uint32_t over, bool saved) {
+        ListShare share;
+        if (picture) share.Draw(true);
+        for (uint32_t i = 0; i < over; ++i) if (share.Draw(false) == Step::Save) share.saved = saved;
+        return share;
+    };
+    const auto sum = [](std::initializer_list<ListShare> lists) {
+        Frame frame;
+        for (const auto& one : lists) frame.Add(one);
+        return frame;
+    };
+    CHECK(sum({}).Whole() && sum({list(true,0,false)}).Whole() && !sum({list(false,3,true)}).Whole());
+    CHECK(sum({list(true,2,true)}).Kept() && !sum({list(true,2,true)}).guessed && !sum({list(true,2,false)}).Kept());
+    CHECK(sum({list(true,0,false),list(false,4,true)}).Kept() && sum({list(true,0,false),list(false,4,true)}).guessed);
+    CHECK(sum({list(true,1,true),list(false,4,true)}).Kept() && !sum({list(true,1,true),list(false,4,true)}).guessed);
+    CHECK(!sum({list(true,0,false),list(false,1,true),list(false,1,true)}).Kept());               // the second took the same image
+    CHECK(sum({list(true,0,false),list(false,1,true),list(false,1,false)}).Kept());
+    CHECK(sum({list(true,1,false),list(true,1,true)}).Kept() && sum({list(false,1,true),list(true,0,false)}).Whole());
+    ListShare gone = list(true,1,true);
+    gone.Lose();
+    CHECK(gone.Draw(false) == Step::Ignore && !sum({gone}).Whole() && !sum({list(true,1,true),gone}).Kept());
+    CHECK(gone.Draw(true) == Step::Cancel && sum({gone}).Whole());
+    CHECK(Holds(DXGI_FORMAT_R8G8B8A8_TYPELESS,DXGI_FORMAT_R8G8B8A8_UNORM) && Holds(light,light) && !Holds(light,plain));
+    Proof known;
+    known.Quiet(1);
+    known.Quiet(2);
+    CHECK(!known.Ready(2));
+    known.Quiet(3);
+    CHECK(known.Ready(3) && known.Count(50,0,0,500,4) && known.Count(50,0,50,500,5));
 }
 
 void Viewports()
@@ -823,8 +965,151 @@ static void TiedDepth()
     CHECK(d.Depth() == 101 && d.Preferred(false,304) == 101 && d.Accepts(pass,101,102));
 }
 
+// tracedturns.1: Elden Ring (its log, 26 Dec 2026). The game draws its vectors into one texture (102, what the feed takes for the
+// scene's), a pass widens them into one of two others in turns (105, 106), and the anti-aliasing reads this frame's of those,
+// with the last frame's beside it.
+void VectorsInTurns()
+{
+    constexpr g::Id kRaw = 2, kTurns[2] = {21, 22}, kOther = 4, kMask = 30;
+    const auto antialiasing = [&](unsigned turn) {
+        g::Step pass = Temporal(34, 5, 6, kTurns[turn], false);
+        pass.Read(kTurns[turn ^ 1]);
+        pass.Read(kMask);
+        return pass;
+    };
+    const auto widen = [&](unsigned turn, g::Id from) {
+        g::Step pass;
+        pass.kind = g::Kind::Pixel;
+        pass.pipeline = 33;
+        pass.Read(1);
+        pass.Read(from);
+        pass.Write(kMask);
+        pass.Write(kTurns[turn]);
+        return pass;
+    };
+    const auto frame = [&](g::Discovery& d, uint64_t number, g::Id from) {
+        const unsigned turn = unsigned(number & 1);
+        // Only what is drawn into this frame has draws: the other one of the two holds the last frame's.
+        const g::Candidate candidates[] = {{1, 101, false, 900, 0}, {kRaw, 102, true, 35, 6}, {kOther, 104, true, 700, 2},
+            {kTurns[0], 105, true, turn == 0 ? 1u : 0u, 6}, {kTurns[1], 106, true, turn == 1 ? 1u : 0u, 6}};
+        g::Step geometry;
+        geometry.depth = 1;
+        geometry.preserves = true;
+        geometry.Write(5);
+        d.trace.Record(geometry);
+        geometry.write[0] = kRaw;
+        d.trace.Record(geometry);
+        d.trace.Record(widen(turn, from));
+        d.trace.Record(antialiasing(turn));
+        d.trace.Transfer(89, 6);
+        d.trace.Transfer(8, 6);
+        d.Finish(8, candidates, std::size(candidates), number);
+    };
+    g::Discovery d;
+    for (uint64_t i = 0; i < 6; ++i) {
+        frame(d, i, kRaw);
+        CHECK(d.last.temporal == 1 && !d.last.incomplete && d.last.passMotion == 105 + (i & 1));
+        CHECK(d.last.madeFromCount == 1 && d.last.madeFrom[0] == 102);
+        CHECK(!d.Motion());   // never the same one twice
+        CHECK(d.MotionFits(102) && d.MotionFits(105 + (i & 1)) && !d.MotionFits(105 + ((i & 1) ^ 1)) && !d.MotionFits(104) && !d.MotionFits(0));
+        // The pass of the next frame, from the second one on, with the vectors the feed took; not with others of the frame's.
+        const g::Step next = antialiasing(unsigned(i & 1) ^ 1);
+        CHECK(d.Accepts(next, 101, 102) == (i >= 1) && !d.Accepts(next, 101, 104) && !d.Accepts(next, 101, 0));
+    }
+    // Widened from other vectors than the feed's: not its pass.
+    g::Discovery elsewhere;
+    for (uint64_t i = 0; i < 4; ++i) frame(elsewhere, i, kOther);
+    CHECK(elsewhere.MotionFits(104) && !elsewhere.MotionFits(102) && !elsewhere.Accepts(antialiasing(0), 101, 102));
+    // A frame that could not be followed lets go of it.
+    d.trace.Invalidate("test");
+    d.Finish(8, nullptr, 0, 6);
+    CHECK(!d.MotionFits(102) && !d.Accepts(antialiasing(1), 101, 102));
+}
+
+// tsaamask.1: Titanfall 2's frame. Its anti-aliasing draws a picture and a mask beside it, two textures of each in turns, and what
+// comes after reads both on the way to the screen. The picture's place is the one meant.
+void MaskBesideAntialiasing()
+{
+    const auto pass = [](uint64_t frame, bool compute, bool masks, bool history = true) {
+        const g::Id now = g::Id(60 + frame % 2), before = g::Id(60 + (frame + 1) % 2);
+        EffectRead reads[6]{};
+        const auto read = [&](uint32_t at, g::Id id, DXGI_FORMAT format, bool drawn, bool drawnBefore) {
+            reads[at].id = id;
+            reads[at].width = 3840;
+            reads[at].height = 2160;
+            reads[at].format = format;
+            reads[at].drawn = drawn;
+            reads[at].drawnBefore = drawnBefore;
+        };
+        read(0, 5, DXGI_FORMAT_R16G16B16A16_TYPELESS, true, true);
+        read(1, before, DXGI_FORMAT_R16G16B16A16_TYPELESS, false, true);
+        read(2, 40, DXGI_FORMAT_R8_TYPELESS, true, true);
+        read(3, before + 10, DXGI_FORMAT_R8_TYPELESS, false, history);
+        read(4, 2, DXGI_FORMAT_R16G16_TYPELESS, true, true);
+        reads[4].vectors = true;
+        read(5, 1, DXGI_FORMAT_R24G8_TYPELESS, false, false);
+        const EffectWrite writes[2]{{now, 3840, 2160, DXGI_FORMAT_R16G16B16A16_TYPELESS}, {now + 10, 3840, 2160, DXGI_FORMAT_R8_TYPELESS}};
+        return g::Describe(compute, 34, reads, 6, writes, 2, masks);
+    };
+    // Below the full size the pass writes the depth too, and its draw is noted a second time as one of the scene's (kDrawn). Replaced,
+    // its picture is no history any more (kReplaced).
+    enum After { kNothing, kDrawn, kReplaced };
+    const auto frames = [&](bool masks, After after, auto check) {
+        g::Discovery d;
+        for (uint64_t i = 0; i < 4; ++i) {
+            const g::Id now = g::Id(60 + i % 2);
+            g::Step geometry;
+            geometry.depth = 1;
+            geometry.Write(5);
+            d.trace.Record(geometry);
+            g::Step own = pass(i, false, masks);
+            own.preserves = after == kDrawn;
+            d.trace.Record(own);
+            if (after != kNothing) {
+                g::Step again;
+                again.depth = after == kDrawn ? g::Id(1) : g::Id(0);
+                again.preserves = after == kDrawn;
+                again.Write(now);
+                again.Write(now + 10);
+                d.trace.Record(again);
+            }
+            g::Step bloom, post;
+            bloom.kind = post.kind = g::Kind::Pixel;
+            bloom.Read(now);
+            bloom.Read(now + 10);
+            bloom.Write(50);
+            post.Read(now);
+            post.Read(now + 10);
+            post.Read(50);
+            post.Write(8);
+            d.trace.Record(bloom);
+            d.trace.Record(post);
+            d.Finish(8, pool, std::size(pool), i);
+            check(d, i);
+        }
+    };
+    const g::Step known = pass(0, false, true);
+    CHECK(known.temporal && !known.other && known.masks == 2u && known.writes == 2u);
+    // Not without a history of its own, and not where the caller's judge takes none.
+    CHECK(pass(0, false, true, false).other && !pass(0, false, true, false).masks);
+    CHECK(pass(0, false, false).other && !pass(0, false, false).masks);
+    for (const After after : {kNothing, kDrawn})
+        frames(true, after, [&](g::Discovery& d, uint64_t i) {
+            CHECK(!d.last.incomplete && d.last.temporal == 1 && d.last.displayedSlot == 0 && d.last.pipeline == 34);
+            CHECK(d.Accepts(pass(i + 1, false, true), 101, 102) == (i >= 1));
+            CHECK(!d.Accepts(pass(i + 1, false, true), 101, 104));
+        });
+    frames(true, kReplaced, [&](g::Discovery& d, uint64_t i) { CHECK(!d.Accepts(pass(i + 1, false, true), 101, 102)); });
+    // Without the rule two of its targets lead to the screen alike, and nothing says which of them is the picture.
+    frames(false, kNothing, [&](g::Discovery& d, uint64_t i) {
+        CHECK(d.last.displayedSlot == g::kWrites && !d.last.pipeline && !d.Accepts(pass(i + 1, false, false), 101, 102));
+    });
+}
+
 int main()
 {
+    MaskBesideAntialiasing();
+    VectorsInTurns();
     LightingBeforeAntialiasing();
     EffectsBeforeAntialiasing();
     TiedDepth();
@@ -837,6 +1122,7 @@ int main()
     QueuesAndLayouts();
     Replay(false);
     Replay(true);
+    StandingProof();
     Cache();
     std::printf("Generic scene graph: %d checks, %d failed (pixel, compute, secondary view, history, copies, resolve, clear, overflow, cache, queues and enhanced barriers)\n",
         checks, failures);

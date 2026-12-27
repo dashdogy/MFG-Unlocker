@@ -3,6 +3,43 @@
 What changed in each release. Downloads and the full release notes are on
 [GitHub Releases](https://github.com/dashdogy/MFG-Unlocker/releases).
 
+## [V1.8.2](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.8.2) - 27 Dec 2026
+
+**Custom DLSS** allows a user to set the exact DLSS internal render resolution.
+**Dynamic DLSS** automatically adjusts it to maintain a target frame rate. The
+menu now allows a user to select the [DLSS quality](docs/menu.md#dlss-quality)
+mode in games with native DLSS.
+
+DLSS upscaling is now supported in Skyrim Special Edition, Titanfall 2, Far Cry 5
+and Sekiro. DLSS is also available in more DirectX 12 games without native
+support, including when ReShade is installed ([#270](https://github.com/dashdogy/MFG-Unlocker/issues/270)). It can replace the
+built-in FSR 2 in Resident Evil 4, and the motion vectors of Rise of the Tomb
+Raider are now supported. Both were contributed by
+[mavismmg](https://github.com/mavismmg)
+([#265](https://github.com/dashdogy/MFG-Unlocker/pull/265), [#266](https://github.com/dashdogy/MFG-Unlocker/pull/266), [#267](https://github.com/dashdogy/MFG-Unlocker/pull/267)).
+DLSS no longer switches off and on repeatedly in Kingdom Come: Deliverance.
+
+Missing motion vectors of moving characters and objects are now estimated, which
+reduces smearing, and interface elements remain static in generated frames in
+more games.
+
+The mod now adds less frame time in Elden Ring and Sekiro. Input latency is lower
+in DirectX 11 games when frame generation is disabled, and path traced hair in
+The Witcher 3 uses less VRAM
+([#261](https://github.com/dashdogy/MFG-Unlocker/issues/261), [#271](https://github.com/dashdogy/MFG-Unlocker/issues/271)).
+
+**Live switching** allows a user to change the frame generation input and output
+[without restarting the game](docs/optiscaler.md#switch-while-you-play). It
+requires the
+[updated OptiScaler build](docs/optiscaler.md#which-optiscaler-build). Titanfall 2
+no longer crashes at launch when OptiScaler is installed, XeMFG and FakeXEMFG can
+be installed in the same game, and RTX 30 and RTX 20 cards can again use
+multipliers above 2x alongside OptiScaler.
+
+The menu now opens in more DirectX 11 games, and its mouse input works alongside
+other overlays and Windows display scaling
+([#269](https://github.com/dashdogy/MFG-Unlocker/issues/269)).
+
 ## [V1.8.1](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.8.1) - 23 Dec 2026
 
 Vulkan games without DLSS Frame Generation can run it up to 6x, or XeMFG on any

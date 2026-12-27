@@ -98,6 +98,10 @@ void Resized(uint32_t width, uint32_t height) noexcept;
 bool DlssAvailable(const char*& why) noexcept;
 live_policy::RenderRange RenderLimits(live_policy::DlssQuality quality, uint32_t width, uint32_t height, bool hdr) noexcept;
 
+// feeddynamic.1: depth and vectors change their size from frame to frame: DLSS-G works at this one, which stays (0: they do
+// not). From any thread; it goes out with the next present.
+void SetDynamicSize(uint32_t width, uint32_t height) noexcept;
+
 struct Upscale
 {
     // The image DLSS reads, the D3D12_RESOURCE_STATES it is in (it is left in it), and how much of it is the picture.

@@ -246,7 +246,7 @@ void InputRing::Copy(VkCommandBuffer command, VkPipeline pipeline, VkImageView s
     device_.CmdDispatch(command, (width + 7) / 8, (height + 7) / 8, 1);
 }
 
-bool InputRing::Record(VkCommandBuffer command, const xess_vulkan::DlssInputs& in, uint32_t runtime) noexcept
+bool InputRing::Record(VkCommandBuffer command, const xess_vulkan::DlssInputs& in, uint32_t runtime, uint64_t* serial) noexcept
 {
     if (!Recording() || !command || (!in.depthView && !in.depth) || (!in.motionView && !in.motion) || !in.renderWidth || !in.renderHeight || !in.motionWidth
         || !in.motionHeight || in.renderWidth > 16384 || in.renderHeight > 16384 || in.motionWidth > 16384 || in.motionHeight > 16384)
@@ -309,6 +309,7 @@ bool InputRing::Record(VkCommandBuffer command, const xess_vulkan::DlssInputs& i
         barriers);
     slot->state = State::eRecorded;
     slot->serial = ++serial_;
+    if (serial) *serial = slot->serial;
     slot->batch = 0;
     slot->waited = 0;
     slot->command = command;
@@ -322,7 +323,7 @@ bool InputRing::Record(VkCommandBuffer command, const xess_vulkan::DlssInputs& i
     return true;
 }
 
-bool InputRing::RecordFound(VkCommandBuffer command, const Found& found) noexcept
+bool InputRing::RecordFound(VkCommandBuffer command, const Found& found, uint64_t* serial) noexcept
 {
     if (!Recording() || !command || !found.image || !found.width || !found.height || found.width > 16384 || found.height > 16384) return false;
     std::lock_guard lock(mutex_);
@@ -379,6 +380,7 @@ bool InputRing::RecordFound(VkCommandBuffer command, const Found& found) noexcep
     device_.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
     slot->state = State::eRecorded;
     slot->serial = ++serial_;
+    if (serial) *serial = slot->serial;
     slot->batch = 0;
     slot->waited = 0;
     slot->command = command;
@@ -516,6 +518,7 @@ bool InputRing::Take(const VkSemaphore* waits, uint32_t count, Taken& out) noexc
         depth->converting = true;
         out.depth = depth->shared.resource.Get();
         out.foundDepth = depth->found;
+        out.serial = depth->serial;
         if (motion) {
             motion->converting = true;
             out.motion = motion->shared.resource.Get();
@@ -532,6 +535,7 @@ bool InputRing::Take(const VkSemaphore* waits, uint32_t count, Taken& out) noexc
     out.motionFormat = best->motion.format;
     out.inputs = best->inputs;
     out.runtime = best->runtime;
+    out.serial = best->serial;
     return true;
 }
 

@@ -42,6 +42,8 @@ struct BuilderStats
     uint64_t prebuilds{}, builds{}, updates{}, geometries{}, primitives{}, invalidGeometries{}, failures{};
     uint64_t inactiveBuilds{}, skippedUpdates{}, evictions{}, rebuilds{};
     uint64_t poolBuffers{}, poolBytes{}, retiredBuffers{}, retiredBytes{}, peakBytes{}, releases{}, growths{};
+    uint64_t models{}, neededBytes{}, largestBytes{}, sharedBytes{}, merged{}; // hairshare.1: what a buffer for each model would take, and the shared one
+    bool shareRefused{};                                                       // a second queue, or one that is not known
 };
 
 class DotsBuilder
@@ -69,27 +71,41 @@ public:
     // full build (so the game sized it for one) becomes a full build in place, at most one
     // per `spacingMs` (witcher_dots's policy: 300, 200k segments, 250 ms).
     void SetRebuildPolicy(uint32_t refits, uint32_t maxPrimitives, uint64_t spacingMs);
+    // hairshare.1: off, every hair model keeps a buffer of its own, as before. Before the first build.
+    void SetSharing(bool on);
     // Called by the backend worker whether or not the game is still building hair.
     void Collect(uint64_t now);
     BuilderStats Stats() const;
     std::string LastError() const;
 
 private:
-    struct Pool
-    {
-        Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
-        VertexUses uses;
-        uint64_t bytes{}, lastUse{};
-        uint32_t refits{};                              // updates since its last full build
-        D3D12_GPU_VIRTUAL_ADDRESS fullScratch{};        // the scratch its last full build used
-    };
-    struct Retired
+    struct Vertices
     {
         Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
         VertexUses uses;
         uint64_t bytes{};
     };
-    void Retire(Pool& pool, bool growth);
+    struct Pool
+    {
+        Vertices own;                                   // none while it uses the shared one
+        uint64_t lastUse{}, need{};                     // need: the bytes of its last build
+        int kind{-1};                                   // of the list of its last build
+        bool twoKinds{};                                // `own` was used by both kinds: it cannot become the shared one
+        uint32_t refits{};                              // updates since its last full build
+        D3D12_GPU_VIRTUAL_ADDRESS fullScratch{};        // the scratch its last full build used
+    };
+    // hairshare.1: the converted vertices are read by the one build that follows, so the hair models of a queue take turns with one buffer. The Witcher 3
+    // had 463 MB for six of them, and its own pictures went off the card (26 Dec 2026).
+    struct Shared
+    {
+        Vertices place;
+        OneQueue queue;
+        uint64_t lastUse{}, smallSince{};
+    };
+    enum class Why { eGrowth, eIdle, eMerged };
+    void Retire(Vertices& vertices, Why why);
+    bool Allocate(Vertices& vertices, uint64_t bytes, uint64_t granularity);
+    uint64_t Largest(int kind) const;
     // The inputs with every LSS geometry replaced by DOTS triangles at `vertices` (+ its
     // offset); `layouts` receives the LSS geometries in order.
     bool Translate(const nvapi::BuildInputsEx& inputs, D3D12_GPU_VIRTUAL_ADDRESS vertices, std::vector<nvapi::GeometryDescEx>& geometries,
@@ -105,7 +121,9 @@ private:
     mutable std::mutex lock_;
     std::map<D3D12_GPU_VIRTUAL_ADDRESS, Pool> pools_; // converted vertices per destination BLAS
     VertexMemory memory_{};
-    std::vector<Retired> retired_;                    // outgrown or idle buffers, released once no build can still read them
+    std::vector<Vertices> retired_;                   // outgrown or idle buffers, released once no build can still read them
+    Shared shared_[2];                                // for direct and for compute lists: those go to different queues
+    bool sharing_{true};
     std::set<D3D12_GPU_VIRTUAL_ADDRESS> inactiveBlas_; // destinations whose last full build was BuildInactive
     std::string lastError_;
     std::atomic<uint64_t> prebuilds_{}, builds_{}, updates_{}, geometries_{}, primitives_{}, invalid_{}, failures_{};

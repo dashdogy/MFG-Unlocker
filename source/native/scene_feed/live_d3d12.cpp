@@ -45,6 +45,7 @@
 #include "scene_feed/view_table.h"
 #include "scene_feed/layer_policy.h"
 #include "scene_feed/frame_snapshot.h"
+#include "scene_feed/same_device.h"
 #include "scene_feed/mip_bias_policy.h"
 #include "single_module.h"
 #if !defined(MFG_SCENEFEED_TESTING)
@@ -72,6 +73,7 @@
 #include <mutex>
 #include <new>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace scene_feed::live12
@@ -109,7 +111,7 @@ constexpr uint64_t kJitterWanted = 1ull << 31, kJitterSession = 1ull << 32;
 constexpr uint32_t kOnceAntiCheat = 1u << 0, kOnceQueue = 1u << 1, kOnceLate = 1u << 2, kOnceLoader = 1u << 3,
     kOnceObjects = 1u << 4, kOnceTracked = 1u << 5, kOnceLists = 1u << 6, kOnceEnhanced = 1u << 7, kOnceUnseen = 1u << 8,
     kOnceJitterRange = 1u << 9, kOnceJitterHooks = 1u << 10, kOnceTaaHooks = 1u << 11, kOnceCopier = 1u << 12,
-    kOnceRegistry = 1u << 13, kOnceWatch = 1u << 14;
+    kOnceRegistry = 1u << 13, kOnceWatch = 1u << 14, kOnceSamplerCopies = 1u << 15;
 
 // The game's anti-aliasing pass (d3d12taa.1).
 constexpr size_t kWriteSlots = 8192;                   // a power of two
@@ -237,7 +239,7 @@ struct RootState
 
 // gamecam.1: where the game's camera is among what the draws into the scene's depth bind (CameraOnDraw): the root
 // signature and parameter, the descriptor of its table (0 for a root parameter), what the parameter is, and the float the
-// camera starts at and its packing (live_policy::SceneCamera's offset and columns).
+// camera starts at, its packing and its form (live_policy::SceneCamera's offset, columns and form).
 enum class CameraSource : uint8_t { eRootBuffer = 0, eTableBuffer = 1, eRootConstants = 2 };
 struct CameraPlace
 {
@@ -247,6 +249,17 @@ struct CameraPlace
     CameraSource source = CameraSource::eRootBuffer;
     uint32_t offset = 0;
     bool columns = false;
+    live_policy::CameraForm form = live_policy::CameraForm::eProduct;
+};
+
+// camerasubmit.1: a draw of a list's into the scene's depth that bound something at the camera's place (CameraOnDraw), read once the
+// list is submitted (CamerasSubmitted). `identity`: the GPU address of the camera, or a hash of the root constants that hold it,
+// which are kept at `valuesAt` of the list's cameraValues.
+struct CameraNote
+{
+    CameraPlace place;
+    uint64_t identity = 0;
+    uint32_t width = 0, height = 0, draws = 0, valuesAt = 0;
 };
 
 // One per command list, reused for the list's whole life and never freed. No lock: a list is recorded, closed,
@@ -269,6 +282,23 @@ struct BindingView
     bool copyOnly = false;
 };
 
+// pathlog.1: one step of a frame on its way to the screen, for the log where the picture before the interface is not found in a
+// 3D game. Noted for one frame at a time (gPathWanted), as the lists are recorded. The ids are names, never read through.
+struct PathStep
+{
+    enum class How : uint8_t { eDraws, eCompute, eCopy, eOther };
+    struct Read { ID3D12Resource* id = nullptr; uint32_t width = 0, height = 0; DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN; bool drawn = false; };
+    How how = How::eDraws;
+    ID3D12Resource* into = nullptr;
+    uint32_t width = 0, height = 0;
+    DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;
+    uint32_t draws = 0, vertices = 0, instances = 0, readCount = 0, unknownReads = 0;
+    layers::Draw blend = layers::Draw::Unknown;
+    bool pipelineKnown = false, whole = false, full = false, depth = false, readsKnown = false, inPass = false, single = false;
+    Read reads[8]{};
+};
+constexpr size_t kPathSteps = 160;
+
 // How far FSR 2's own passes have come on a list this frame (OnBuiltUpscaler).
 struct BuiltUpscaler
 {
@@ -281,6 +311,7 @@ struct BuiltUpscaler
     uint32_t width = 0, height = 0, outWidth = 0, outHeight = 0;
     bool lost = false;                 // the memory behind one of them was given away
     live_policy::Fsr2Constants numbers;
+    uint32_t looks = 0;                // passes its constants were looked for in (ReadBuiltConstants)
     float values[48]{};                // the constants as read, for the log
     uint32_t floats = 0;
 };
@@ -304,6 +335,26 @@ struct ListState
     ID3D12Resource* boundOutput = nullptr;
     ID3D12Resource* layerCopy = nullptr;    // held by its source until the game has finished executing the list
     bool outputTouched = false, inPass = false, predicated = false;
+    // offscreenhud.2: what the list does with the textures the last copy to the screen reads, and that copy, if it is on this list,
+    // with what the list had done with its texture by then. `output` null: none, or the screen was filled again after it.
+    struct Share { ID3D12Resource* id = nullptr; layers::ListShare did; };
+    std::array<Share,4> shares{};
+    ID3D12Resource* boundOffscreen = nullptr;
+    bool outputReplaced = false;            // the screen's buffer was filled or cleared, and not only drawn over
+    struct LastCopy
+    {
+        ID3D12Resource* output = nullptr;
+        ID3D12Resource* source = nullptr;
+        layers::ListShare did;
+        bool over = false;                  // more was drawn over the screen's buffer after it
+        ID3D12Resource* redrawn = nullptr;  // the copy once more, from the picture before the interface
+        bool fromGuess = false;             // which of the two kept pictures that was (layers::Frame::guessed)
+    } lastCopy;
+    // apartlayer.1: a pass under way that lays the interface, a texture of its own, over the scene. `several`: one on this list reads
+    // more than one picture, and which is the interface is not known.
+    struct Joined { ID3D12Resource* layer = nullptr; ID3D12Resource* into = nullptr; } joined;
+    bool several = false, drawnApart = false;
+    std::vector<PathStep> path;             // pathlog.1
     D3D12_VIEWPORT outputViewport{};
     struct Saved { ID3D12Resource* object = nullptr; uint64_t key = 0; };
     Saved kept[2]{};
@@ -344,6 +395,8 @@ struct ListState
     CameraPlace cameraPlace;
     uint64_t cameraVersion = 0, cameraFrame = 0, cameraAddress = 0;
     uint32_t cameraNoted = 0;
+    std::vector<CameraNote> cameraNotes;
+    std::vector<uint32_t> cameraValues;
 };
 
 struct ListSlot
@@ -535,6 +588,9 @@ struct PipelineInfo
 {
     shader_threads::Group threads{};
     layers::Draw blend = layers::Draw::Unknown;
+    // apartlayer.1: what it does where no depth buffer is bound, however it was made. `tested`: with one, it tests against it.
+    layers::Draw flat = layers::Draw::Unknown;
+    bool tested = false;
     bool compute = false;
     bool reflected = false;
     std::vector<d3d12_bindings::ShaderRegisters> registers;
@@ -561,6 +617,7 @@ struct TaaFrame
     bool found = false;
     bool leftOut = false, kept = false, event = false;
     float jitterX = 0.0f, jitterY = 0.0f;
+    bool cameraOffset = false;              // the offset is the scene's camera's, read as the frame was submitted (Capture)
     uint32_t period = 0;
     uint32_t width = 0, height = 0, outputWidth = 0, outputHeight = 0;   // SceneCapture::taaWidth and the rest
     ConstantSource sources[kDumpSlots];
@@ -624,6 +681,10 @@ struct TaaState
     const void* chosen = nullptr;
     const void* challenger = nullptr;
     uint64_t chosenSeen = 0;                       // the last frame the chosen pipeline's pass was judged
+    // takeover.2: it stays the chosen one for this many frames without it. Another pass with a history (an effect's) was taken
+    // for it in the first of them otherwise, and the camera offset learnt from its constants went with that: 160 frames to
+    // learn again.
+    static constexpr uint64_t kGapFrames = 8;
     uint32_t streak = 0, choices = 0;
     bool severalLogged = false;
 };
@@ -655,6 +716,20 @@ struct Core
     graph::Id layerTarget = 0;
     ComPtr<ID3D12Resource> layerCopy;
     order::Ticket layerTicket{};
+    // offscreenhud.2: this frame's sum for the textures the last copy to the screen reads. `layerOffscreen`: `layerCopy` is of one of
+    // those, kept before its interface; `layerRaw`: as it was there. `wholeTarget`: the screen's buffer nothing was drawn over.
+    std::array<layers::Frame,4> offscreen{};
+    uint32_t nextOffscreen = 0;
+    bool layerOffscreen = false, layerRaw = false, layerApart = false;
+    graph::Id wholeTarget = 0;
+    const char* layerWhy = "no_last_copy_seen";   // why there is neither, so far in this frame
+    // pathlog.1: the frame's steps while they are noted, frames in a row without that picture, those left to note, logs so far.
+    std::vector<PathStep> path;
+    uint32_t pathMissing = 0, pathFrames = 0, pathLogs = 0;
+    const char* pathWhy = nullptr;
+    uint32_t shownWidth = 0, shownHeight = 0;     // of the texture shown last (PresentedTexture)
+    ComPtr<ID3D12DescriptorHeap> redrawViews;   // OMSetRenderTargets takes a view as it is recorded: these go around
+    uint32_t redrawIncrement = 0;
     std::vector<Tracked> tracked;
     std::array<ComPtr<ID3D12CommandQueue>, order::kQueues> queues{};
     std::array<ComPtr<ID3D12Fence>, order::kFences> timelines{};
@@ -669,6 +744,11 @@ struct Core
     live_policy::DepthPicker depthPicker;
     VelocityPicker velocityPicker;
     Pick depth, velocity, otherDepth, otherVelocity;
+    // ue5turns.1 (GitHub 270): scene targets drawn in turns, as on DirectX 11 (live_d3d11.cpp, Tracking::depthTurns).
+    // `depth.key` follows them from frame to frame while the picker holds on to the one it chose, whose key the capture
+    // goes on naming (DepthNameLocked).
+    live_policy::DepthTurns depthTurns;
+    bool turning = false, turnsLogged = false;
     FrameStats stats;
     Shown shown;
     bool captureOpen = false;                 // copies are on the feed's list and that list has not been submitted yet
@@ -737,6 +817,8 @@ std::atomic<uint32_t> gLogged{0};
 std::atomic<uint32_t> gSkipsLogged[2];
 std::array<std::atomic<uint64_t>, kBloomWords> gBloom{};   // addresses a depth or velocity view was ever made for
 thread_local int tInside = 0;
+// mipbias.2: set by the first draw into a depth whose root signature has a material's static sampler (MipBiasFixed).
+std::atomic<bool> gFixedSamplers{false};
 
 // The sub-pixel jitter. The offset SetJitter was given, both floats in one word so that no reader sees half of an
 // update: x's bits low, y's high. 0: off.
@@ -767,18 +849,104 @@ TaaState* gTaa = nullptr;                      // made with gCore, never freed
 struct PickShape
 {
     ID3D12Resource* resource = nullptr;        // an identity; alive while a pass that reads it is recorded
-    uint64_t key = 0;
+    uint64_t key = 0, name = 0;                // name: what the capture calls it (a depth only, DepthNameLocked)
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN, viewFormat = DXGI_FORMAT_UNKNOWN;
     uint32_t width = 0, height = 0, draws = 0;
     bool reversedKnown = false, reversed = false;
 };
 SRWLOCK gPicksLock = SRWLOCK_INIT;
 PickShape gDepthShape, gVelocityShape;
+// The textures shown last, by address, and the mod's mark on each of them. outputaddress.1: a texture the game lets go of
+// takes its mark along, and its address may be given to another one, which was then taken for the screen for as long as the
+// eight were not used up: a scene's depth at such an address was not kept before the game discarded it, and the frame had none.
+constexpr GUID kShownGuid = {0x7c1d9a42, 0x3e5b, 0x4f86, {0xa9, 0x17, 0x60, 0xd2, 0x8b, 0x4c, 0xf5, 0x3e}};
 std::atomic<ID3D12Resource*> gOutputs[8]{};
+void MarkShown(ID3D12Resource* image) noexcept
+{
+    const uint32_t mark = 1;
+    image->SetPrivateData(kShownGuid, UINT(sizeof(mark)), &mark);
+}
+// A view in a stale table entry can name a texture that is gone.
+bool MarkedShown(ID3D12Resource* image) noexcept
+{
+    __try
+    {
+        uint32_t mark = 0;
+        UINT bytes = UINT(sizeof(mark));
+        return SUCCEEDED(image->GetPrivateData(kShownGuid, &bytes, &mark)) && bytes == sizeof(mark);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
 bool IsOutput(ID3D12Resource* image) noexcept
 {
-    if (image) for (auto& id : gOutputs) if (id.load(std::memory_order_relaxed) == image) return true;
+    if (image) for (auto& id : gOutputs) if (id.load(std::memory_order_relaxed) == image) return MarkedShown(image);
     return false;
+}
+
+// offscreenhud.2: the textures the last copy to the screen has read, marked like those that are shown. `guessed`: the frames before
+// kept the picture on a list that had not put it there (layers::Frame), which the list with the copy has to know as it is recorded.
+constexpr GUID kOffscreenGuid = {0x4f7ae0d6, 0x81b3, 0x4c29, {0x9d, 0x60, 0x37, 0xe5, 0x1c, 0xa8, 0x02, 0xbf}};
+// `transitions`: the last barrier that named it was a transition between states, so while it is drawn into it is in the render
+// target state on whichever list. An enhanced barrier's layouts are not such states.
+struct OffscreenId
+{
+    std::atomic<ID3D12Resource*> resource{nullptr};
+    std::atomic<bool> guessed{false}, transitions{false};
+    // apartlayer.1: it is one of the pictures the pass that fills the screen is made of, and no picture is kept of it. What was done
+    // to it since that pass last ran (layers::Apart), how sure it is that it is the interface, how the game draws into it, what it
+    // clears it to, and the state shaders read it in.
+    std::atomic<bool> apart{false}, cleared{false}, said{false};
+    std::atomic<uint32_t> laid{0}, solid{0}, filled{0}, score{0}, view{0}, reading{0};
+    std::atomic<float> clear[4]{};
+    void Forget() noexcept
+    {
+        for (auto* flag : {&guessed, &transitions, &apart, &cleared, &said}) flag->store(false, std::memory_order_relaxed);
+        for (auto* count : {&laid, &solid, &filled, &score, &view, &reading}) count->store(0, std::memory_order_relaxed);
+        for (auto& one : clear) one.store(0.0f, std::memory_order_relaxed);
+    }
+};
+OffscreenId gOffscreens[4];
+std::atomic<uint32_t> gNextOffscreen{0};
+std::atomic<uint32_t> gOutputWidth{0}, gOutputHeight{0};   // Core's, for the threads that record
+std::atomic<const char*> gLayerSaid{"-"};    // whether the last frame's picture before the interface was there, or why not
+std::atomic<bool> gPathWanted{false};        // pathlog.1: lists note what they do
+std::atomic<bool> gRedrawLastCopy{false};    // RedrawLastCopy: that copy changes what it puts on the screen
+thread_local const void* tRedraw = nullptr;  // the list whose draw under way is that copy, and is to be drawn once more
+OffscreenId* OffscreenOf(ID3D12Resource* image) noexcept
+{
+    if (!image) return nullptr;
+    for (auto& one : gOffscreens) if (one.resource.load(std::memory_order_relaxed) == image) {
+        __try
+        {
+            uint32_t mark = 0;
+            UINT bytes = UINT(sizeof(mark));
+            return SUCCEEDED(image->GetPrivateData(kOffscreenGuid, &bytes, &mark)) && bytes == sizeof(mark) ? &one : nullptr;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+void OffscreenBarrier(ID3D12Resource* image, bool transition, uint32_t after = 0) noexcept
+{
+    OffscreenId* const known = OffscreenOf(image);
+    if (known && (after & uint32_t(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))) known->reading.store(after, std::memory_order_relaxed);
+    if (known && known->transitions.load(std::memory_order_relaxed) != transition) known->transitions.store(transition, std::memory_order_relaxed);
+}
+void LearnOffscreen(ID3D12Resource* image, bool apart = false) noexcept
+{
+    const uint32_t mark = 1;
+    if (FAILED(image->SetPrivateData(kOffscreenGuid, UINT(sizeof(mark)), &mark))) return;
+    OffscreenId& one = gOffscreens[gNextOffscreen.fetch_add(1, std::memory_order_relaxed) % std::size(gOffscreens)];
+    one.resource.store(nullptr, std::memory_order_relaxed);
+    one.Forget();
+    one.apart.store(apart, std::memory_order_relaxed);
+    one.resource.store(image, std::memory_order_relaxed);
 }
 
 void ForgetOutputs(Core& core) noexcept
@@ -787,6 +955,46 @@ void ForgetOutputs(Core& core) noexcept
     core.nextDisplay = 0;
     core.layerTarget = 0;
     core.layerTicket = {};
+    for (auto& one : gOffscreens) {
+        one.resource.store(nullptr,std::memory_order_relaxed);
+        one.Forget();
+    }
+    gRedrawLastCopy.store(false,std::memory_order_relaxed);
+    core.offscreen = {};
+    core.nextOffscreen = 0;
+    core.layerOffscreen = core.layerRaw = false;
+    core.wholeTarget = 0;
+}
+
+// What a list does with one of them. Null: it does something with more of them than are followed, which none does.
+layers::ListShare* ShareOf(ListState& state, ID3D12Resource* image) noexcept
+{
+    for (auto& share : state.shares) {
+        if (!share.id) share.id = image;
+        if (share.id == image) return &share.did;
+    }
+    return nullptr;
+}
+// Something other than a followed draw or copy went into `image`.
+void LoseOffscreen(ListState& state, ID3D12Resource* image) noexcept
+{
+    if (OffscreenOf(image)) if (auto* const did = ShareOf(state, image)) did->Lose();
+}
+// apartlayer.1: what the game clears it to.
+void ClearedOffscreen(const BindingView& colour, const FLOAT* values) noexcept
+{
+    OffscreenId* const known = values ? OffscreenOf(colour.resource) : nullptr;
+    if (!known) return;
+    for (int index = 0; index < 4; ++index) known->clear[index].store(values[index], std::memory_order_relaxed);
+    known->view.store(uint32_t(colour.viewFormat), std::memory_order_relaxed);
+    known->cleared.store(true, std::memory_order_relaxed);
+}
+// The screen's buffer is filled, cleared or gone. What was known of it on this list is no longer.
+void OutputGone(ListState& state) noexcept
+{
+    state.outputTouched = state.outputReplaced = true;
+    state.drawnApart = false;
+    state.lastCopy = {};
 }
 graph::Id gTracedPipeline = 0;
 uint64_t gTracedLayout = 0;
@@ -1501,6 +1709,20 @@ try
     if (FAILED(deserializer->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &desc)) || !desc) return;
     auto layout = std::make_unique<d3d12_bindings::RootLayout>();
     if (!d3d12_bindings::BuildLayout(*desc, *layout)) return;
+    if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1 && desc->Desc_1_1.pStaticSamplers)
+        for (UINT index = 0; index < desc->Desc_1_1.NumStaticSamplers; ++index) {
+            const D3D12_STATIC_SAMPLER_DESC& made = desc->Desc_1_1.pStaticSamplers[index];
+            if (made.ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL && made.ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL) continue;
+            mip_bias::Sampler shape;
+            shape.filter = uint32_t(made.Filter);
+            shape.addressU = uint32_t(made.AddressU);
+            shape.addressV = uint32_t(made.AddressV);
+            shape.addressW = uint32_t(made.AddressW);
+            shape.mipLodBias = made.MipLODBias;
+            shape.minLod = made.MinLOD;
+            shape.maxLod = made.MaxLOD;
+            if (mip_bias::Classify(shape) == mip_bias::Verdict::eBias) ++layout->materialSamplers;
+        }
     SrwExclusive guard(core.registryLock);
     if (core.layoutStore.size() >= kMaxRegistered)
     {
@@ -1526,8 +1748,20 @@ layers::Draw Blend(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc) noexcept
         ? layers::Draw::Alpha : layers::Draw::Unknown;
 }
 
+// The same where no depth buffer is bound: its tests do not count then, nor does a blend that keeps nothing.
+layers::Draw FlatBlend(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc) noexcept
+{
+    if (!desc) return layers::Draw::Unknown;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC flat = *desc;
+    flat.DepthStencilState.DepthEnable = flat.DepthStencilState.StencilEnable = FALSE;
+    auto& b = flat.BlendState.RenderTarget[0];
+    if (b.BlendEnable && b.BlendOp == D3D12_BLEND_OP_ADD && b.SrcBlend == D3D12_BLEND_ONE && b.DestBlend == D3D12_BLEND_ZERO) b.BlendEnable = FALSE;
+    return Blend(&flat);
+}
+
+// `stream`: the description was made from a stream's parts.
 void OnPipelineMade(void* object, const D3D12_SHADER_BYTECODE& shader, bool compute,
-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc = nullptr) noexcept
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc = nullptr, bool stream = false) noexcept
 try
 {
     if (!object || !gCore) return;
@@ -1540,21 +1774,22 @@ try
     const auto threads = compute ? shader_threads::Read(shader.pShaderBytecode, shader.BytecodeLength) : shader_threads::Group{};
     Core& core = *gCore;
     SrwExclusive guard(core.registryLock);
-    const auto blend = Blend(desc);
+    const auto blend = Blend(stream ? nullptr : desc), flat = FlatBlend(desc);
+    const bool tested = desc && desc->DepthStencilState.DepthEnable;
     const auto old = core.pipelines.find(pipeline.Get());
     if (old != core.pipelines.end())
     {
         // Library hits may return the same object repeatedly. Save space in the
         // bounded registry, but never inherit the declarations at a reused address.
         const PipelineInfo& prior = *old->second;
-        if (reflected && prior.reflected && prior.blend == blend && prior.compute == compute
+        if (reflected && prior.reflected && prior.blend == blend && prior.flat == flat && prior.tested == tested && prior.compute == compute
             && prior.threads == threads && prior.registers.size() == count
             && std::equal(prior.registers.begin(), prior.registers.end(), registers, [](const auto& a, const auto& b) {
                 return a.kind == b.kind && a.space == b.space && a.lower == b.lower && a.upper == b.upper;
             })) return;
         core.pipelines.erase(old);
     }
-    if (!reflected && threads.Missing() && blend == layers::Draw::Unknown) return;
+    if (!reflected && threads.Missing() && blend == layers::Draw::Unknown && flat == layers::Draw::Unknown) return;
     if (core.pipelineStore.size() >= kMaxRegistered)
     {
         if (Once(kOnceRegistry)) LogLine(L"more than %zu root signatures or pipelines: the rest are not read", kMaxRegistered);
@@ -1565,6 +1800,8 @@ try
     info->threads = threads;
     info->reflected = reflected;
     info->blend = blend;
+    info->flat = flat;
+    info->tested = tested;
     if (reflected) info->registers.assign(registers, registers + count);
     core.pipelineStore.push_back(std::move(info));
     core.pipelines[pipeline.Get()] = core.pipelineStore.back().get();
@@ -1681,7 +1918,7 @@ void Flush(ListState& state)
 void Unbind(ListState& state) noexcept
 {
     state.colours = {};
-    state.boundOutput = nullptr;
+    state.boundOutput = state.boundOffscreen = nullptr;
     std::memset(state.handles, 0, sizeof(state.handles));
     state.boundGeneration = 0;
     state.depth = -1;
@@ -1744,11 +1981,19 @@ void Open(ListState& state, bool recorded, bool direct, ID3D12PipelineState* pip
 {
     state.events.clear();
     state.trace.Reset();
+    state.cameraNotes.clear();
+    state.cameraValues.clear();
+    state.cameraAddress = 0;
     state.targets.clear();
     state.layouts.clear();
     state.aliases.clear();
     state.kept[0] = state.kept[1] = {};
     state.outputTouched = state.inPass = state.predicated = false;
+    state.outputReplaced = state.several = state.drawnApart = false;
+    state.joined = {};
+    state.shares = {};
+    state.lastCopy = {};
+    state.path.clear();
     state.outputViewport = {};
     state.layerCopy = nullptr;
     state.overlay.Clear();
@@ -1829,7 +2074,12 @@ void NoteColourTargets(ListState& state) noexcept
 // upload heap it mapped (the Map and Unmap hooks keep where each one's GPU addresses are). The place the camera is in
 // (the root signature, the parameter, the descriptor, the float it starts at and its packing) is found once, at
 // Capture, among what the frame's draws into the scene's depth bound most (IdentifyCameraLocked); from then on each list
-// reads it at its first such draw, and again only where the address changes. The frame's camera with the frame
+// notes what its draws bind there, and it is read as the list is submitted.
+// camerasubmit.1: not as the draw is recorded. The game may write the buffer at any time until then, and it may be recording
+// the next frame while this one is presented: read there, Elden Ring's camera (26 Dec 2026) was often an earlier frame's, out of
+// order, and more often none. Of 112 steps from frame to frame 37 followed the cycle of eight its offset goes through. DLSS
+// was told those offsets, and the fill and the generator that motion: it shimmered and left trails, and the camera lost the
+// feed's trust, which gave the anti-aliasing back to the game and took it again. The frame's camera with the frame
 // before's makes the capture's ClipToPrevClip, and its jitter gives the anti-aliasing pass the offset DLSS needs where
 // the game's constants never told it (Elden Ring, 25 Nov: game_jitter period=0, its anti-aliasing kept).
 
@@ -1967,7 +2217,6 @@ struct CameraCandidate
 };
 constexpr uint32_t kCameraCandidates = 24, kCameraIdentify = 6, kCameraSeen = 4, kCameraFound = 8;
 constexpr uint32_t kCameraReadFloats = 1024;        // 4 KB of a constant buffer read when its place is searched
-constexpr uint32_t kCameraJitterFrames = 8;          // the jitter's history (CameraJitterNow)
 constexpr uint32_t kCameraSearchFrames = 600;        // frames of looking without a camera before the log says so
 constexpr uint32_t kCameraLostFrames = 300;          // frames of the scene's draws without the camera at its place
 constexpr uint32_t kCameraReports = 4;
@@ -1995,9 +2244,19 @@ struct CameraState
     live_policy::SceneCamera last;
     uint64_t lastFrame = 0, pickedFrame = 0, cameraFrame = 0;
     float camera[11]{};
-    // The picked cameras' jitter, newest at jitterAt - 1.
-    float jitter[kCameraJitterFrames][2]{};
-    uint32_t jitterAt = 0, jitterCount = 0;
+    // camerasolve.1: how it turned since the frame before (`turnFrame`: the frame it is for), frames with a turn; and searches
+    // in a row that found nothing but cameras that only turn: the place waits for kCameraSearchFrames of them.
+    float turn[3]{};
+    uint64_t turnFrame = 0, turnedFrames = 0;
+    uint32_t turnRun = 0;
+    // The picked cameras' jitter; whether one was ever jittered on this chain.
+    live_policy::CameraOffsets offsets;
+    bool everJittered = false;
+    // camerasubmit.1: the offset as it stood while the frame's draws were recorded, read only where DLSS would have to take the
+    // anti-aliasing pass's place on the game's own list (gCameraEarly), and the frames in a row it was the one submitted.
+    uint64_t earlyFrame = 0;
+    float early[2]{};
+    uint32_t earlyAgreed = 0;
     // For DescribeCamera.
     uint64_t looks = 0, reads = 0, frames = 0, cameras = 0, several = 0, refused = 0, unreadable = 0, searches = 0,
         identified = 0, lost = 0, taaJitters = 0;
@@ -2009,11 +2268,14 @@ CameraState* gCamera = nullptr;                      // made with the hooks, nev
 std::atomic<bool> gCameraRead{false};                // SetCameraRead
 std::atomic<bool> gCameraTrusted{true};              // SetCameraTrusted: the camera's offset may go to DLSS
 std::atomic<uint64_t> gCameraVersion{1};             // moves on whenever the place changes (ListState::cameraVersion)
+std::atomic<bool> gCameraEarly{false};               // CameraState::early is asked for (TakePass)
+constexpr size_t kCameraPlaceNotes = 1024;           // draws a list noted at the camera's place
+constexpr uint32_t kCameraEarlyFrames = 16;          // CameraState::earlyAgreed from which `early` is taken for the frame's
 
 bool SameCameraPlace(const CameraPlace& a, const CameraPlace& b) noexcept
 {
     return a.signature == b.signature && a.parameter == b.parameter && a.slot == b.slot && a.source == b.source
-        && a.offset == b.offset && a.columns == b.columns;
+        && a.offset == b.offset && a.columns == b.columns && a.form == b.form;
 }
 
 const wchar_t* CameraSourceName(CameraSource source) noexcept
@@ -2029,9 +2291,13 @@ void ResetCameraLocked(CameraState& c) noexcept
     c.frame = c.lookedFrame = c.candidatesFrame = c.foundFrame = 0;
     c.seenCount = c.candidateCount = c.foundCount = 0;
     c.last = live_policy::SceneCamera{};
-    c.lastFrame = c.pickedFrame = c.cameraFrame = 0;
-    c.jitterAt = c.jitterCount = 0;
-    c.searchFrames = c.missFrames = 0;
+    c.lastFrame = c.pickedFrame = c.cameraFrame = c.turnFrame = 0;
+    c.offsets = live_policy::CameraOffsets{};
+    c.everJittered = false;
+    c.earlyFrame = 0;
+    c.earlyAgreed = 0;
+    gCameraEarly.store(false, std::memory_order_relaxed);
+    c.searchFrames = c.missFrames = c.turnRun = 0;
     gCameraVersion.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -2064,29 +2330,15 @@ void NoteCameraLocked(CameraState& c, uint64_t now, const live_policy::SceneCame
     }
 }
 
-// Under gCameraMutex: the camera that drew the most of the frame's depth (the first on a tie).
+// Under gCameraMutex: the camera that drew the most of the frame's depth (the first on a tie). camerasolve.1: one that only turns
+// (a sky at the same place) where there is no other.
 const live_policy::SceneCamera* BestCameraLocked(const CameraState& c) noexcept
 {
     if (!c.seenCount) return nullptr;
     uint32_t best = 0;
     for (uint32_t index = 1; index < c.seenCount; ++index)
-        if (c.seenDraws[index] > c.seenDraws[best]) best = index;
+        if (c.seen[index].turnOnly != c.seen[best].turnOnly ? c.seen[best].turnOnly : c.seenDraws[index] > c.seenDraws[best]) best = index;
     return &c.seen[best];
-}
-
-// Under gCameraMutex: whether the game's camera has been jittered lately (an offset that moves from frame to frame).
-bool JitteringLocked(const CameraState& c) noexcept
-{
-    if (c.jitterCount < 4) return false;
-    float lowX = 1.0f, highX = -1.0f, lowY = 1.0f, highY = -1.0f;
-    for (uint32_t index = 0; index < c.jitterCount; ++index)
-    {
-        lowX = (std::min)(lowX, c.jitter[index][0]);
-        highX = (std::max)(highX, c.jitter[index][0]);
-        lowY = (std::min)(lowY, c.jitter[index][1]);
-        highY = (std::max)(highY, c.jitter[index][1]);
-    }
-    return highX - lowX > 0.02f || highY - lowY > 0.02f;
 }
 
 // Forward: with the anti-aliasing pass's reads below.
@@ -2188,8 +2440,37 @@ void NoteCameraCandidates(const ListState& state, const RootState& root, uint64_
     }
 }
 
-// A batch of `draws` draws on a list's scene depth (OnDraw, while the camera is read): the camera at its place, read
-// once a list a frame and again where its address changes; or, while the place is not known, what they bind.
+// What a note's place holds now.
+live_policy::SceneCamera ReadCamera(const ListState& list, const CameraNote& note) noexcept
+{
+    float values[32]{};
+    const uint32_t floats = live_policy::CameraFloats(note.place.form);
+    if (note.place.source == CameraSource::eRootConstants)
+    {
+        if (size_t(note.valuesAt) + floats > list.cameraValues.size()) return live_policy::SceneCamera{};
+        std::memcpy(values, list.cameraValues.data() + note.valuesAt, size_t(floats) * sizeof(float));
+    }
+    else if (ReadMapped(note.identity, floats * uint32_t(sizeof(float)), values) != floats * sizeof(float)) return live_policy::SceneCamera{};
+    return live_policy::SceneCameraAt(values, floats, 0, note.place.columns, note.width, note.height, note.place.form);
+}
+
+// A closed list of the game's is submitted (MergeLocked): what it reads is written by now. A frame that is captured already is
+// over: what comes after that is the next one's.
+void CamerasSubmitted(const ListState& list) noexcept
+try
+{
+    if (!gCamera || list.cameraNotes.empty() || !gCameraRead.load(std::memory_order_acquire)) return;
+    const uint64_t now = gRecordFrame.load(std::memory_order_acquire);
+    std::lock_guard lock(gCameraMutex);
+    CameraState& c = *gCamera;
+    const uint64_t frame = c.pickedFrame == now ? now + 1 : now;
+    for (const CameraNote& note : list.cameraNotes)
+        if (c.place.found && SameCameraPlace(note.place, c.place)) NoteCameraLocked(c, frame, ReadCamera(list, note), note.draws);
+}
+catch (...) {}
+
+// A batch of `draws` draws on a list's scene depth (OnDraw, while the camera is read): what they bind at the camera's
+// place, noted where it changes; or, while the place is not known, everything they bind.
 void CameraOnDraw(ListState& state, uint32_t draws) noexcept
 try
 {
@@ -2223,34 +2504,57 @@ try
     if (root.signature != place.signature || place.parameter >= root.layout->parameters.size()
         || !(root.set & (uint64_t(1) << place.parameter)))
         return;
-    float values[16]{};
+    const uint32_t floats = live_policy::CameraFloats(place.form);
     uint64_t identity = 0;
-    bool readable = true;
+    const uint32_t* constants = nullptr;
     if (place.source == CameraSource::eRootConstants)
     {
         const d3d12_bindings::RootParameter& parameter = root.layout->parameters[place.parameter];
         const uint64_t first = uint64_t(parameter.valueOffset) + place.offset;
-        if (uint64_t(place.offset) + 16 > parameter.values || first + 16 > kMaxRootValues) return;
-        std::memcpy(values, root.constants + first, sizeof(values));
-        // FNV-1a of the 16 values: what tells a new camera from the one read last.
+        if (uint64_t(place.offset) + floats > parameter.values || first + floats > kMaxRootValues) return;
+        constants = root.constants + first;
+        // FNV-1a of the values: what tells a new camera from the one noted last.
         identity = 14695981039346656037ull;
-        for (uint32_t at = 0; at < 16; ++at) identity = (identity ^ root.constants[first + at]) * 1099511628211ull;
+        for (uint32_t at = 0; at < floats; ++at) identity = (identity ^ constants[at]) * 1099511628211ull;
         identity |= 1;
-        if (identity == state.cameraAddress) return;
     }
     else
     {
         const uint64_t address = CameraAddress(state, root, place.parameter, place.source, place.slot);
         if (!address) return;
         identity = address + uint64_t(place.offset) * 4;
-        if (identity == state.cameraAddress) return;
-        readable = ReadMapped(identity, uint32_t(sizeof(values)), values) == sizeof(values);
     }
+    if (identity == state.cameraAddress) return;
     state.cameraAddress = identity;
-    const live_policy::SceneCamera camera = readable
-        ? live_policy::SceneCameraAt(values, 16, 0, place.columns, target.Width(), target.Height()) : live_policy::SceneCamera{};
+    std::vector<CameraNote>& notes = state.cameraNotes;
+    for (size_t back = 1; back <= 8 && back <= notes.size(); ++back)
+        if (CameraNote& earlier = notes[notes.size() - back]; earlier.identity == identity && SameCameraPlace(earlier.place, place))
+        {
+            earlier.draws += draws;
+            return;
+        }
+    if (notes.size() >= kCameraPlaceNotes) return;
+    CameraNote note;
+    note.place = place;
+    note.identity = identity;
+    note.width = target.Width();
+    note.height = target.Height();
+    note.draws = draws;
+    if (constants)
+    {
+        note.valuesAt = uint32_t(state.cameraValues.size());
+        state.cameraValues.insert(state.cameraValues.end(), constants, constants + floats);
+    }
+    notes.push_back(note);
+    if (!gCameraEarly.load(std::memory_order_relaxed)) return;
+    const live_policy::SceneCamera camera = ReadCamera(state, note);
+    if (!camera.found || camera.turnOnly) return;
     std::lock_guard lock(gCameraMutex);
-    NoteCameraLocked(*gCamera, now, camera, draws);
+    CameraState& c = *gCamera;
+    if (c.earlyFrame == now) return;
+    c.earlyFrame = now;
+    c.early[0] = camera.jitterX;
+    c.early[1] = camera.jitterY;
 }
 catch (...) {}
 
@@ -2326,6 +2630,7 @@ void IdentifyCameraLocked(CameraState& c, uint64_t now, uint32_t width, uint32_t
             place.source = candidate.source;
             place.offset = inside[at].offset;
             place.columns = inside[at].columns;
+            place.form = inside[at].form;
             cameras[count] = inside[at];
             draws[count] = candidate.draws;
             candidateOf[count] = order[rank];
@@ -2333,14 +2638,20 @@ void IdentifyCameraLocked(CameraState& c, uint64_t now, uint32_t width, uint32_t
         }
     }
     const bool before = c.foundFrame + 1 == now && c.foundCount;
-    int best = -1;
+    uint32_t own[kCameraFound]{};
+    uint32_t ownCount = 0;
     for (uint32_t index = 0; index < count; ++index)
     {
         bool kept = false;
         for (uint32_t at = 0; before && at < c.foundCount && !kept; ++at)
             kept = live_policy::SameSceneCamera(cameras[index], c.foundCameras[at]) && !SameCameraPlace(places[index], c.foundPlaces[at]);
-        if (!kept && (best < 0 || draws[index] > draws[uint32_t(best)])) best = int(index);
+        if (!kept) own[ownCount++] = index;
     }
+    // kcdcamera.1: the most drawn, one with square pixels before one without (live_policy::ChooseSceneCamera).
+    const int chosenOwn = live_policy::ChooseSceneCamera(ownCount, false,
+        [&](uint32_t index) -> const live_policy::SceneCamera& { return cameras[own[index]]; },
+        [&](uint32_t index) { return draws[own[index]]; }, [](uint32_t) { return false; });
+    const int best = chosenOwn < 0 ? -1 : int(own[uint32_t(chosenOwn)]);
     c.foundFrame = now;
     c.foundCount = count;
     for (uint32_t index = 0; index < count; ++index)
@@ -2378,17 +2689,22 @@ void IdentifyCameraLocked(CameraState& c, uint64_t now, uint32_t width, uint32_t
     }
     if (best < 0 || !before) return;
     const live_policy::SceneCamera& chosen = cameras[uint32_t(best)];
+    // camerasolve.1: one that only turns is waited with: another place may say where the camera is.
+    c.turnRun = chosen.turnOnly ? c.turnRun + 1 : 0;
+    if (chosen.turnOnly && c.turnRun < kCameraSearchFrames) return;
     c.place = places[uint32_t(best)];
     c.searchFrames = 0;
     ++c.identified;
     gCameraVersion.fetch_add(1, std::memory_order_acq_rel);
     LogLine(L"scene camera found: a %ls (root parameter %u, descriptor %u) of the scene's depth draws holds the game's camera at "
         L"float %u (%ls), vertical field of view %.2f deg, pixels %.3f of square, jitter (%.4f, %.4f) px of the scene's %ux%u as "
-        L"stored; %u camera(s) in the %u most drawn places; the fill, the generator and the anti-aliasing pass get it from the "
-        L"next frame on", CameraSourceName(c.place.source), c.place.parameter, c.place.slot, c.place.offset,
+        L"stored; %u camera(s) in the %u most drawn places, stored as %ls; %ls", CameraSourceName(c.place.source),
+        c.place.parameter, c.place.slot, c.place.offset,
         c.place.columns ? L"by columns" : L"by rows", live_policy::CameraFovDegrees(chosen), chosen.pixelShape,
         double(chosen.jitterX), double(chosen.jitterY), width, height, count,
-        (std::min)(c.candidateCount, kCameraIdentify));
+        (std::min)(c.candidateCount, kCameraIdentify), live_policy::CameraFormName(chosen.form), chosen.turnOnly
+            ? L"it says how the camera turned and not how it moved, which the fill solves from the vectors"
+            : L"the fill, the generator and the anti-aliasing pass get it from the next frame on");
     // gamecam.2: what the place holds beside the camera, the first two times one is found (Elden Ring's first was none).
     if (c.identified <= 2)
         DumpCameraPlace(c.candidates[candidateOf[uint32_t(best)]], L"the camera's place");
@@ -2424,6 +2740,7 @@ void PickCameraLocked(CameraState& c, uint64_t now) noexcept
                 c.place.offset, c.missFrames);
             ++c.lost;
             c.place = CameraPlace{};
+            c.offsets = live_policy::CameraOffsets{};
             c.missFrames = 0;
             gCameraVersion.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -2432,7 +2749,12 @@ void PickCameraLocked(CameraState& c, uint64_t now) noexcept
     c.missFrames = 0;
     ++c.frames;
     if (c.seenCount > 1) ++c.several;
-    if (c.last.found && c.lastFrame + 1 == now)
+    if (c.last.found && c.lastFrame + 1 == now && live_policy::CameraTurn(c.last, *best, c.turn))
+    {
+        c.turnFrame = now;
+        ++c.turnedFrames;
+    }
+    if (c.last.found && c.lastFrame + 1 == now && !c.last.turnOnly && !best->turnOnly)
     {
         if (live_policy::CameraClipToPrevClip(c.last, *best, c.camera))
         {
@@ -2451,27 +2773,30 @@ void PickCameraLocked(CameraState& c, uint64_t now) noexcept
     }
     c.last = *best;
     c.lastFrame = now;
-    c.jitter[c.jitterAt % kCameraJitterFrames][0] = best->jitterX;
-    c.jitter[c.jitterAt % kCameraJitterFrames][1] = best->jitterY;
-    ++c.jitterAt;
-    if (c.jitterCount < kCameraJitterFrames) ++c.jitterCount;
+    c.offsets.Add(best->jitterX, best->jitterY);
+    c.everJittered = c.everJittered || c.offsets.Known();
+    const bool agreed = c.earlyFrame == now && std::fabs(c.early[0] - best->jitterX) < 0.002f && std::fabs(c.early[1] - best->jitterY) < 0.002f;
+    c.earlyAgreed = agreed ? (std::min)(c.earlyAgreed + 1, kCameraEarlyFrames) : 0;
 }
 
-// The anti-aliasing pass of frame `now` (TakePass), where the game's constants told no offset: the offset this frame's
-// camera was drawn with, read at the depth draws before the pass, stated as the capture states an offset (as the game
-// stores it: the picture moved by the opposite, and DLSS is told the picture's own move, as with the feed's own jitter).
-// Only for a camera that has been jittered lately: one that never is leaves the pass to the game.
-bool CameraJitterNow(uint64_t now, float& x, float& y) noexcept
+// The anti-aliasing pass of frame `now` (TakePass), where the game's constants told no offset: whether the scene's camera has
+// one. Only for a camera that was jittered since it was found, and that the frame or the one before was drawn with: one that
+// never is leaves the pass to the game (live_policy::CameraOffsets).
+// camerasubmit.1: which one it is, this frame's submission says (CameraOffsetSubmitted). `settled`: the one that stands while the
+// frame is recorded, `x`, `y`, was the one submitted for some frames in a row, and may be told DLSS on the game's list.
+// Stated as the capture states an offset (as the game stores it: the picture moved by the opposite, and DLSS is told the
+// picture's own move, as with the feed's own jitter).
+bool CameraJitterNow(uint64_t now, float& x, float& y, bool& settled) noexcept
 try
 {
     if (!gCameraRead.load(std::memory_order_acquire) || !gCameraTrusted.load(std::memory_order_acquire) || !gCamera)
         return false;
     std::lock_guard lock(gCameraMutex);
     CameraState& c = *gCamera;
-    const live_policy::SceneCamera* const best = c.place.found && c.frame == now ? BestCameraLocked(c) : nullptr;
-    if (!best || !JitteringLocked(c)) return false;
-    x = -best->jitterX;
-    y = -best->jitterY;
+    if (!c.place.found || !c.offsets.Known() || !c.last.found || c.lastFrame + 2 < now) return false;
+    settled = c.earlyFrame == now && c.earlyAgreed >= kCameraEarlyFrames;
+    x = settled ? -c.early[0] : -c.last.jitterX;
+    y = settled ? -c.early[1] : -c.last.jitterY;
     ++c.taaJitters;
     return true;
 }
@@ -2480,14 +2805,29 @@ catch (...)
     return false;
 }
 
+// At Capture, after CaptureCamera: the offset the frame's camera was submitted with, stated likewise; none where the frame drew
+// no scene.
+void CameraOffsetSubmitted(uint64_t now, float& x, float& y) noexcept
+{
+    x = y = 0.0f;
+    if (!gCamera) return;
+    std::lock_guard lock(gCameraMutex);
+    const CameraState& c = *gCamera;
+    if (!c.last.found || c.lastFrame != now) return;
+    x = -c.last.jitterX;
+    y = -c.last.jitterY;
+}
+
 // At Capture: the game's camera for this frame into `out` (gameCamera, in the depth's own rows), where nothing gave one.
 void CaptureCamera(live::SceneCapture& out) noexcept
 try
 {
-    if (!gCamera || !gCameraRead.load(std::memory_order_acquire) || !out.depthWidth || !out.depthHeight) return;
+    if (!gCamera || !gCameraRead.load(std::memory_order_acquire)) return;
     const uint64_t now = gRecordFrame.load(std::memory_order_acquire);
     std::lock_guard lock(gCameraMutex);
     CameraState& c = *gCamera;
+    out.gameCameraJitters = c.everJittered;
+    if (!out.depthWidth || !out.depthHeight) return;
     IdentifyCameraLocked(c, now, out.depthWidth, out.depthHeight);
     PickCameraLocked(c, now);
     if (c.cameraFrame == now && !out.gameCameraKnown)
@@ -2495,6 +2835,15 @@ try
         out.gameCameraKnown = true;
         out.gameCameraStored = true;
         std::memcpy(out.gameCamera, c.camera, sizeof(out.gameCamera));
+    }
+    // camerasolve.1: its lens and its turn (`last` is this frame's camera from here on).
+    if (c.last.found && c.lastFrame == now)
+    {
+        out.gameLensKnown = true;
+        out.gameLens[0] = static_cast<float>(c.last.focalX);
+        out.gameLens[1] = static_cast<float>(c.last.focalY);
+        out.gameTurnKnown = c.turnFrame == now;
+        if (out.gameTurnKnown) std::memcpy(out.gameTurn, c.turn, sizeof(out.gameTurn));
     }
 }
 catch (...) {}
@@ -2518,9 +2867,9 @@ ID3D12Resource* SaveImage(ID3D12GraphicsCommandList* list, ListState& state, ID3
     if (!SafeDescribe(source,src) || (shape && !(ShapeOf(src) == *shape))
         || (display && (src.MipLevels != 1 || layers::Storage(src.Format) != format
             || !layers::Full(state.outputViewport,uint32_t(src.Width),src.Height)))
-        || FAILED(source->GetDevice(IID_PPV_ARGS(&device))) || !device || device.Get() != gDevice.load(std::memory_order_acquire)
-        || FAILED(list->GetDevice(IID_PPV_ARGS(&listDevice))) || listDevice.Get() != device.Get()
-        || !snapshot::Get(device.Get(),source,src,format,depth,display,saved)) return nullptr;
+        || FAILED(list->GetDevice(IID_PPV_ARGS(&listDevice))) || !listDevice || listDevice.Get() != gDevice.load(std::memory_order_acquire)
+        || FAILED(source->GetDevice(IID_PPV_ARGS(&device))) || !same_device::Same(device.Get(),listDevice.Get())
+        || !snapshot::Get(listDevice.Get(),source,src,format,depth,display,saved)) return nullptr;
     snapshot::Record(list,source,saved.Get(),required);
     return saved.Get();
 }
@@ -2559,19 +2908,156 @@ void KeepAttachment(ID3D12GraphicsCommandList* list, ListState& state, int32_t i
     }
 }
 
+// The picture before the interface in a texture the last copy to the screen reads, right before the first draw over it.
+// `guess`: another list put the picture there (layers::Frame). A texture that is drawn into is a render target at that moment,
+// whichever list made it one, if transitions are what the game moves it with (OffscreenId).
+bool SaveOffscreen(ID3D12GraphicsCommandList* list, ListState& state, ID3D12Resource* source, bool guess) noexcept
+{
+    const auto& colour = state.colours[0];
+    if (!list || !source || !state.direct || state.bundled || state.inPass || state.predicated || state.overflowed
+        || state.epoch != gEpoch.load(std::memory_order_acquire) || colour.resource != source || !colour.whole || colour.simultaneous) return false;
+    const auto found = state.states.find(source);
+    if (found == state.states.end()) {
+        const OffscreenId* const known = OffscreenOf(source);
+        if (!known || !known->transitions.load(std::memory_order_relaxed)) return false;
+    } else if (found->second != uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET)) return false;
+    InsideScope inside;
+    if (!SafeAddRef(source)) return false;
+    ComPtr<ID3D12Resource> held, saved;
+    held.Attach(source);
+    ComPtr<ID3D12Device> device, listDevice;
+    D3D12_RESOURCE_DESC src{};
+    const DXGI_FORMAT plain = layers::Storage(colour.viewFormat);
+    if (!SafeDescribe(source,src) || src.MipLevels != 1 || FAILED(source->GetDevice(IID_PPV_ARGS(&device))) || !device
+        || device.Get() != gDevice.load(std::memory_order_acquire) || FAILED(list->GetDevice(IID_PPV_ARGS(&listDevice)))
+        || listDevice.Get() != device.Get()
+        || !snapshot::GetAs(device.Get(),source,src,plain != DXGI_FORMAT_UNKNOWN ? plain : colour.viewFormat,D3D12_RESOURCE_FLAG_NONE,
+            snapshot::kOffscreen[guess ? 1 : 0],saved)) return false;
+    snapshot::Record(list,source,saved.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET);
+    return true;
+}
+
+struct Pass;
+// Which picture of its target's size (0: the display's) a pass about to be recorded is made from (layers::Picture, on what the table
+// knows it reads).
+int PassPicture(const Pass& pass, uint32_t width = 0, uint32_t height = 0) noexcept;
+bool GatherPass(const ListState& state, bool compute, Pass& pass, uint64_t now) noexcept;
+struct PictureOf { int which = layers::kNoPicture; ID3D12Resource* resource = nullptr; };
+PictureOf DrawnFrom(const ListState& state) noexcept;
+void NotePathDraw(ListState& state, UINT vertices, UINT instances) noexcept;   // pathlog.1
+// The large pictures a pass about to be drawn is made of, and which of them is the interface alone, if that is known.
+struct JoinedOf { uint32_t pictures = 0; ID3D12Resource* layer = nullptr; };
+JoinedOf JoinedFrom(const ListState& state) noexcept;
+
+// apartlayer.1: a draw into one of those pictures.
+void ApartDraw(OffscreenId& known, const ListState& state, UINT vertices, UINT instances) noexcept
+{
+    if (!vertices || !instances) return;
+    const auto& colour = state.colours[0];
+    const auto* const info = state.pipelineKnown && state.pipeline ? FindPipeline(state.pipeline) : nullptr;
+    if (!info) return;
+    known.view.store(uint32_t(colour.viewFormat), std::memory_order_relaxed);
+    if (info->tested && state.handles[8]) known.solid.fetch_add(1, std::memory_order_relaxed);
+    else if (info->flat == layers::Draw::Alpha) known.laid.fetch_add(1, std::memory_order_relaxed);
+    else if (info->flat == layers::Draw::Opaque && instances == 1 && (vertices == 3 || vertices == 4 || vertices == 6)
+        && layers::Full(state.outputViewport,colour.width,colour.height)) known.filled.fetch_add(1, std::memory_order_relaxed);
+}
+
+// A draw into such a texture: the finished picture itself, or the interface over it.
+void OffscreenDraw(ID3D12GraphicsCommandList* list, ListState& state, UINT vertices, UINT instances) noexcept
+{
+    for (auto& known : gOffscreens)
+        if (known.apart.load(std::memory_order_relaxed) && known.resource.load(std::memory_order_relaxed) == state.boundOffscreen) {
+            ApartDraw(known,state,vertices,instances);
+            return;
+        }
+    layers::ListShare* const did = ShareOf(state, state.boundOffscreen);
+    if (!did || !vertices || !instances) return;
+    const auto& colour = state.colours[0];
+    bool picture = false;
+    if (instances == 1 && (vertices == 3 || vertices == 4 || vertices == 6) && !state.bundled && !state.predicated && !state.handles[8]
+        && colour.resource == state.boundOffscreen && colour.whole && layers::Full(state.outputViewport,colour.width,colour.height)) {
+        const auto* const info = state.pipelineKnown && state.pipeline ? FindPipeline(state.pipeline) : nullptr;
+        if (info && info->flat != layers::Draw::Alpha) {
+            const PictureOf from = info->flat == layers::Draw::Opaque ? DrawnFrom(state) : PictureOf{layers::kSeveralPictures,nullptr};
+            if (from.which == layers::kSeveralPictures) {   // one of them may hold the interface
+                const JoinedOf joined = JoinedFrom(state);
+                if (info->flat == layers::Draw::Opaque || joined.layer) did->Lose();
+                if (joined.layer) {
+                    // The scene with the interface over it, as if that had been drawn there. The picture before it is made after
+                    // this draw (DrawApart).
+                    did->replaced = true;
+                    did->lost = false;
+                    did->over = 1;
+                    state.joined = {joined.layer,state.boundOffscreen};
+                    tRedraw = list;
+                    return;
+                }
+                if (joined.pictures > 1) state.several = true;
+                if (info->flat == layers::Draw::Opaque) return;
+            }
+            else picture = from.which >= 0 && from.resource != state.boundOffscreen;
+        }
+    }
+    const bool own = did->replaced;
+    if (did->Draw(picture) == layers::Step::Save) did->saved = SaveOffscreen(list,state,state.boundOffscreen,!own);
+}
+
+// The screen's buffer `output` is filled from `source`, by a draw or a copy.
+void LastCopy(ListState& state, ID3D12Resource* output, ID3D12Resource* source) noexcept
+{
+    OutputGone(state);
+    if (!source || IsOutput(source)) return;
+    OffscreenId* const known = OffscreenOf(source);
+    if (!known) { LearnOffscreen(source); return; }   // followed from the next lists on
+    if (known->apart.exchange(false,std::memory_order_relaxed)) return;
+    state.lastCopy.output = output;
+    state.lastCopy.source = source;
+    for (const auto& share : state.shares) if (share.id == source) state.lastCopy.did = share.did;
+}
+
 void OutputDraw(ID3D12GraphicsCommandList* list, ListState& state, UINT vertices, UINT instances) noexcept
 {
     state.outputTouched = true;
     const auto& first = state.colours[0];
     auto* const target = state.boundOutput;
     const auto* info = state.pipelineKnown && state.pipeline ? FindPipeline(state.pipeline) : nullptr;
+    const bool quad = instances == 1 && (vertices == 3 || vertices == 4 || vertices == 6);
+    // apartlayer.1: the screen is finished, interface and all. What comes over it now is more of that, but for another whole picture.
+    if (state.drawnApart && state.overlay.Complete(reinterpret_cast<uintptr_t>(target))
+        && !(quad && info && info->flat == layers::Draw::Opaque && layers::Full(state.outputViewport,first.width,first.height))) return;
     if (!info || !vertices || !instances || state.inPass || state.bundled || state.predicated
         || first.resource != target || state.handles[8] || !first.whole || first.simultaneous
         || !layers::Full(state.outputViewport,first.width,first.height)) {
         state.overlay.Clear();
+        state.lastCopy.over = true;
         return;
     }
-    if (state.overlay.Observe(reinterpret_cast<uintptr_t>(target),info->blend,vertices,instances) != layers::Step::Save) return;
+    if (quad && info->flat != layers::Draw::Alpha) {
+        const JoinedOf joined = JoinedFrom(state);
+        if (joined.layer) {   // the scene and the interface in one: drawn once more without that (DrawApart)
+            OutputGone(state);
+            state.overlay.Scene(reinterpret_cast<uintptr_t>(target));
+            state.overlay.draws = 1;
+            state.joined = {joined.layer,target};
+            tRedraw = list;
+            return;
+        }
+        if (joined.pictures > 1) state.several = true;
+    }
+    const layers::Step step = state.overlay.Observe(reinterpret_cast<uintptr_t>(target),info->flat,vertices,instances);
+    if (step == layers::Step::Cancel && state.overlay.scene) {
+        const PictureOf from = DrawnFrom(state);
+        // One without a picture (a plain box) is another part of the interface, after the copy that is known already.
+        if (from.which == layers::kNoPicture && state.lastCopy.output) state.lastCopy.over = true;
+        else {
+            LastCopy(state,target,from.which >= 0 ? from.resource : nullptr);
+            if (state.lastCopy.output) tRedraw = list;
+        }
+        return;
+    }
+    state.lastCopy.over = true;
+    if (step != layers::Step::Save) return;
     const DXGI_FORMAT format = layers::Storage(first.format);
     if (format == DXGI_FORMAT_UNKNOWN || format != layers::Storage(first.viewFormat)) return;
     state.layerCopy = SaveImage(list,state,target,format,false,true,nullptr);
@@ -2583,10 +3069,15 @@ inline void OnDraw(ID3D12GraphicsCommandList* list, uint32_t count, UINT vertice
     ListState* const state = FindList(list);
     if (!state || state->phase != Phase::eOpen) return;
     state->pendingDraws += count;
+    state->joined = {};
+    if (gPathWanted.load(std::memory_order_relaxed)) NotePathDraw(*state,vertices,instances);
     if (state->boundOutput) OutputDraw(list,*state,vertices,instances);
+    else if (state->boundOffscreen) OffscreenDraw(list,*state,vertices,instances);
     if (!state->colourNoted && gEffects.load(std::memory_order_relaxed)) NoteColourTargets(*state);
     // gamecam.1: the game's camera at the scene's depth draws.
     if (gCameraRead.load(std::memory_order_relaxed) && state->depth >= 0) CameraOnDraw(*state, count);
+    if (state->depth >= 0 && state->graphics.layout && state->graphics.layout->materialSamplers
+        && !gFixedSamplers.load(std::memory_order_relaxed)) gFixedSamplers.store(true, std::memory_order_relaxed);
 }
 
 void OnBind(const void* list, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* handles, BOOL singleRange, const D3D12_CPU_DESCRIPTOR_HANDLE* depth) noexcept
@@ -2615,11 +3106,12 @@ try
     state->colours = {};
     if (gEffects.load(std::memory_order_relaxed))
         for (UINT slot = 0; slot < limit; ++slot) LookupBinding(next[slot],UINT(increment),state->colours[slot]);
-    state->boundOutput = nullptr;
+    state->boundOutput = state->boundOffscreen = nullptr;
     for (UINT slot = 0; slot < limit; ++slot) if (IsOutput(state->colours[slot].resource)) {
         if (limit == 1 && !next[8]) state->boundOutput = state->colours[slot].resource;
-        else { state->outputTouched = true; state->overlay.Clear(); }
+        else { OutputGone(*state); state->overlay.Clear(); }
     }
+    if (!state->boundOutput && limit && OffscreenOf(state->colours[0].resource)) state->boundOffscreen = state->colours[0].resource;
     if (!next[8]) return;
     if (!Lookup(*state, next[8], view)) state->depthUnknown = true;
     else if (view.kind == Kind::eDepth && !view.readOnly) state->depth = TargetIndex(*state, view);
@@ -2666,6 +3158,8 @@ try
                 if (UINT(barrier.Flags) & UINT(D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)) state->states.erase(transition.pResource);
                 else if (state->states.size() < kMaxListEvents) state->states[transition.pResource] = uint32_t(transition.StateAfter);
                 else { state->overflowed = true; state->states.clear(); return; }
+                OffscreenBarrier(transition.pResource, true, UINT(barrier.Flags) & UINT(D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) ? 0u
+                    : uint32_t(transition.StateAfter));
             }
             if (!Interesting(transition.pResource)) continue;
 
@@ -2684,9 +3178,11 @@ try
             // V1.8.1: with no texture going out named, what is lost is what shares the memory of the one coming in.
             const order::Placement place = before ? order::Placement{} : PlacementOf(after);
             if ((!before && !place.Known()) || IsOutput(before) || IsOutput(after)) {
-                state->outputTouched = true;
+                OutputGone(*state);
                 state->overlay.Clear();
             }
+            LoseOffscreen(*state, before);
+            LoseOffscreen(*state, after);
             // This callback precedes the entire barrier array. No earlier
             // transition in this array has actually run at the injection point.
             if (!index && before && Interesting(before)) for (size_t i = 0; i < state->targets.size(); ++i)
@@ -2736,10 +3232,12 @@ try
             if (!resource) continue;
             if (order::IncludesBase(transition.Subresources)) {
                 state->states.erase(resource);
+                OffscreenBarrier(resource, false);
                 if ((transition.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD)
                     || transition.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED) {
                     state->trace.Transfer(Subject(resource), 0, graph::Kind::Clear);
-                    if (IsOutput(resource)) { state->outputTouched = true; state->overlay.Clear(); }
+                    if (IsOutput(resource)) { OutputGone(*state); state->overlay.Clear(); }
+                    LoseOffscreen(*state, resource);
                 }
             }
             if (!Interesting(resource)) continue;
@@ -2761,7 +3259,8 @@ try
     Flush(*state);
     const UINT first = region ? region->FirstSubresource : 0;
     if (!first) {
-        if (IsOutput(resource)) { state->outputTouched = true; state->overlay.Clear(); }
+        if (IsOutput(resource)) { OutputGone(*state); state->overlay.Clear(); }
+        LoseOffscreen(*state, resource);
         state->trace.Transfer(Subject(resource), 0, graph::Kind::Clear);
     }
     if (!Interesting(resource)) return;
@@ -2795,8 +3294,13 @@ try
         state->handles[slot] = handle;
         if (gEffects.load(std::memory_order_relaxed))
             LookupBinding(handle,gRtvIncrement.load(std::memory_order_relaxed),state->colours[slot]);
-        if (IsOutput(state->colours[slot].resource)) { state->outputTouched = true; state->overlay.Clear(); }
+        if (IsOutput(state->colours[slot].resource)) { OutputGone(*state); state->overlay.Clear(); }
         const D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE begins = targets[slot].BeginningAccess.Type;
+        if (begins == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR || begins == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD)
+            LoseOffscreen(*state, state->colours[slot].resource);
+        if (begins == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+            ClearedOffscreen(state->colours[slot],targets[slot].BeginningAccess.Clear.ClearValue.Color);
+        if (!slot && OffscreenOf(state->colours[slot].resource)) state->boundOffscreen = state->colours[slot].resource;
         if (begins == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS) continue;
         if (!handle || !Lookup(*state, handle, view) || view.kind != Kind::eVelocity) continue;
         const int32_t index = TargetIndex(*state, view);
@@ -2863,6 +3367,9 @@ void OnSetPipeline(const void* list, ID3D12PipelineState* pipeline) noexcept
     }
 }
 
+// mipbias.2: a sampler heap the game draws with (with the samplers, below).
+void NoteSamplerHeap(ID3D12DescriptorHeap* heap, UINT count) noexcept;
+
 void OnSetHeaps(const void* list, UINT count, ID3D12DescriptorHeap* const* heaps) noexcept
 try
 {
@@ -2882,6 +3389,7 @@ try
         ID3D12DescriptorHeap* const heap = next[index];
         if (!heap) continue;
         const D3D12_DESCRIPTOR_HEAP_DESC desc = heap->GetDesc();
+        if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) NoteSamplerHeap(heap, desc.NumDescriptors);
         if (desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !(UINT(desc.Flags) & UINT(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))) continue;
         state->viewCpu = heap->GetCPUDescriptorHandleForHeapStart().ptr;
         state->viewGpu = heap->GetGPUDescriptorHandleForHeapStart().ptr;
@@ -2969,6 +3477,13 @@ Tracked* FindTrackedLocked(Core& core, uint64_t key) noexcept
     for (Tracked& target : core.tracked)
         if (!target.dead && target.view.key == key) return &target;
     return nullptr;
+}
+
+// What the feed and the scene graph know the scene's depth by: one key, whichever of the textures drawn in turns the
+// frame is in.
+uint64_t DepthNameLocked(const Core& core) noexcept
+{
+    return core.turning ? core.depthPicker.Main() : core.depth.key;
 }
 
 bool Affects(const Event& event, const ViewEntry& view, const ListState& list) noexcept
@@ -3061,7 +3576,7 @@ void HoldPickLocked(Core& core, Tracked& target)
     D3D12_RESOURCE_DESC desc{};
     ComPtr<ID3D12Device> owner;
     if (!SafeDescribe(resource, desc) || !(ShapeOf(desc) == target.view.shape) || FAILED(resource->GetDevice(IID_PPV_ARGS(&owner)))
-        || owner.Get() != core.device.Get())
+        || !same_device::Same(owner.Get(), core.device.Get()))
     {
         target.foreign = true;   // `held` lets go of it again
         return;
@@ -3211,11 +3726,73 @@ void ApplyLocked(Core& core, Tracked& target, const Event& event, uint64_t jitte
 
 // One executed list's notes, in the order it recorded them.
 void RetireLocked(Core& core, ComPtr<ID3D12Resource>&& object);
+
+// This frame's sum for one of the textures the last copy reads.
+layers::Frame* OffscreenFrame(Core& core, ID3D12Resource* image, bool create) noexcept
+{
+    const auto id = reinterpret_cast<uintptr_t>(image);
+    for (auto& frame : core.offscreen) if (frame.id == id) return &frame;
+    if (!create || !id) return nullptr;
+    auto& frame = core.offscreen[core.nextOffscreen++ % core.offscreen.size()];
+    frame = {};
+    frame.id = id;
+    return &frame;
+}
+
+// The list with the frame's last copy to the screen has run. `shown`: what had been done to the texture it read by then.
+void LastCopyLocked(Core& core, const ListState::LastCopy& last, const layers::Frame& shown)
+{
+    core.layerWhy = "drawn_over_the_screen";
+    if (shown.Whole()) {
+        if (last.over) return;
+        core.wholeTarget = reinterpret_cast<uintptr_t>(last.output);
+        core.layerTicket = core.submission;
+        return;
+    }
+    if (OffscreenId* const known = OffscreenOf(last.source); known && shown.Kept()) known->guessed.store(shown.guessed,std::memory_order_relaxed);
+    core.layerWhy = !shown.scene ? "offscreen_other_draws" : !shown.saved ? "offscreen_not_copied" : "offscreen_image_lost";
+    if (!shown.Kept() || (last.redrawn && last.fromGuess != shown.guessed)) return;
+    ComPtr<ID3D12Resource> image;
+    if (last.redrawn) {
+        if (!SafeAddRef(last.redrawn)) return;
+        image.Attach(last.redrawn);
+    } else {
+        if (!SafeAddRef(last.source)) return;
+        ComPtr<ID3D12Resource> source;
+        source.Attach(last.source);
+        if (FAILED(snapshot::Existing(source.Get(),snapshot::kOffscreen[shown.guessed ? 1 : 0],image)) || !image) return;
+    }
+    if (core.layerCopy.Get() != image.Get()) {
+        RetireLocked(core,std::move(core.layerCopy));
+        core.layerCopy = std::move(image);
+    }
+    core.layerTicket = core.submission;
+    core.layerTarget = reinterpret_cast<uintptr_t>(last.output);
+    core.layerOffscreen = true;
+    core.layerApart = false;
+    core.layerRaw = !last.redrawn;
+}
 void MergeLocked(Core& core, const ListState& list)
 {
     ++core.stats.lists;
-    if (list.outputTouched) {
-        core.layerTarget = 0;
+    CamerasSubmitted(list);
+    if (!list.path.empty() && core.path.size() < 4096) core.path.insert(core.path.end(),list.path.begin(),list.path.end());
+    // offscreenhud.2: the frame so far for the texture that this list's last copy read, up to that copy.
+    const bool presenting = list.direct && core.reader == core.submission.queue && !core.stats.unseen;
+    layers::Frame shown;
+    if (list.lastCopy.output) {
+        if (const layers::Frame* const before = OffscreenFrame(core,list.lastCopy.source,false)) shown = *before;
+        shown.Add(list.lastCopy.did);
+    }
+    for (const auto& share : list.shares) if (share.id && share.did.drawn)
+        if (layers::Frame* const frame = OffscreenFrame(core,share.id,true)) {
+            frame->Add(share.did);
+            if (!presenting) { frame->Clear(); frame->drawn = true; }
+        }
+    if (list.outputTouched && !list.outputReplaced && core.layerOffscreen) core.wholeTarget = 0;   // only more over what is known
+    else if (list.outputTouched) {
+        core.layerTarget = core.wholeTarget = 0;
+        core.layerOffscreen = core.layerRaw = false;
         if (list.direct && list.layerCopy && core.reader == core.submission.queue && list.overlay.Complete(list.overlay.target)
             && !core.stats.unseen && SafeAddRef(list.layerCopy)) {
             ComPtr<ID3D12Resource> image;
@@ -3226,7 +3803,10 @@ void MergeLocked(Core& core, const ListState& list)
             }
             core.layerTicket = core.submission;
             core.layerTarget = list.overlay.target;
+            core.layerOffscreen = core.layerApart = list.drawnApart;    // what other lists lay over the screen is interface too
         }
+        if (list.lastCopy.output && presenting) LastCopyLocked(core,list.lastCopy,shown);
+        else if (!core.layerTarget && list.several) core.layerWhy = "several_pictures_joined";
     }
     core.graph.trace.Append(list.trace);
     core.stats.enhancedBarriers += list.enhancedBarriers;
@@ -3288,7 +3868,9 @@ void MergeLocked(Core& core, const ListState& list)
 // A list that was not seen recording may have moved anything anywhere.
 void UnseenLocked(Core& core) noexcept
 {
-    core.layerTarget = 0;
+    core.layerTarget = core.wholeTarget = 0;
+    core.layerOffscreen = core.layerRaw = false;
+    for (auto& frame : core.offscreen) { frame.Clear(); frame.drawn = true; }
     ++core.stats.unseen;
     core.graph.trace.Invalidate("unseen_list");
     for (Tracked& target : core.tracked)
@@ -3374,7 +3956,10 @@ try
                     core.graph.trace.Invalidate("overlap");
                     break;
                 }
-            if (core.layerTicket.queue == q) core.layerTarget = 0;
+            if (core.layerTicket.queue == q) {
+                core.layerTarget = core.wholeTarget = 0;
+                core.layerOffscreen = core.layerRaw = false;
+            }
         }
         std::erase_if(core.traced, [&](const Core::Traced& other) {
             return !core.ordering.Inside(other.ticket.queue, other.ticket.value, other.ticket.value);
@@ -3898,6 +4483,431 @@ bool GatherPass(const ListState& state, bool compute, Pass& pass, uint64_t now) 
     return true;
 }
 
+int PassPicture(const Pass& pass, uint32_t width, uint32_t height) noexcept
+{
+    if (!width || !height) {
+        width = gOutputWidth.load(std::memory_order_relaxed);
+        height = gOutputHeight.load(std::memory_order_relaxed);
+    }
+    layers::Read reads[kPassReads];
+    int at[kPassReads]{};
+    uint32_t count = 0;
+    for (uint32_t index = 0; index < pass.readCount; ++index) {
+        const DXGI_FORMAT format = pass.reads[index].format, view = pass.readViews[index];
+        // A depth buffer, vectors and masks are no pictures.
+        if (layers::Storage(view) == DXGI_FORMAT_UNKNOWN && view != DXGI_FORMAT_R11G11B10_FLOAT && view != DXGI_FORMAT_R32G32B32A32_FLOAT) continue;
+        reads[count] = {uintptr_t(pass.reads[index].id), pass.reads[index].width, pass.reads[index].height,
+            layers::Storage(view) != DXGI_FORMAT_UNKNOWN ? layers::Storage(view) : format};
+        at[count++] = int(index);
+    }
+    const int picture = layers::Picture(reads,count,width,height);
+    return picture < 0 ? picture : at[picture];
+}
+
+JoinedOf JoinedFrom(const ListState& state) noexcept
+{
+    Pass pass;
+    JoinedOf joined;
+    if (!GatherPass(state,false,pass,gRecordFrame.load(std::memory_order_acquire))) return joined;
+    uint32_t at[kPassReads]{};
+    for (uint32_t index = 0; index < pass.readCount; ++index) {
+        const DXGI_FORMAT view = pass.readViews[index];
+        if ((layers::Storage(view) == DXGI_FORMAT_UNKNOWN && view != DXGI_FORMAT_R11G11B10_FLOAT && view != DXGI_FORMAT_R32G32B32A32_FLOAT)
+            || !pass.readResources[index] || IsOutput(pass.readResources[index])
+            || !layers::LargePart(pass.reads[index].width,pass.reads[index].height,state.colours[0].width,state.colours[0].height)) continue;
+        bool again = false;
+        for (uint32_t before = 0; before < joined.pictures; ++before) again = again || pass.readResources[at[before]] == pass.readResources[index];
+        if (!again) at[joined.pictures++] = index;
+    }
+    if (joined.pictures < 2 || joined.pictures > 3) return joined;
+    uint32_t found = 0;
+    for (uint32_t index = 0; index < joined.pictures; ++index) {
+        ID3D12Resource* const image = pass.readResources[at[index]];
+        OffscreenId* const known = OffscreenOf(image);
+        if (!known) {
+            LearnOffscreen(image,true);      // followed from the next lists on
+            continue;
+        }
+        known->apart.store(true,std::memory_order_relaxed);
+        layers::Apart did;
+        did.laid = known->laid.exchange(0,std::memory_order_relaxed);
+        did.solid = known->solid.exchange(0,std::memory_order_relaxed);
+        did.filled = known->filled.exchange(0,std::memory_order_relaxed);
+        did.cleared = known->cleared.exchange(false,std::memory_order_relaxed);
+        const uint32_t score = layers::Apartness(known->score.load(std::memory_order_relaxed),did);
+        known->score.store(score,std::memory_order_relaxed);
+        if (score < layers::kSureApart) continue;
+        ++found;
+        joined.layer = image;
+    }
+    if (found != 1) joined.layer = nullptr;
+    return joined;
+}
+
+PictureOf DrawnFrom(const ListState& state) noexcept
+{
+    Pass pass;
+    if (!GatherPass(state,false,pass,gRecordFrame.load(std::memory_order_acquire))) return {layers::kSeveralPictures,nullptr};
+    const int picture = PassPicture(pass,state.colours[0].width,state.colours[0].height);
+    return {picture, picture >= 0 ? pass.readResources[picture] : nullptr};
+}
+
+// ---- pathlog.1
+bool OnPath(uint32_t width, uint32_t height) noexcept
+{
+    return uint64_t(width) * 100 >= uint64_t(gOutputWidth.load(std::memory_order_relaxed)) * 30
+        && uint64_t(height) * 100 >= uint64_t(gOutputHeight.load(std::memory_order_relaxed)) * 30;
+}
+void NotePathReads(PathStep& step, const Pass& pass) noexcept
+{
+    step.readsKnown = true;
+    step.unknownReads = pass.unknownReads;
+    for (uint32_t index = 0; index < pass.readCount; ++index) {
+        if (step.readCount == std::size(step.reads)) { ++step.unknownReads; continue; }
+        const auto& read = pass.reads[index];
+        step.reads[step.readCount++] = {pass.readResources[index], uint32_t(read.width), uint32_t(read.height), pass.readViews[index], read.drawn};
+    }
+}
+void NotePathDraw(ListState& state, UINT vertices, UINT instances) noexcept
+try
+{
+    const auto& colour = state.colours[0];
+    if (!colour.resource || !OnPath(colour.width,colour.height) || state.path.size() >= kPathSteps) return;
+    const bool full = layers::Full(state.outputViewport,colour.width,colour.height);
+    const bool single = full && instances == 1 && vertices && vertices <= 6;
+    if (!state.path.empty()) {
+        PathStep& last = state.path.back();
+        if (last.how == PathStep::How::eDraws && last.into == colour.resource && !single && !last.single) { ++last.draws; return; }
+    }
+    PathStep step;
+    step.into = colour.resource;
+    step.width = colour.width;
+    step.height = colour.height;
+    step.view = colour.viewFormat;
+    step.draws = 1;
+    step.vertices = vertices;
+    step.instances = instances;
+    step.whole = colour.whole;
+    step.full = full;
+    step.single = single;
+    step.depth = state.handles[8] != 0;
+    step.inPass = state.inPass;
+    if (const auto* const info = state.pipelineKnown && state.pipeline ? FindPipeline(state.pipeline) : nullptr) {
+        step.pipelineKnown = true;
+        step.blend = state.handles[8] ? info->blend : info->flat;
+    }
+    Pass pass;
+    if (GatherPass(state,false,pass,gRecordFrame.load(std::memory_order_acquire))) NotePathReads(step,pass);
+    state.path.push_back(step);
+}
+catch (...) {}
+void NotePathPass(ListState& state, const Pass& pass) noexcept
+try
+{
+    for (uint32_t index = 0; index < pass.writeCount; ++index) {
+        if (!OnPath(uint32_t(pass.writes[index].width),uint32_t(pass.writes[index].height)) || state.path.size() >= kPathSteps) continue;
+        PathStep step;
+        step.how = PathStep::How::eCompute;
+        step.into = pass.writeResources[index];
+        step.width = uint32_t(pass.writes[index].width);
+        step.height = uint32_t(pass.writes[index].height);
+        step.view = pass.writeViews[index];
+        step.whole = pass.writeWhole[index];
+        step.draws = 1;
+        NotePathReads(step,pass);
+        state.path.push_back(step);
+    }
+}
+catch (...) {}
+void NotePathCopy(ListState& state, ID3D12Resource* to, ID3D12Resource* from, bool whole) noexcept
+try
+{
+    D3D12_RESOURCE_DESC into{}, source{};
+    if (!to || state.path.size() >= kPathSteps || !SafeDescribe(to,into) || into.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || !OnPath(uint32_t(into.Width),into.Height)) return;
+    PathStep step;
+    step.how = PathStep::How::eCopy;
+    step.into = to;
+    step.width = uint32_t(into.Width);
+    step.height = into.Height;
+    step.view = into.Format;
+    step.whole = whole;
+    step.draws = 1;
+    if (from && SafeDescribe(from,source)) {
+        step.readsKnown = true;
+        step.reads[step.readCount++] = {from, uint32_t(source.Width), source.Height, source.Format, false};
+    }
+    state.path.push_back(step);
+}
+catch (...) {}
+// The steps the shown texture's picture came by, the last ones first found: whatever went into it, and into what those read.
+void LogPathLocked(Core& core) noexcept
+try
+{
+    std::vector<ID3D12Resource*> names;
+    const auto name = [&](ID3D12Resource* id) -> unsigned {
+        for (size_t at = 0; at < names.size(); ++at) if (names[at] == id) return unsigned(at) + 1;
+        names.push_back(id);
+        return unsigned(names.size());
+    };
+    std::vector<ID3D12Resource*> wanted{reinterpret_cast<ID3D12Resource*>(core.displayed)};
+    std::vector<size_t> chosen;
+    for (size_t at = core.path.size(); at-- > 0 && chosen.size() < 40;) {
+        const PathStep& step = core.path[at];
+        if (std::find(wanted.begin(),wanted.end(),step.into) == wanted.end()) continue;
+        chosen.push_back(at);
+        for (uint32_t read = 0; read < step.readCount; ++read)
+            if (OnPath(step.reads[read].width,step.reads[read].height) && wanted.size() < 24
+                && std::find(wanted.begin(),wanted.end(),step.reads[read].id) == wanted.end()) wanted.push_back(step.reads[read].id);
+    }
+    std::reverse(chosen.begin(),chosen.end());
+    LogLine(L"path to the screen %u: frame=%llu %zu of %zu steps, the shown texture %ux%u, no picture before the interface: %hs", core.pathLogs,
+        static_cast<unsigned long long>(core.frame), chosen.size(), core.path.size(), core.shownWidth, core.shownHeight, core.pathWhy ? core.pathWhy : "-");
+    for (size_t at = 0; at < chosen.size(); ++at) {
+        const PathStep& step = core.path[chosen[at]];
+        wchar_t reads[420]{};
+        size_t used = 0;
+        for (uint32_t read = 0; read < step.readCount; ++read) {
+            const auto& one = step.reads[read];
+            const int added = _snwprintf_s(reads + used,std::size(reads) - used,_TRUNCATE,L" p%u(%ux%u/%u%hs)", name(one.id), one.width, one.height,
+                unsigned(one.view), one.drawn ? "" : " not drawn");
+            if (added < 0) break;
+            used += size_t(added);
+        }
+        const bool screen = reinterpret_cast<graph::Id>(step.into) == core.displayed;
+        wchar_t into[60]{};
+        if (screen) wcscpy_s(into,L"SCREEN");
+        else swprintf_s(into,L"p%u(%ux%u/%u)",name(step.into),step.width,step.height,unsigned(step.view));
+        LogLine(L"path %u.%zu %hs:%ls%hs -> %ls | %u draw(s), the first %u vertices x%u%hs%hs%hs%hs, blend %hs%hs", core.pathLogs, at + 1,
+            step.how == PathStep::How::eDraws ? "draw" : step.how == PathStep::How::eCompute ? "compute" : "copy", reads,
+            !step.readsKnown ? " reads unknown" : step.unknownReads ? " and more" : "", into, step.draws, step.vertices, step.instances,
+            step.full ? " full" : "", step.whole ? "" : " part", step.depth ? " with depth" : "", step.inPass ? " in a pass" : "",
+            step.blend == layers::Draw::Opaque ? "none" : step.blend == layers::Draw::Alpha ? "over" : "unknown",
+            step.pipelineKnown || step.how != PathStep::How::eDraws ? "" : " (pipeline not seen)");
+    }
+}
+catch (...) {}
+// Once a frame, with what it came to. A 3D game without that picture for four seconds or so has a frame of its lists written down,
+// for each different reason and size once.
+void PathFrameLocked(Core& core, bool found, const char* why) noexcept
+{
+    constexpr uint32_t kMissing = 200, kLogs = 4;
+    if (core.pathFrames) {
+        // Lists recorded before the switch are through after the first frame, and the second one is whole.
+        if (--core.pathFrames == 1) core.path.clear();
+        else if (!core.pathFrames) {
+            gPathWanted.store(false,std::memory_order_relaxed);
+            LogPathLocked(core);
+            core.path.clear();
+            core.path.shrink_to_fit();
+        }
+        return;
+    }
+    if (found || !core.depth.key || !core.depth.copied) { core.pathMissing = 0; return; }
+    if (++core.pathMissing < kMissing || core.pathLogs >= kLogs || (core.pathWhy == why && core.pathMissing < 40 * kMissing)) return;
+    core.pathMissing = 0;
+    core.pathWhy = why;
+    ++core.pathLogs;
+    core.pathFrames = 2;
+    core.path.clear();
+    gPathWanted.store(true,std::memory_order_relaxed);
+}
+
+// Views for a draw of the observer's own on a list of the game's.
+constexpr uint32_t kRedrawViews = 4;
+struct RedrawView { ID3D12Resource* image; DXGI_FORMAT format; };
+bool RedrawViews(ID3D12Device* device, std::initializer_list<RedrawView> wanted, D3D12_CPU_DESCRIPTOR_HANDLE (&views)[kRedrawViews])
+{
+    constexpr UINT kViews = 64;
+    static std::atomic<uint32_t> next{0};
+    Core& core = *gCore;
+    std::lock_guard lock(core.mutex);
+    if (!core.attached || wanted.size() > kRedrawViews) return false;
+    if (!core.redrawViews) {
+        D3D12_DESCRIPTOR_HEAP_DESC heap{};
+        heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        heap.NumDescriptors = kViews;
+        if (FAILED(device->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&core.redrawViews)))) return false;
+        core.redrawIncrement = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    }
+    SIZE_T at = next.fetch_add(kRedrawViews,std::memory_order_relaxed) % kViews;
+    uint32_t count = 0;
+    for (const RedrawView& one : wanted) {
+        D3D12_RENDER_TARGET_VIEW_DESC target{};
+        target.Format = one.format;
+        target.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        views[count] = core.redrawViews->GetCPUDescriptorHandleForHeapStart();
+        views[count].ptr += at++ * core.redrawIncrement;
+        device->CreateRenderTargetView(one.image,&target,views[count++]);
+    }
+    return true;
+}
+
+// apartlayer.1: right after a pass that lays the interface, a texture of its own, over the scene: the same pass once more into a
+// texture of ours, with the interface's as the game clears it. That texture has what it held again afterwards.
+void DrawApart(ID3D12GraphicsCommandList* list, ListState& state, const ListState::Joined& joined, const Recorder& recorder)
+{
+    const auto& colour = state.colours[0];
+    OffscreenId* const known = OffscreenOf(joined.layer);
+    if (!known || !state.direct || state.inPass || state.bundled || state.predicated || state.overflowed || state.handles[8]
+        || state.epoch != gEpoch.load(std::memory_order_acquire) || colour.resource != joined.into || !colour.whole || colour.simultaneous) return;
+    // The state it is read in: as this list has left it, or as the game left it last on another.
+    uint32_t read = 0;
+    if (const auto found = state.states.find(joined.layer); found != state.states.end()) read = found->second;
+    else if (known->transitions.load(std::memory_order_relaxed)) read = known->reading.load(std::memory_order_relaxed);
+    if (!(read & uint32_t(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))) return;
+    InsideScope inside;
+    if (!SafeAddRef(joined.layer)) return;
+    ComPtr<ID3D12Resource> layer, held, drawn;
+    layer.Attach(joined.layer);
+    ComPtr<ID3D12Device> device, listDevice;
+    D3D12_RESOURCE_DESC from{}, to{};
+    if (!SafeDescribe(layer.Get(),from) || !SafeDescribe(joined.into,to) || from.MipLevels != 1 || from.DepthOrArraySize != 1
+        || from.SampleDesc.Count != 1 || (from.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
+        || !(from.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return;
+    const DXGI_FORMAT view = colour.viewFormat, shown = layers::Storage(view);
+    if (shown == DXGI_FORMAT_UNKNOWN || (layers::Storage(to.Format) != shown && !layers::Holds(to.Format,shown))) return;
+    const DXGI_FORMAT storage = view == shown ? shown : view == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_R8G8B8A8_TYPELESS
+        : view == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_UNKNOWN;
+    const DXGI_FORMAT own = known->view.load(std::memory_order_relaxed) ? DXGI_FORMAT(known->view.load(std::memory_order_relaxed)) : from.Format;
+    if (FAILED(layer->GetDevice(IID_PPV_ARGS(&device))) || !device || device.Get() != gDevice.load(std::memory_order_acquire)
+        || FAILED(list->GetDevice(IID_PPV_ARGS(&listDevice))) || listDevice.Get() != device.Get()
+        || !snapshot::GetAs(device.Get(),layer.Get(),from,from.Format,D3D12_RESOURCE_FLAG_NONE,snapshot::kHeldBack,held)
+        || !snapshot::GetAs(device.Get(),layer.Get(),to,storage,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,snapshot::kRedrawn,drawn)) return;
+    D3D12_CPU_DESCRIPTOR_HANDLE views[kRedrawViews]{};
+    if (!RedrawViews(device.Get(),{{drawn.Get(),view}, {joined.into,view}, {layer.Get(),own}},views)) return;
+    float clear[4]{};
+    for (int index = 0; index < 4; ++index) clear[index] = known->clear[index].load(std::memory_order_relaxed);
+    constexpr float nothing[4]{};
+    constexpr auto rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const auto reading = D3D12_RESOURCE_STATES(read);
+    const auto move = [&](std::initializer_list<D3D12_RESOURCE_TRANSITION_BARRIER> changes) {
+        D3D12_RESOURCE_BARRIER barriers[4]{};
+        UINT count = 0;
+        for (const auto& change : changes) barriers[count++].Transition = change;
+        list->ResourceBarrier(count,barriers);
+    };
+    const auto copy = [&](ID3D12Resource* into, ID3D12Resource* out) {
+        D3D12_TEXTURE_COPY_LOCATION a{}, b{};
+        a.pResource = into;
+        b.pResource = out;
+        a.Type = b.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        list->CopyTextureRegion(&a,0,0,0,&b,nullptr);
+    };
+    move({{layer.Get(),0,reading,D3D12_RESOURCE_STATE_COPY_SOURCE}, {held.Get(),0,rest,D3D12_RESOURCE_STATE_COPY_DEST},
+        {drawn.Get(),0,rest,D3D12_RESOURCE_STATE_RENDER_TARGET}});
+    copy(held.Get(),layer.Get());
+    move({{layer.Get(),0,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET}});
+    list->ClearRenderTargetView(views[2],clear,0,nullptr);
+    list->ClearRenderTargetView(views[0],nothing,0,nullptr);     // for a pass that blends over an empty screen
+    move({{layer.Get(),0,D3D12_RESOURCE_STATE_RENDER_TARGET,reading}});
+    list->OMSetRenderTargets(1,&views[0],FALSE,nullptr);
+    recorder();
+    move({{layer.Get(),0,reading,D3D12_RESOURCE_STATE_COPY_DEST}, {held.Get(),0,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE},
+        {drawn.Get(),0,D3D12_RESOURCE_STATE_RENDER_TARGET,rest}});
+    copy(layer.Get(),held.Get());
+    move({{layer.Get(),0,D3D12_RESOURCE_STATE_COPY_DEST,reading}, {held.Get(),0,D3D12_RESOURCE_STATE_COPY_SOURCE,rest}});
+    if (IsOutput(joined.into)) {
+        state.layerCopy = drawn.Get();
+        state.overlay.saved = state.drawnApart = true;
+    } else {
+        // Kept like the picture before an interface that is drawn there (SaveOffscreen).
+        ComPtr<ID3D12Resource> saved;
+        auto* const did = ShareOf(state,joined.into);
+        if (did && snapshot::GetAs(device.Get(),joined.into,to,shown,D3D12_RESOURCE_FLAG_NONE,snapshot::kOffscreen[0],saved)) {
+            snapshot::Record(list,drawn.Get(),saved.Get(),rest);
+            did->saved = true;
+        }
+    }
+    list->OMSetRenderTargets(1,&views[1],FALSE,nullptr);
+    if (!known->said.exchange(true,std::memory_order_relaxed))
+        LogLine(L"the interface is a texture of its own (%llux%u/%u, cleared to %.2f %.2f %.2f %.2f), laid over the scene in the last pass "
+            L"(%llux%u/%u): that pass is drawn once more without it", static_cast<unsigned long long>(from.Width), from.Height,
+            unsigned(from.Format), clear[0], clear[1], clear[2], clear[3], static_cast<unsigned long long>(to.Width), to.Height, unsigned(view));
+}
+
+// offscreenhud.2: right after the game's last copy to the screen, a draw that changes what it puts there: the same draw once more,
+// from the picture before the interface into a texture of our own. The game's descriptors stay as they are. Its texture holds the
+// kept picture for that one draw, and then what it held before again: three copies, and only where the two sizes or formats
+// differ or the kept picture has been seen to be another one than the screen's (RedrawLastCopy).
+void RedrawLast(ID3D12GraphicsCommandList* list, const Recorder& recorder) noexcept
+try
+{
+    tRedraw = nullptr;
+    ListState* const state = OpenList(list);
+    if (state && gCore && state->joined.layer) {
+        DrawApart(list,*state,std::exchange(state->joined,{}),recorder);
+        return;
+    }
+    if (!state || !state->lastCopy.output || !gCore) return;
+    auto& last = state->lastCopy;
+    const auto& colour = state->colours[0];
+    OffscreenId* const known = OffscreenOf(last.source);
+    if (!known || !state->direct || state->inPass || state->bundled || state->predicated || state->overflowed || state->handles[8]
+        || state->epoch != gEpoch.load(std::memory_order_acquire) || colour.resource != last.output || !colour.whole
+        || (last.did.replaced && !last.did.saved)) return;
+    const bool guess = !last.did.replaced && known->guessed.load(std::memory_order_relaxed);
+    InsideScope inside;
+    if (!SafeAddRef(last.source)) return;
+    ComPtr<ID3D12Resource> source, kept, held, drawn;
+    source.Attach(last.source);
+    ComPtr<ID3D12Device> device, listDevice;
+    D3D12_RESOURCE_DESC from{}, to{};
+    if (FAILED(snapshot::Existing(source.Get(),snapshot::kOffscreen[guess ? 1 : 0],kept)) || !kept || !SafeDescribe(source.Get(),from)
+        || !SafeDescribe(last.output,to)) return;
+    const DXGI_FORMAT shown = layers::Storage(to.Format), view = colour.viewFormat;
+    if (shown == DXGI_FORMAT_UNKNOWN || layers::Storage(view) != shown) return;
+    const bool same = from.Width == to.Width && from.Height == to.Height && layers::Holds(kept->GetDesc().Format,shown);
+    if (same && !gRedrawLastCopy.load(std::memory_order_relaxed)) return;
+    // What state the game's texture is in is known where this list has said so. The draw reads it, so the pixel shader may.
+    const auto found = state->states.find(source.Get());
+    if (found == state->states.end() || !(found->second & uint32_t(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))
+        || from.MipLevels != 1 || from.DepthOrArraySize != 1 || from.SampleDesc.Count != 1
+        || (from.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)) return;
+    const auto reading = D3D12_RESOURCE_STATES(found->second);
+    // A view in sRGB of a texture of plain values is for a swap chain's buffers alone.
+    const DXGI_FORMAT storage = view == shown ? shown : view == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_R8G8B8A8_TYPELESS
+        : view == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_UNKNOWN;
+    if (FAILED(source->GetDevice(IID_PPV_ARGS(&device))) || !device || device.Get() != gDevice.load(std::memory_order_acquire)
+        || FAILED(list->GetDevice(IID_PPV_ARGS(&listDevice))) || listDevice.Get() != device.Get()
+        || !snapshot::GetAs(device.Get(),source.Get(),from,from.Format,D3D12_RESOURCE_FLAG_NONE,snapshot::kHeldBack,held)
+        || !snapshot::GetAs(device.Get(),source.Get(),to,storage,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,snapshot::kRedrawn,drawn)) return;
+    // The game's own view may be gone from its descriptor by now, which is taken as it is bound.
+    D3D12_CPU_DESCRIPTOR_HANDLE views[kRedrawViews]{};
+    if (!RedrawViews(device.Get(),{{drawn.Get(),view}, {last.output,view}},views)) return;
+    const auto ours = views[0], theirs = views[1];
+    constexpr auto rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const auto move = [&](std::initializer_list<D3D12_RESOURCE_TRANSITION_BARRIER> changes) {
+        D3D12_RESOURCE_BARRIER barriers[4]{};
+        UINT count = 0;
+        for (const auto& change : changes) barriers[count++].Transition = change;
+        list->ResourceBarrier(count,barriers);
+    };
+    const auto copy = [&](ID3D12Resource* into, ID3D12Resource* out) {
+        D3D12_TEXTURE_COPY_LOCATION a{}, b{};
+        a.pResource = into;
+        b.pResource = out;
+        a.Type = b.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        list->CopyTextureRegion(&a,0,0,0,&b,nullptr);
+    };
+    move({{source.Get(),0,reading,D3D12_RESOURCE_STATE_COPY_SOURCE}, {held.Get(),0,rest,D3D12_RESOURCE_STATE_COPY_DEST},
+        {kept.Get(),0,rest,D3D12_RESOURCE_STATE_COPY_SOURCE}, {drawn.Get(),0,rest,D3D12_RESOURCE_STATE_RENDER_TARGET}});
+    copy(held.Get(),source.Get());
+    move({{source.Get(),0,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST}});
+    copy(source.Get(),kept.Get());
+    move({{source.Get(),0,D3D12_RESOURCE_STATE_COPY_DEST,reading}});
+    list->OMSetRenderTargets(1,&ours,FALSE,nullptr);
+    recorder();
+    move({{source.Get(),0,reading,D3D12_RESOURCE_STATE_COPY_DEST}, {held.Get(),0,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE},
+        {kept.Get(),0,D3D12_RESOURCE_STATE_COPY_SOURCE,rest}, {drawn.Get(),0,D3D12_RESOURCE_STATE_RENDER_TARGET,rest}});
+    copy(source.Get(),held.Get());
+    move({{source.Get(),0,D3D12_RESOURCE_STATE_COPY_DEST,reading}, {held.Get(),0,D3D12_RESOURCE_STATE_COPY_SOURCE,rest}});
+    list->OMSetRenderTargets(1,&theirs,FALSE,nullptr);
+    last.redrawn = drawn.Get();
+    last.fromGuess = guess;
+}
+catch (...) {}
+
 // This frame's camera offset, as stored: the one a whole number of periods earlier (the nearest the history holds).
 bool PredictLocked(const TaaState& taa, uint64_t frame, float& x, float& y, uint32_t& period) noexcept
 {
@@ -4157,7 +5167,7 @@ bool TakePass(List* list, ListState& state, const Pass& pass, const live_policy:
 {
     float jitterX = 0.0f, jitterY = 0.0f, viewX = 0.0f, viewY = 0.0f;
     uint32_t period = 0;
-    bool known = false;
+    bool known = false, settled = true;
     const bool viewKnown = UnrealJitterNow(pass, region.width, region.height, viewX, viewY);
     {
         std::lock_guard taaLock(gTaaMutex);
@@ -4172,7 +5182,7 @@ bool TakePass(List* list, ListState& state, const Pass& pass, const live_policy:
         for (uint32_t index = 0; index < taa.candidateCount; ++index) listed = listed || taa.candidates[index].pipeline == state.pipeline;
         if (!listed && taa.candidateCount < std::size(taa.candidates))
             taa.candidates[taa.candidateCount++] = TaaState::Candidate{state.pipeline, pass.reads[verdict.picture].order};
-        const bool chosenAlive = taa.chosen && taa.chosenSeen + 1 >= now;
+        const bool chosenAlive = taa.chosen && taa.chosenSeen + TaaState::kGapFrames >= now;
         const bool isChosen = chosenAlive && taa.chosen == state.pipeline;
         if (isChosen) taa.chosenSeen = now;
         // Another pipeline's pass is the anti-aliasing one: this one runs as the game made it, and is none of DLSS's.
@@ -4206,9 +5216,11 @@ bool TakePass(List* list, ListState& state, const Pass& pass, const live_policy:
             jitterY = viewY;
             known = true;
         }
-        // gamecam.1: where the game's constants told no offset, the one this frame's camera was drawn with, read at its
-        // depth draws before this pass.
-        if (!known) known = CameraJitterNow(now, jitterX, jitterY);
+        // gamecam.1: where the game's constants told no offset, the scene's camera's.
+        if (!known) {
+            known = CameraJitterNow(now, jitterX, jitterY, settled);
+            taa.current.cameraOffset = known;
+        }
         taa.current.period = period;
         // No pass chosen yet: found and kept (DLSS does not run on top of it), and nothing is taken.
         if (!isChosen || !proven)
@@ -4247,6 +5259,13 @@ bool TakePass(List* list, ListState& state, const Pass& pass, const live_policy:
         if (eventAsked)
         {
             eventWhy = EventRefusal(state, pass, outputs, depthRead);
+            if (!*eventWhy && !settled)
+            {
+                // camerasubmit.1: DLSS on the game's own list needs the offset now. Until what stands there now has proved to be
+                // it, the pass is left out and DLSS runs at the present, where the frame's submission has told it.
+                gCameraEarly.store(true, std::memory_order_relaxed);
+                eventWhy = "its camera offset is known once the frame is submitted";
+            }
             if (!*eventWhy)
             {
                 TaaPass offer;
@@ -4269,7 +5288,7 @@ bool TakePass(List* list, ListState& state, const Pass& pass, const live_policy:
                 offer.depthDraws = depth.draws;
                 offer.reversedKnown = depth.reversedKnown;
                 offer.reversed = depth.reversed;
-                offer.depthKey = depth.key;
+                offer.depthKey = depth.name;
                 offer.velocity = velocity.resource;
                 offer.velocityFormat = velocity.viewFormat;
                 offer.velocityWidth = region.part ? region.width : velocity.width;
@@ -4296,7 +5315,7 @@ bool TakePass(List* list, ListState& state, const Pass& pass, const live_policy:
                 else eventWhy = "the feed refused it";
             }
         }
-        if (!leftOut && !warming && leaveOut && !region.part && (!eventAsked || !pass.compute))
+        if (!leftOut && !warming && leaveOut && !region.part && (!eventAsked || !pass.compute || !settled))
         {
             why = CopyPicture(list, state, pass, verdict.picture, outputs, run);
             leftOut = !*why;
@@ -4546,11 +5565,15 @@ bool OnBuiltUpscaler(List* list, ListState& state, const Pass& pass, const PickS
     return answer == game_inputs::Answer::eReplaced;
 }
 
-// Every pass of the chain binds FSR's constants: read at whichever holds them, for the last one, which may not.
+// Every pass of the chain binds FSR's constants: read at whichever holds them, for the last one, which may not. The
+// accumulation has them and the sharpening comes right after it, so another engine's upscaler with the same first steps
+// costs these few passes a frame, not every later one on its list.
+constexpr uint32_t kBuiltLooks = 4;
 void ReadBuiltConstants(ListState& state, const Pass& pass) noexcept
 {
     BuiltUpscaler& chain = state.built;
-    if (chain.stage != 3 || chain.numbers.found) return;
+    if (chain.stage != 3 || chain.numbers.found || chain.looks >= kBuiltLooks) return;
+    ++chain.looks;
     for (uint32_t index = 0; index < pass.sourceCount && !chain.numbers.found; ++index)
     {
         const ConstantSource& source = pass.sources[index];
@@ -4647,6 +5670,7 @@ try
             }
         }
     }
+    if (compute && gPathWanted.load(std::memory_order_relaxed)) NotePathPass(*state,pass);
     auto edge = graph::Describe(compute, reinterpret_cast<uintptr_t>(state->pipeline),
         pass.reads, pass.readCount, pass.writes, pass.writeCount);
     if (!compute && state->depth >= 0 && size_t(state->depth) < state->targets.size()) {
@@ -4671,7 +5695,18 @@ try
     // An observed UAV write invalidates a previously drawn render-target image.
     // It is not a new target without an independently qualified view.
     if (compute) for (uint32_t index = 0; index < pass.writeCount; ++index) {
-        if (IsOutput(pass.writeResources[index])) { state->outputTouched = true; state->overlay.Clear(); }
+        if (IsOutput(pass.writeResources[index])) {   // the last copy may be a compute pass, which is not made again
+            const int from = pass.writeCount == 1 && !pass.unknownWrites
+                ? PassPicture(pass,uint32_t(pass.writes[index].width),uint32_t(pass.writes[index].height)) : layers::kSeveralPictures;
+            state->overlay.Clear();
+            LastCopy(*state, pass.writeResources[index], from >= 0 ? pass.readResources[from] : nullptr);
+        } else if (OffscreenOf(pass.writeResources[index])) {
+            const int from = PassPicture(pass,uint32_t(pass.writes[index].width),uint32_t(pass.writes[index].height));
+            if (auto* const did = ShareOf(*state, pass.writeResources[index])) {
+                if (from >= 0 && pass.readResources[from] != pass.writeResources[index]) did->Draw(true);
+                else did->Lose();
+            }
+        }
         if (auto* resource = pass.writeResources[index]; resource && Interesting(resource)) {
             Flush(*state);
             Push(*state, EventKind::eGone, 0, Subject(resource));
@@ -4797,10 +5832,22 @@ template<int W> void STDMETHODCALLTYPE HookDrawInstanced(List* list, UINT vertic
             recorder.b = instances;
             recorder.c = startVertex;
             recorder.d = startInstance;
-            if (OnPass(list, false, 0, 0, recorder)) return;
+            if (OnPass(list, false, 0, 0, recorder)) { tRedraw = nullptr; return; }
         }
     }
     Original<DrawInstancedFn, W, kDrawInstanced>()(list, vertices, instances, startVertex, startInstance);
+    if (tRedraw == list && !tInside)
+    {
+        Recorder again;
+        again.record = &RecordDraw;
+        again.original = gTrampoline<W, kDrawInstanced>;
+        again.list = list;
+        again.a = vertices;
+        again.b = instances;
+        again.c = startVertex;
+        again.d = startInstance;
+        RedrawLast(list, again);
+    }
 }
 template<int W> void STDMETHODCALLTYPE HookDrawIndexedInstanced(List* list, UINT indices, UINT instances, UINT startIndex, INT baseVertex, UINT startInstance)
 {
@@ -4823,11 +5870,24 @@ template<int W> void STDMETHODCALLTYPE HookDrawIndexedInstanced(List* list, UINT
                 recorder.c = startIndex;
                 recorder.base = baseVertex;
                 recorder.d = startInstance;
-                if (OnPass(list, false, 0, 0, recorder)) return;
+                if (OnPass(list, false, 0, 0, recorder)) { tRedraw = nullptr; return; }
             }
         }
     }
     Original<DrawIndexedInstancedFn, W, kDrawIndexedInstanced>()(list, indices, instances, startIndex, baseVertex, startInstance);
+    if (tRedraw == list && !tInside)
+    {
+        Recorder again;
+        again.record = &RecordIndexedDraw;
+        again.original = gTrampoline<W, kDrawIndexedInstanced>;
+        again.list = list;
+        again.a = indices;
+        again.b = instances;
+        again.c = startIndex;
+        again.base = baseVertex;
+        again.d = startInstance;
+        RedrawLast(list, again);
+    }
 }
 template<int W> void STDMETHODCALLTYPE HookResourceBarrier(List* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers)
 {
@@ -4860,7 +5920,7 @@ template<int W> void STDMETHODCALLTYPE HookSetPredication(List* list, ID3D12Reso
     Original<decltype(&HookSetPredication<W>), W, kSetPredication>()(list,predicate,offset,operation);
 }
 
-void OnClearColour(List* list, SIZE_T handle, UINT rects) noexcept
+void OnClearColour(List* list, SIZE_T handle, UINT rects, const FLOAT* values) noexcept
 try
 {
     ListState* state = OpenList(list);
@@ -4868,7 +5928,9 @@ try
     Flush(*state);
     BindingView colour;
     if (LookupBinding(handle,gRtvIncrement.load(std::memory_order_relaxed),colour) && colour.kind == Binding::eColour) {
-        if (IsOutput(colour.resource)) { state->outputTouched = true; state->overlay.Clear(); }
+        if (IsOutput(colour.resource)) { OutputGone(*state); state->overlay.Clear(); }
+        LoseOffscreen(*state, colour.resource);
+        if (!rects) ClearedOffscreen(colour,values);
         state->trace.Transfer(reinterpret_cast<uintptr_t>(colour.resource),0,graph::Kind::Clear);
     }
     ViewEntry view;
@@ -4883,7 +5945,7 @@ catch (...) {}
 template<int W> void STDMETHODCALLTYPE HookClearRenderTargetView(List* list, D3D12_CPU_DESCRIPTOR_HANDLE handle,
     const FLOAT* values, UINT count, const D3D12_RECT* rectangles)
 {
-    if (Active()) OnClearColour(list,handle.ptr,count);
+    if (Active()) OnClearColour(list,handle.ptr,count,values);
     Original<decltype(&HookClearRenderTargetView<W>), W, kClearRenderTargetView>()(list,handle,values,count,rectangles);
 }
 
@@ -4945,18 +6007,26 @@ void STDMETHODCALLTYPE HookCreateDsv(ID3D12Device* device, ID3D12Resource* resou
 }
 // ---- mipbias.1: the game's samplers while the feed's DLSS upscales (SetMipBias) ----
 // A sampler descriptor is written by CreateSampler (ID3D12Device11::CreateSampler2) or copied, and the GPU reads it from
-// a shader-visible heap whenever a list that uses it runs. So the bias goes in where the game writes a descriptor, never
-// into one already written: a sampler mip_bias::Classify says is a material's is made with the bias in force added to
-// its own, and where the game copies one it made (CopyDescriptors, CopyDescriptorsSimple), the copy is written again
-// with the same call's timing if the descriptor it came from carries another bias. A game that copies its samplers into
-// place as it binds them takes a new bias at once; one that wrote them into place before DLSS upscaled keeps its own
-// until it writes them again (a level load, a settings change). Static samplers are part of a root signature, which
-// the game made once and which a shader's own root signature must match: left alone.
+// a shader-visible heap whenever a list that uses it runs. So the bias goes in where the game writes a descriptor: a sampler
+// mip_bias::Classify says is a material's is made with the bias in force added to its own, and where the game copies one it
+// made (CopyDescriptors, CopyDescriptorsSimple), the copy is written again with the same call's timing if the descriptor it
+// came from carries another bias. A game that copies its samplers into place as it binds them takes a new bias at once.
 //
-// Kept: for each CPU handle the game last wrote a material's sampler at with CreateSampler(2), its description and the
-// bias that descriptor carries. Any other write there (a copy, a sampler of another kind, one of ours) takes the entry
-// out, so a handle that comes back holding another descriptor is never written over with the old one; a copy of a copy
-// goes on as it is. Without CreateSampler2's hook on a runtime that has it, no handle could be trusted: nothing is done.
+// mipbias.2: one that wrote them into place before kept its own bias until it wrote them again, after a level load at the
+// soonest. What is left in the shader-visible heaps it draws with some frames after a change is written again there
+// (RenewSamplers). The GPU may read none of it meanwhile: the game's submissions are held (gSubmitLock), every queue seen
+// is waited for, and the game's own writes of samplers are held (gSamplerWrites), so that none of them is written over
+// with what was there before. A queue that does not get there within kSamplerIdleMs may wait for a submission held here:
+// everything is let go, and it is tried again later. A list that is recorded and not submitted yet takes the new bias; a
+// driver that had read the descriptors as they were recorded would show the old one for that frame.
+// Static samplers are part of a root signature, which the game made once and which a shader's own root signature must
+// match: left alone, and the menu says so where the scene is drawn with one (MipBiasFixed).
+//
+// Kept: for each CPU handle a material's sampler was last written at, made or copied, its description and the bias that
+// descriptor carries. A sampler of another kind, one from a handle not known here and one of ours take the entry out, so
+// a handle that comes back holding another descriptor is never written over with the old one. The heaps are held while
+// the game holds them too (DropSamplerHeaps), so that no handle in them is of memory given back. Without
+// CreateSampler2's hook on a runtime that has it, no handle could be trusted: nothing is done.
 //
 // D3D12_SAMPLER_DESC2 and ID3D12Device11 (Agility SDK 1.608 on), declared here: the Windows SDK this builds with may not
 // have them. The border colour is kept as its bits (floats or uints, by Flags).
@@ -4991,10 +6061,24 @@ struct SamplerSlot
     bool v2 = false;           // written with CreateSampler2
     int32_t carried = 0;       // the bias the descriptor carries, in hundredths
 };
+struct SamplerHeap
+{
+    ComPtr<ID3D12DescriptorHeap> heap;
+    SIZE_T start = 0;
+    UINT count = 0;
+};
+constexpr size_t kMaxSamplerHeaps = 64;
+constexpr DWORD kSamplerIdleMs = 100;
 struct SamplerSlots
 {
     SRWLOCK lock = SRWLOCK_INIT;
     std::unordered_map<SIZE_T, SamplerSlot> slots;
+    // mipbias.2: the shader-visible sampler heaps the game drew with; their addresses for a look without the lock (each is held
+    // here, so none is another heap's by now); fences of a wait that ran out, held until they are reached.
+    std::vector<SamplerHeap> heaps;
+    std::atomic<const void*> known[kMaxSamplerHeaps]{};
+    std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> pending;
+    std::atomic<uint64_t> inPlace{0};
     // DescribeMipBias: samplers made per verdict, of them made with a bias, copies seen and written again, the table full.
     uint64_t verdicts[size_t(mip_bias::Verdict::eCount)]{};
     uint64_t madeBiased = 0, copies = 0, full = 0;
@@ -5005,6 +6089,45 @@ SamplerSlots* gSamplerSlots = nullptr;         // made before the hooks are plac
 std::atomic<int32_t> gMipBiasCenti{0};         // the bias in force, in hundredths of a mip level
 std::atomic<bool> gSamplerHooks{false};        // CreateSampler hooked, and CreateSampler2 where the runtime has it
 std::atomic<UINT> gSamplerIncrement{0};        // the sampler descriptor size
+SRWLOCK gSubmitLock = SRWLOCK_INIT;            // shared: a submission of the game's; exclusive: none while samplers are written
+SRWLOCK gSamplerWrites = SRWLOCK_INIT;         // shared: the game writes samplers; exclusive: RenewSamplers does
+thread_local int tSubmitting = 0, tSamplerWriting = 0;
+mip_bias::Renewal gSamplerRenewal;             // the presenting thread's (SetMipBias)
+std::atomic<bool> gSamplersOwed{false};        // the chain went while samplers carried a bias
+uint32_t gSamplerFrames = 0, gSamplerLogs = 0;
+
+// A shared hold a call inside the same thread's own does not take again.
+class NestedShared
+{
+public:
+    NestedShared(SRWLOCK& lock, int& depth) noexcept : lock_(lock), depth_(depth) { if (depth_++ == 0) AcquireSRWLockShared(&lock_); }
+    ~NestedShared() { if (--depth_ == 0) ReleaseSRWLockShared(&lock_); }
+    NestedShared(const NestedShared&) = delete;
+    NestedShared& operator=(const NestedShared&) = delete;
+private:
+    SRWLOCK& lock_;
+    int& depth_;
+};
+
+// An exclusive hold that is given up rather than waited for.
+class TriedExclusive
+{
+public:
+    explicit TriedExclusive(SRWLOCK& lock) noexcept : lock_(lock)
+    {
+        for (int attempt = 0; attempt < 200 && !held_; ++attempt) {
+            held_ = TryAcquireSRWLockExclusive(&lock_) != FALSE;
+            if (!held_) Sleep(0);
+        }
+    }
+    ~TriedExclusive() { if (held_) ReleaseSRWLockExclusive(&lock_); }
+    TriedExclusive(const TriedExclusive&) = delete;
+    TriedExclusive& operator=(const TriedExclusive&) = delete;
+    bool Held() const noexcept { return held_; }
+private:
+    SRWLOCK& lock_;
+    bool held_ = false;
+};
 
 SamplerDesc2 Desc2Of(const D3D12_SAMPLER_DESC& desc) noexcept
 {
@@ -5117,8 +6240,9 @@ void WriteSampler(ID3D12Device* device, const SamplerSlot& slot, SIZE_T handle, 
     Original<CreateSamplerFn, 3, kCreateSampler>()(device, &desc1, destination);
 }
 
-// After the game's copy of sampler descriptors: each copied from a handle it made a material's sampler at, whose bias
-// is not the one in force, is written again at the destination; every destination's entry goes.
+// After the game's copy of sampler descriptors: each copied from a handle that holds a material's sampler, whose bias is not
+// the one in force, is written again at the destination. mipbias.2: the destination's entry is the source's from then on;
+// that of a copy from a handle not known here goes.
 void SamplersCopied(ID3D12Device* device, UINT destinationRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* destinationStarts,
     const UINT* destinationSizes, UINT sourceRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* sourceStarts, const UINT* sourceSizes) noexcept
 try
@@ -5140,14 +6264,20 @@ try
     Rewrite rewrites[32];
     UINT destination = 0, source = 0, destinationOffset = 0, sourceOffset = 0;
     uint32_t step = 0;
-    bool done = false;
+    bool done = false, cut = false;
     while (!done) {
         size_t pending = 0;
         {
             SrwExclusive guard(table->lock);
             while (pending < std::size(rewrites)) {
-                if (step++ >= kMaxDescriptorsCopied || destination >= destinationRanges || source >= sourceRanges) {
+                if (destination >= destinationRanges || source >= sourceRanges) {
                     done = true;
+                    break;
+                }
+                if (step++ >= kMaxDescriptorsCopied) {
+                    // The rest is not followed: what the handles held before is not to be trusted.
+                    table->slots.clear();
+                    done = cut = true;
                     break;
                 }
                 const UINT destinationSize = destinationSizes ? destinationSizes[destination] : 1;
@@ -5160,18 +6290,196 @@ try
                 ++sourceOffset;
                 ++table->copies;
                 const auto found = table->slots.find(from);
-                if (found != table->slots.end() && found->second.carried != centi) rewrites[pending++] = Rewrite{to, found->second};
-                if (to != from) table->slots.erase(to);
+                if (found == table->slots.end()) {
+                    if (to != from) table->slots.erase(to);
+                    continue;
+                }
+                SamplerSlot slot = found->second;
+                if (slot.carried != centi) rewrites[pending++] = Rewrite{to, slot};
+                slot.carried = centi;
+                const auto there = table->slots.find(to);
+                if (there != table->slots.end()) there->second = slot;
+                else if (table->slots.size() < kMaxSamplerSlots) table->slots.emplace(to, slot);
             }
         }
         for (size_t index = 0; index < pending; ++index) WriteSampler(device, rewrites[index].slot, rewrites[index].handle, centi);
         if (pending) table->rewritten.fetch_add(pending, std::memory_order_relaxed);
     }
+    if (cut && Once(kOnceSamplerCopies)) LogLine(L"mip bias: a copy of more than %u samplers is not followed", kMaxDescriptorsCopied);
 }
 catch (...) {}
 
+void NoteSamplerHeap(ID3D12DescriptorHeap* heap, UINT count) noexcept
+try
+{
+    SamplerSlots* const table = gSamplerSlots;
+    if (!table || !heap || !count || !gSamplerHooks.load(std::memory_order_acquire)) return;
+    for (const auto& known : table->known) if (known.load(std::memory_order_acquire) == heap) return;
+    const SIZE_T start = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    // A game that never copies one has told no size yet (SamplersCopied).
+    if (!gSamplerIncrement.load(std::memory_order_relaxed)) {
+        ComPtr<ID3D12Device> device;
+        if (FAILED(heap->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
+        gSamplerIncrement.store(device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER), std::memory_order_relaxed);
+    }
+    SrwExclusive guard(table->lock);
+    // Not once the chain is gone: ForgetSamplerHeaps has been here.
+    if (!gActive.load(std::memory_order_acquire) || table->heaps.size() >= kMaxSamplerHeaps) return;
+    for (const SamplerHeap& held : table->heaps) if (held.heap.Get() == heap) return;
+    table->heaps.push_back(SamplerHeap{heap, start, count});
+    for (auto& known : table->known) if (!known.load(std::memory_order_relaxed)) {
+        known.store(heap, std::memory_order_release);
+        break;
+    }
+}
+catch (...) {}
+
+// The heaps the game gave back (`all`: every one, the chain is gone), with what was kept of their handles. Fences too.
+void DropSamplerHeaps(bool all) noexcept
+try
+{
+    SamplerSlots* const table = gSamplerSlots;
+    if (!table) return;
+    const UINT increment = gSamplerIncrement.load(std::memory_order_relaxed);
+    std::vector<ComPtr<IUnknown>> released;   // after the lock
+    SrwExclusive guard(table->lock);
+    released.reserve(table->heaps.size() + table->pending.size());
+    for (size_t index = table->heaps.size(); index-- > 0;) {
+        SamplerHeap& held = table->heaps[index];
+        held.heap.Get()->AddRef();
+        const bool ours = held.heap.Get()->Release() == 1;
+        if (!ours && !all) continue;
+        if (ours) for (UINT at = 0; increment && at < held.count; ++at) table->slots.erase(held.start + SIZE_T(at) * increment);
+        for (auto& known : table->known)
+            if (known.load(std::memory_order_relaxed) == held.heap.Get()) known.store(nullptr, std::memory_order_release);
+        released.emplace_back(std::move(held.heap));
+        table->heaps.erase(table->heaps.begin() + ptrdiff_t(index));
+    }
+    for (size_t index = table->pending.size(); index-- > 0;) {
+        // Not reached with the device gone either way: it is let go with it.
+        if (table->pending[index].first->GetCompletedValue() < table->pending[index].second) continue;
+        released.emplace_back(std::move(table->pending[index].first));
+        table->pending.erase(table->pending.begin() + ptrdiff_t(index));
+    }
+}
+catch (...) {}
+
+// Every queue the game submitted to is through with all it was given, within kSamplerIdleMs. Under gSubmitLock.
+bool QueuesIdle(SamplerSlots& table, ID3D12Device* device)
+{
+    std::array<ComPtr<ID3D12CommandQueue>, order::kQueues> queues;
+    {
+        Core& core = *gCore;
+        std::lock_guard lock(core.mutex);
+        // More queues than are followed: one of them could still be at work.
+        if (!core.attached || core.device.Get() != device || core.queues.back()) return false;
+        queues = core.queues;
+    }
+    InsideScope inside;
+    // Never closed: a wait that ran out may still set it (d3d12_fence::Wait takes a late one as nothing).
+    static const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event) return false;
+    std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> fences;
+    bool idle = true;
+    for (const auto& queue : queues) {
+        if (!queue) continue;
+        ComPtr<ID3D12Fence> fence;
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) { idle = false; break; }
+        fences.emplace_back(fence, uint64_t(1));
+        if (FAILED(queue->Signal(fence.Get(), 1))) { fences.pop_back(); idle = false; break; }
+    }
+    const ULONGLONG start = GetTickCount64();
+    for (const auto& fence : fences) {
+        const ULONGLONG gone = GetTickCount64() - start;
+        idle = idle && d3d12_fence::Wait(fence.first.Get(), fence.second, event, gone < kSamplerIdleMs ? kSamplerIdleMs - DWORD(gone) : 0);
+    }
+    if (!idle) {
+        SrwExclusive guard(table.lock);
+        for (auto& fence : fences) if (fence.first->GetCompletedValue() < fence.second) table.pending.push_back(std::move(fence));
+    }
+    return idle;
+}
+
+// The samplers in the game's shader-visible heaps that carry another bias than `centi`, written again where they are. False: not
+// now. `written`: how many.
+bool RenewSamplers(int32_t centi, size_t& written) noexcept
+try
+{
+    written = 0;
+    SamplerSlots* const table = gSamplerSlots;
+    const UINT increment = gSamplerIncrement.load(std::memory_order_relaxed);
+    if (!table || !gCore || !increment) return true;
+    struct Left
+    {
+        SIZE_T handle;
+        SamplerSlot slot;
+    };
+    std::vector<Left> left;
+    ComPtr<ID3D12Device> device;
+    const auto look = [&]() {
+        left.clear();
+        SrwShared guard(table->lock);
+        for (const SamplerHeap& held : table->heaps)
+            for (UINT at = 0; at < held.count; ++at) {
+                const SIZE_T handle = held.start + SIZE_T(at) * increment;
+                const auto found = table->slots.find(handle);
+                if (found != table->slots.end() && found->second.carried != centi) left.push_back(Left{handle, found->second});
+            }
+        if (!device && !left.empty()) static_cast<void>(table->heaps.front().heap->GetDevice(IID_PPV_ARGS(&device)));
+    };
+    look();
+    if (left.empty()) return true;
+    if (!device || tSubmitting || tSamplerWriting) return false;
+    TriedExclusive submissions(gSubmitLock);
+    if (!submissions.Held() || !QueuesIdle(*table, device.Get())) return false;
+    TriedExclusive writes(gSamplerWrites);
+    if (!writes.Held()) return false;
+    look();   // what the game wrote meanwhile
+    InsideScope inside;
+    ++tSamplerWriting;
+    for (const Left& sampler : left) WriteSampler(device.Get(), sampler.slot, sampler.handle, centi);
+    --tSamplerWriting;
+    SrwExclusive guard(table->lock);
+    for (const Left& sampler : left) {
+        const auto found = table->slots.find(sampler.handle);
+        if (found != table->slots.end()) found->second.carried = centi;
+    }
+    written = left.size();
+    table->inPlace.fetch_add(written, std::memory_order_relaxed);
+    return true;
+}
+catch (...)
+{
+    return false;
+}
+
+// Once a frame, on the presenting thread.
+void SamplersFrame(int32_t centi) noexcept
+{
+    if (++gSamplerFrames % 64 == 0) DropSamplerHeaps(false);
+    if (!gSamplerRenewal.Frame()) return;
+    LARGE_INTEGER before{}, after{}, rate{};
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&before);
+    size_t written = 0;
+    const bool done = RenewSamplers(centi, written);
+    QueryPerformanceCounter(&after);
+    if (done) gSamplerRenewal.Done(written != 0);
+    else gSamplerRenewal.Failed();
+    if ((done && !written) || gSamplerLogs >= 24) return;
+    ++gSamplerLogs;
+    char value[16]{};
+    mip_bias::CentiText(centi, value, sizeof(value));
+    const double took = rate.QuadPart ? double(after.QuadPart - before.QuadPart) * 1000.0 / double(rate.QuadPart) : 0.0;
+    if (done) LogLine(L"mip bias %hs: %zu samplers the game had set up before were written again in place (%.1f ms, the GPU's wait with it)",
+        value, written, took);
+    else LogLine(L"mip bias %hs: the samplers the game had set up before could not be written again after %.1f ms: a queue was still at "
+        L"work (%hs)", value, took, gSamplerRenewal.Due() ? "tried again later" : "they keep their bias until the next change");
+}
+
 void STDMETHODCALLTYPE HookCreateSampler(ID3D12Device* device, const D3D12_SAMPLER_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
+    NestedShared writing(gSamplerWrites, tSamplerWriting);
     const int32_t centi = desc ? SamplerMade(Desc2Of(*desc), false, handle.ptr, tInside != 0) : 0;
     if (!centi) {
         Original<CreateSamplerFn, 3, kCreateSampler>()(device, desc, handle);
@@ -5183,6 +6491,7 @@ void STDMETHODCALLTYPE HookCreateSampler(ID3D12Device* device, const D3D12_SAMPL
 }
 void STDMETHODCALLTYPE HookCreateSampler2(IUnknown* device, const SamplerDesc2* desc, D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
+    NestedShared writing(gSamplerWrites, tSamplerWriting);
     const int32_t centi = desc ? SamplerMade(*desc, true, handle.ptr, tInside != 0) : 0;
     if (!centi) {
         Original<CreateSampler2Fn, 3, kCreateSampler2>()(device, desc, handle);
@@ -5196,9 +6505,13 @@ void STDMETHODCALLTYPE HookCreateSampler2(IUnknown* device, const SamplerDesc2* 
 void STDMETHODCALLTYPE HookCopyDescriptors(ID3D12Device* device, UINT destinationRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* destinationStarts, const UINT* destinationSizes,
     UINT sourceRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* sourceStarts, const UINT* sourceSizes, D3D12_DESCRIPTOR_HEAP_TYPE type)
 {
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        NestedShared writing(gSamplerWrites, tSamplerWriting);
+        Original<CopyDescriptorsFn, 2, kCopyDescriptors>()(device, destinationRanges, destinationStarts, destinationSizes, sourceRanges, sourceStarts, sourceSizes, type);
+        if (!tInside) SamplersCopied(device, destinationRanges, destinationStarts, destinationSizes, sourceRanges, sourceStarts, sourceSizes);
+        return;
+    }
     Original<CopyDescriptorsFn, 2, kCopyDescriptors>()(device, destinationRanges, destinationStarts, destinationSizes, sourceRanges, sourceStarts, sourceSizes, type);
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && !tInside)
-        SamplersCopied(device, destinationRanges, destinationStarts, destinationSizes, sourceRanges, sourceStarts, sourceSizes);
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
         OnCopyDescriptors(destinationRanges, destinationStarts, destinationSizes, sourceRanges, sourceStarts, sourceSizes, device->GetDescriptorHandleIncrementSize(type));
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
@@ -5207,9 +6520,13 @@ void STDMETHODCALLTYPE HookCopyDescriptors(ID3D12Device* device, UINT destinatio
 }
 void STDMETHODCALLTYPE HookCopyDescriptorsSimple(ID3D12Device* device, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESCRIPTOR_HANDLE source, D3D12_DESCRIPTOR_HEAP_TYPE type)
 {
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        NestedShared writing(gSamplerWrites, tSamplerWriting);
+        Original<CopyDescriptorsSimpleFn, 2, kCopyDescriptorsSimple>()(device, count, destination, source, type);
+        if (!tInside) SamplersCopied(device, 1, &destination, &count, 1, &source, &count);
+        return;
+    }
     Original<CopyDescriptorsSimpleFn, 2, kCopyDescriptorsSimple>()(device, count, destination, source, type);
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && !tInside)
-        SamplersCopied(device, 1, &destination, &count, 1, &source, &count);
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
     {
         const UINT increment = type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV ? gRtvIncrement.load(std::memory_order_relaxed)
@@ -5222,11 +6539,18 @@ void STDMETHODCALLTYPE HookCopyDescriptorsSimple(ID3D12Device* device, UINT coun
     for (UINT index = 0; index < count && index < kMaxDescriptorsCopied; ++index)
         CopyOneView(destination.ptr + SIZE_T(index) * increment, source.ptr + SIZE_T(index) * increment);
 }
+// queueshare.1: the method hooked, once the hooks work, and who else follows the submissions (ShareSubmit).
+std::atomic<void*> gSubmitTarget{nullptr};
+std::atomic<SubmitFn> gSubmitInner{nullptr};
 void STDMETHODCALLTYPE HookExecuteCommandLists(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
 {
     Submitted submitted;
     if (Active()) OnSubmit(queue, count, lists, submitted);
-    Original<ExecuteCommandListsFn, 2, kExecuteCommandLists>()(queue, count, lists);
+    {
+        NestedShared submitting(gSubmitLock, tSubmitting);
+        const SubmitFn inner = gSubmitInner.load(std::memory_order_acquire);
+        (inner ? inner : Original<ExecuteCommandListsFn, 2, kExecuteCommandLists>())(queue, count, lists);
+    }
     if (submitted.ticket.value && Active()) try {
         Core& core = *gCore;
         std::lock_guard lock(core.mutex);
@@ -5333,11 +6657,19 @@ template<int W> void STDMETHODCALLTYPE HookDispatch(List* list, UINT x, UINT y, 
     Original<DispatchFn, W, kDispatch>()(list, x, y, z);
 }
 // A copy writes its destination too: a history the game copies its output into is drawn into by that frame.
-void DisplayWrite(ListState& state, ID3D12Resource* to, bool whole) noexcept
+void DisplayWrite(ListState& state, ID3D12Resource* to, ID3D12Resource* from, bool whole) noexcept
 {
-    if (!IsOutput(to)) return;
-    state.outputTouched = true;
-    if (whole && !state.predicated) state.overlay.Scene(reinterpret_cast<uintptr_t>(to));
+    whole = whole && !state.predicated;
+    if (gPathWanted.load(std::memory_order_relaxed)) NotePathCopy(state,to,from,whole);
+    if (!IsOutput(to)) {
+        if (OffscreenOf(to)) if (auto* const did = ShareOf(state, to)) {
+            if (whole) did->Draw(true);
+            else did->Lose();
+        }
+        return;
+    }
+    LastCopy(state, to, whole ? from : nullptr);
+    if (whole) state.overlay.Scene(reinterpret_cast<uintptr_t>(to));
     else state.overlay.Clear();
 }
 
@@ -5366,7 +6698,7 @@ template<int W> void STDMETHODCALLTYPE HookCopyTextureRegion(List* list, const D
         NoteWritten(to);
         if (ListState* state = OpenList(list)) {
             const bool whole = !x && !y && !z && !box && base(source);
-            if (!destination->SubresourceIndex) DisplayWrite(*state,destination->pResource,whole);
+            if (!destination->SubresourceIndex) DisplayWrite(*state,destination->pResource,base(source),whole);
             state->trace.Transfer(to, whole ? GraphId(source->pResource,source->SubresourceIndex) : 0);
         }
     }
@@ -5378,7 +6710,7 @@ template<int W> void STDMETHODCALLTYPE HookCopyResource(List* list, ID3D12Resour
     if (Active() && Watching()) {
         NoteWritten(GraphId(destination,0));
         if (ListState* state = OpenList(list)) {
-            DisplayWrite(*state,destination,true);
+            DisplayWrite(*state,destination,source,true);
             state->trace.Transfer(reinterpret_cast<uintptr_t>(destination), reinterpret_cast<uintptr_t>(source));
         }
     }
@@ -5391,7 +6723,7 @@ template<int W> void STDMETHODCALLTYPE HookResolveSubresource(List* list, ID3D12
     if (Active() && Watching()) {
         NoteWritten(GraphId(dst,index));
         if (ListState* state = OpenList(list)) {
-            if (!index) DisplayWrite(*state,dst,true);
+            if (!index) DisplayWrite(*state,dst,nullptr,true);
             state->trace.Transfer(GraphId(dst,index), GraphId(src,from), graph::Kind::Resolve);
         }
     }
@@ -5454,8 +6786,10 @@ void OnStreamMade(void* pipeline, const D3D12_PIPELINE_STATE_STREAM_DESC& desc) 
     D3D12_SHADER_BYTECODE shader{};
     bool compute = false;
     // An unreadable description withdraws any old entry for a recycled address.
-    d3d12_bindings::StreamShader(desc, shader, compute);
-    OnPipelineMade(pipeline, shader, compute);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC output{};
+    const bool graphics = d3d12_bindings::StreamShader(desc, shader, compute) && !compute;
+    if (graphics) d3d12_bindings::StreamOutput(desc, output);
+    OnPipelineMade(pipeline, shader, compute, graphics ? &output : nullptr, true);
 }
 
 HRESULT STDMETHODCALLTYPE HookCreatePipelineState(ID3D12Device2* device, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID iid, void** out)
@@ -5985,6 +7319,7 @@ bool InstallHooks(ID3D12Device* device)
         return false;
     }
     gCore->hooks = std::move(created);
+    gSubmitTarget.store(tableOf(queue.Get())[kExecuteCommandLists], std::memory_order_release);
     return true;
 }
 
@@ -5992,7 +7327,11 @@ bool InstallHooks(ID3D12Device* device)
 void DisableHooks() noexcept
 {
     if (!gCore) return;
-    for (void* target : gCore->hooks) MH_DisableHook(target);
+    // queueshare.1: the submissions' stays while another follows them through it (it only passes them on without a chain).
+    void* const submissions = gSubmitTarget.exchange(nullptr, std::memory_order_acq_rel);
+    const bool shared = gSubmitInner.load(std::memory_order_acquire) != nullptr;
+    for (void* target : gCore->hooks)
+        if (!shared || target != submissions) MH_DisableHook(target);
 }
 
 // Under gAttachMutex. Anti-cheat can load after the device was made, so Attach asks again.
@@ -6384,6 +7723,44 @@ void ChangePickLocked(Core& core, Pick& pick, uint64_t key, const char* name)
         target->view.place.own ? "its_own" : target->view.place.Known() ? "placed" : "unknown", core.pickLogs == kMaxPickLogs ? " (last time this is said)" : "");
 }
 
+ULONG References(ID3D12Resource* resource) noexcept;
+
+// The texture the next frame draws its scene into: the one whose turn comes, or the pick's own once there are no turns.
+// ue5turns.1: Unreal Engine 5's transient allocator gives the scene's depth one texture in this frame and another in the
+// next (Librarian). The picker holds on to one of them, rightly, so every second frame had no depth: DLSS never started.
+uint64_t NextDepthLocked(Core& core, uint64_t turn, uint64_t name) noexcept
+{
+    core.turning = false;
+    if (!turn || !name) return name;
+    const Tracked* const now = FindTrackedLocked(core, core.depth.key);
+    const Tracked* const next = FindTrackedLocked(core, turn);
+    if (!now || !next || next->foreign || !(next->view.shape == now->view.shape) || next->view.viewFormat != now->view.viewFormat
+        || next->view.mip != now->view.mip || next->view.slice != now->view.slice) return name;
+    core.turning = true;
+    if (!core.turnsLogged)
+    {
+        core.turnsLogged = true;
+        LogLine(L"%u depth targets are drawn in turns, #%llu after #%llu: each frame's own is the scene's", core.depthTurns.Turns(),
+            static_cast<unsigned long long>(turn), static_cast<unsigned long long>(core.depth.key));
+    }
+    return turn;
+}
+
+// Nothing is learned anew: the textures are alike, and what the copy holds goes on counting as the scene's depth.
+void TurnPickLocked(Core& core, uint64_t key)
+{
+    Pick& pick = core.depth;
+    if (pick.held && References(pick.held.Get()) == 1)
+    {
+        // Released by the game since it was drawn into (ProbePicksLocked, which only sees the texture of the frame to come).
+        core.registry.erase(pick.held.Get());
+        if (Tracked* const gone = FindTrackedLocked(core, pick.key)) gone->dead = true;
+    }
+    RetireLocked(core, std::move(pick.held));
+    if (pick.copyKey) pick.copyKey = key;
+    pick.key = key;
+}
+
 // The picks for the next frame, from the frame that just ended.
 void UpdatePicksLocked(Core& core)
 {
@@ -6407,7 +7784,11 @@ void UpdatePicksLocked(Core& core)
             }
         if (twins != 1) twin = 0;
     }
-    const auto keyOf = [&](const Tracked& target) { return twin && target.view.key == twin ? core.velocity.key : target.view.key; };
+    // The depth texture whose turn it was goes by the pick's name, or it would be offered as an alternative to itself.
+    const uint64_t turned = core.turning ? core.depth.key : 0, nameBefore = DepthNameLocked(core);
+    const auto keyOf = [&](const Tracked& target) {
+        return twin && target.view.key == twin ? core.velocity.key : turned && target.view.key == turned ? nameBefore : target.view.key;
+    };
     for (const Tracked& target : core.tracked) {
         if (target.dead || target.foreign || !target.draws || count >= kMaxTracked
             || !live_policy::SceneSized(target.view.Width(), target.view.Height(), core.outputWidth, core.outputHeight)) continue;
@@ -6420,12 +7801,13 @@ void UpdatePicksLocked(Core& core)
     for (auto& submission : core.traced) submission.begin = submission.end = 0;   // their steps went with the frame's
     if ((old != core.graph.Layout() && core.frame < 600) || core.frame % 600 == 1)
         LogLine(L"scene graph D3D12: visited=%u temporal=%u others=%u partial=%u views=%zu incomplete=%d why=%hs steps=%zu depth=%llu "
-            L"of %u motion=%llu layout=%llx",
+            L"of %u motion=%llu layout=%llx pass_motion=%llu made_from=%u fits=%d/%d",
             core.graph.last.visited, core.graph.last.temporal, core.graph.last.others, core.graph.last.partial, core.bindings.Made(),
             int(core.graph.last.incomplete),
             *core.graph.lastWhy ? core.graph.lastWhy : "-", core.graph.lastSteps,
             static_cast<unsigned long long>(core.depth.key), core.graph.last.leadingCount, static_cast<unsigned long long>(core.graph.Motion()),
-            static_cast<unsigned long long>(core.graph.Layout()));
+            static_cast<unsigned long long>(core.graph.Layout()), static_cast<unsigned long long>(core.graph.last.passMotion),
+            core.graph.last.madeFromCount, int(core.graph.MotionFits(core.velocity.key)), int(core.graph.DepthFits(nameBefore)));
     for (const Tracked& target : core.tracked)
     {
         if (target.dead || !target.draws || !live_policy::SceneSized(target.view.Width(), target.view.Height(), core.outputWidth, core.outputHeight)) continue;
@@ -6434,12 +7816,22 @@ void UpdatePicksLocked(Core& core)
             && !core.graph.feedback.Rejected(target.view.key, core.frame))
             velocityUses[velocityCount++] = VelocityUse{keyOf(target), live_policy::VelocityRank(target.view.viewFormat), target.draws};
     }
-    const uint64_t depthKey = core.depthPicker.Update(depthUses, depthCount, core.graph.Preferred(false,core.frame));
-    if (depthKey != core.depth.key) ChangePickLocked(core, core.depth, depthKey, "depth");
+    const uint64_t preferred = core.graph.Preferred(false,core.frame);
+    const uint64_t turn = core.depthTurns.Update(depthUses, depthCount, preferred);
+    // A frame drawn into the texture whose turn it was, with the next one known too, is not the picker's business
+    // (live_d3d11.cpp, State::CloseStats).
+    const bool onTurn = core.turning && turn && nameBefore;
+    const uint64_t depthName = onTurn ? nameBefore : core.depthPicker.Update(depthUses, depthCount, preferred);
+    const uint64_t depthKey = NextDepthLocked(core, turn, depthName);
+    if (depthKey != core.depth.key)
+    {
+        if (depthName && depthName == nameBefore) TurnPickLocked(core, depthKey);
+        else ChangePickLocked(core, core.depth, depthKey, "depth");
+    }
     if (core.graph.feedback.Rejected(core.velocity.key, core.frame)) core.velocityPicker.Forget(core.velocity.key);
     const uint64_t velocityKey = core.velocityPicker.Update(velocityUses, velocityCount, core.graph.Preferred(true,core.frame));
     if (velocityKey != core.velocity.key) ChangePickLocked(core, core.velocity, velocityKey, "velocity");
-    const auto otherDepth = core.graph.Alternative(candidates,count,false,depthKey,core.frame);
+    const auto otherDepth = core.graph.Alternative(candidates,count,false,depthName,core.frame);
     const auto otherVelocity = core.graph.Alternative(candidates,count,true,velocityKey,core.frame);
     if (core.otherDepth.key != otherDepth) ChangePickLocked(core,core.otherDepth,otherDepth,"alternate depth");
     if (core.otherVelocity.key != otherVelocity) ChangePickLocked(core,core.otherVelocity,otherVelocity,"alternate velocity");
@@ -6464,7 +7856,11 @@ void ProbePicksLocked(Core& core)
             if (pick->held) core.registry.erase(pick->held.Get());
             RetireLocked(core, std::move(pick->held));
             if (target) target->dead = true;
-            if (pick == &core.depth) core.depthPicker.Forget(pick->key);
+            if (pick == &core.depth)
+            {
+                core.depthPicker.Forget(pick->key);
+                core.turning = false;
+            }
             else if (pick == &core.velocity) core.velocityPicker.Forget(pick->key);
             pick->key = 0;
             pick->copyKey = 0;
@@ -6567,6 +7963,7 @@ void PublishPicksLocked(Core& core, uint32_t& sceneWidth, uint32_t& sceneHeight)
     {
         depth.resource = target->view.SingleBase() ? target->view.resource : nullptr;
         depth.key = target->view.key;
+        depth.name = DepthNameLocked(core);
         depth.format = target->view.shape.format;
         depth.viewFormat = target->view.viewFormat;
         depth.width = target->view.Width();
@@ -6591,7 +7988,7 @@ void PublishPicksLocked(Core& core, uint32_t& sceneWidth, uint32_t& sceneHeight)
     gDepthShape = depth;
     gVelocityShape = velocity;
     gTracedLayout = core.graph.Layout();
-    gTracedPipeline = gTracedLayout && core.graph.Motion() == velocity.key && core.graph.DepthFits(depth.key)
+    gTracedPipeline = gTracedLayout && core.graph.MotionFits(velocity.key) && core.graph.DepthFits(depth.name)
         ? core.graph.last.pipeline : 0;
     gTracedOutputs = core.graph.last.outputs;
     gDisplayedSlot = core.graph.last.displayedSlot;
@@ -6960,6 +8357,10 @@ void ChooseTaaLocked(TaaState& taa, uint64_t frame, graph::Id traced) noexcept
     }
     if (pick->pipeline == taa.chosen)
     {
+        // takeover.2: seen, also after more frames without it than kGapFrames (a load). TakePass notes that only for a pass it
+        // takes as the chosen one, and takes it as that only while it was seen lately: after a gap it was kept for good. One
+        // frame was enough, as at each change of the scene's size: Elden Ring (26 Dec 2026) had it left out in 50 frames of 4,074.
+        taa.chosenSeen = frame;
         taa.challenger = nullptr;
         taa.streak = 0;
         return;
@@ -6970,7 +8371,7 @@ void ChooseTaaLocked(TaaState& taa, uint64_t frame, graph::Id traced) noexcept
         taa.challenger = pick->pipeline;
         taa.streak = 1;
     }
-    const bool vacant = !taa.chosen || taa.chosenSeen + 1 < frame;
+    const bool vacant = !taa.chosen || taa.chosenSeen + TaaState::kGapFrames < frame;
     if (reinterpret_cast<graph::Id>(pick->pipeline) != traced && taa.streak < (vacant ? 2u : 8u)) return;
     taa.chosen = pick->pipeline;
     taa.chosenSeen = frame;
@@ -6985,8 +8386,17 @@ void FillLocked(Core& core, live::SceneCapture& out) noexcept
 {
     if (core.layerTarget && core.layerTarget == core.displayed && core.layerCopy
         && !core.stats.unseen && core.layerTicket.queue == core.reader
-        && core.ordering.Ordered(core.reader,core.layerTicket) && core.ordering.Finished(core.ordering.Snapshot(core.reader)))
+        && core.ordering.Ordered(core.reader,core.layerTicket) && core.ordering.Finished(core.ordering.Snapshot(core.reader))) {
         out.beforeUi = core.layerCopy.Get();
+        out.beforeUiRaw = core.layerRaw;
+        gLayerSaid.store(core.layerApart ? "yes_drawn_without_it" : !core.layerOffscreen ? "yes" : core.layerRaw ? "yes_offscreen" : "yes_offscreen_drawn_again",std::memory_order_relaxed);
+    } else if (core.wholeTarget && core.wholeTarget == core.displayed && !core.stats.unseen && core.layerTicket.queue == core.reader
+        && core.ordering.Ordered(core.reader,core.layerTicket) && core.ordering.Finished(core.ordering.Snapshot(core.reader))) {
+        out.nothingOver = true;
+        gLayerSaid.store("yes_nothing_over_it",std::memory_order_relaxed);
+    } else gLayerSaid.store(core.stats.unseen ? "a_list_was_not_seen" : core.layerTarget || core.wholeTarget ? "not_the_picture_shown" : core.layerWhy,
+        std::memory_order_relaxed);
+    PathFrameLocked(core,out.beforeUi || out.nothingOver,gLayerSaid.load(std::memory_order_relaxed));
     for (const Tracked& target : core.tracked)
     {
         if (target.dead || !target.draws || !live_policy::SceneSized(target.view.Width(), target.view.Height(), core.outputWidth, core.outputHeight)) continue;
@@ -7003,7 +8413,7 @@ void FillLocked(Core& core, live::SceneCapture& out) noexcept
         out.depthLeft = depth.copyRegion.x;
         out.depthTop = depth.copyRegion.y;
         out.depthFresh = depth.copied;
-        out.depthKey = depth.key;
+        out.depthKey = DepthNameLocked(core);
         out.depthDraws = depth.copyDraws;
         // What the draws the copy holds were really recorded with, whatever SetJitter was given since.
         out.jittered = depth.copyMoved;
@@ -7043,11 +8453,13 @@ void FillLocked(Core& core, live::SceneCapture& out) noexcept
 void DetachHeld()
 {
     // mipbias.1: samplers the game makes or copies from here on carry their own bias, until the feed sets one again.
-    gMipBiasCenti.store(0, std::memory_order_release);
+    // mipbias.2: those in place are looked at then, whatever it sets.
+    if (gMipBiasCenti.exchange(0, std::memory_order_acq_rel)) gSamplersOwed.store(true, std::memory_order_release);
     Core* const held = gCore;
     if (!held) return;
     Core& core = *held;
     gActive.store(false, std::memory_order_release);
+    DropSamplerHeaps(true);
     gFirstPending.store(false, std::memory_order_release);
     gPresentThread.store(0, std::memory_order_release);
     gFeedList.store(nullptr, std::memory_order_release);
@@ -7098,6 +8510,7 @@ void DetachHeld()
             *pick = Pick{};
         }
         RetireLocked(core,std::move(core.layerCopy));
+        core.redrawViews.Reset();
         core.copyMapped = nullptr;
         RetireLocked(core, std::move(core.copyBuffer));
         RetireLocked(core, std::move(core.copyReadback));
@@ -7169,6 +8582,8 @@ void DetachHeld()
         ForgetOutputs(core);
         core.depthPicker = live_policy::DepthPicker{};
         core.velocityPicker = VelocityPicker{};
+        core.depthTurns = live_policy::DepthTurns{};
+        core.turning = core.turnsLogged = false;
         core.stats = FrameStats{};
         core.shown = Shown{};
         core.captureOpen = false;
@@ -7209,6 +8624,7 @@ try
         if (Once(kOnceQueue)) LogLine(L"not attached: no ID3D12CommandQueue and device behind the swap chain");
         return false;
     }
+    same_device::Mark(device.Get());
     if (!gHooksPlaced)
     {
 #if !defined(MFG_SCENEFEED_TESTING)
@@ -7247,6 +8663,8 @@ try
         core.orderNotes = core.fenceNotes = 0;
         core.outputWidth = width;
         core.outputHeight = height;
+        gOutputWidth.store(width,std::memory_order_relaxed);
+        gOutputHeight.store(height,std::memory_order_relaxed);
         core.frame = 1;
         core.tracked.clear();
         core.graph = {};
@@ -7254,6 +8672,8 @@ try
         ForgetOutputs(core);
         core.depthPicker = live_policy::DepthPicker{};
         core.velocityPicker = VelocityPicker{};
+        core.depthTurns = live_policy::DepthTurns{};
+        core.turning = core.turnsLogged = false;
         core.depth = Pick{};
         core.velocity = Pick{};
         core.otherDepth = Pick{};
@@ -7325,6 +8745,8 @@ try
     }
     core.outputWidth = width;
     core.outputHeight = height;
+    gOutputWidth.store(width,std::memory_order_relaxed);
+    gOutputHeight.store(height,std::memory_order_relaxed);
 }
 catch (...) {}
 
@@ -7343,11 +8765,26 @@ try
     std::lock_guard lock(core.mutex);
     if (core.attached) {
         core.displayed = reinterpret_cast<uintptr_t>(native.Get());
-        if (native && !IsOutput(native.Get()))
+        // Another size: the game draws somewhere else now. What fills the buffers it drew before is no last copy of its own.
+        D3D12_RESOURCE_DESC desc{};
+        if (native && SafeDescribe(native.Get(),desc) && (core.shownWidth != uint32_t(desc.Width) || core.shownHeight != desc.Height)) {
+            if (core.shownWidth) ForgetOutputs(core);
+            core.shownWidth = uint32_t(desc.Width);
+            core.shownHeight = desc.Height;
+        }
+        if (native && !IsOutput(native.Get())) {
+            MarkShown(native.Get());
             gOutputs[core.nextDisplay++ % std::size(gOutputs)].store(native.Get(),std::memory_order_relaxed);
+        }
     }
 }
 catch (...) {}
+
+void RedrawLastCopy() noexcept
+{
+    if (!gRedrawLastCopy.exchange(true,std::memory_order_relaxed))
+        LogLine(L"the game's last copy to the screen changes the picture: it is drawn once more for the one before the interface");
+}
 
 void DepthAudit(uint64_t key) noexcept
 try
@@ -7355,7 +8792,7 @@ try
     if (!gActive.load(std::memory_order_acquire)) return;
     Core& core = *gCore;
     std::lock_guard lock(core.mutex);
-    if (core.attached && key && (core.depth.key == key || core.otherDepth.key == key)) core.graph.feedback.Depth(key,core.frame);
+    if (core.attached && key && (DepthNameLocked(core) == key || core.otherDepth.key == key)) core.graph.feedback.Depth(key,core.frame);
 }
 catch (...) {}
 
@@ -7366,6 +8803,16 @@ try
     Core& core = *gCore;
     std::lock_guard lock(core.mutex);
     if (core.attached) core.graph.feedback.Observe(key, accepted, core.frame);
+}
+catch (...) {}
+
+void MotionStands(uint64_t key) noexcept
+try
+{
+    if (!gActive.load(std::memory_order_acquire)) return;
+    Core& core = *gCore;
+    std::lock_guard lock(core.mutex);
+    if (core.attached) core.graph.Stands(key, core.frame);
 }
 catch (...) {}
 
@@ -7416,6 +8863,7 @@ try
     {
         out.gameJitterX = taa.jitterX;
         out.gameJitterY = taa.jitterY;
+        if (taa.cameraOffset && !taa.event) CameraOffsetSubmitted(taa.frame, out.gameJitterX, out.gameJitterY);
     }
     out.gameJitterPeriod = taa.period;
     return out.depth || out.velocity;
@@ -7444,7 +8892,7 @@ try
         // The game's anti-aliasing pass (d3d12taa.1): the picks its next passes are judged by, and its constants back.
         uint32_t sceneWidth = 0, sceneHeight = 0;
         PublishPicksLocked(core, sceneWidth, sceneHeight);
-        if (core.graph.Layout() && core.graph.Motion() == core.velocity.key && core.graph.DepthFits(core.depth.key))
+        if (core.graph.Layout() && core.graph.MotionFits(core.velocity.key) && core.graph.DepthFits(DepthNameLocked(core)))
             traced = core.graph.last.pipeline;
         ReadConstantsLocked(core, sceneWidth, sceneHeight);
         for (Tracked& target : core.tracked)
@@ -7457,7 +8905,10 @@ try
         core.tracked.erase(std::remove_if(core.tracked.begin(), core.tracked.end(), [=](const Tracked& target) {
             return target.dead || (target.view.key != depthKey && target.view.key != velocityKey && target.lastFrame + kForgetFrames < frame);
         }), core.tracked.end());
-        core.layerTarget = 0;
+        core.layerTarget = core.wholeTarget = 0;
+        core.layerOffscreen = core.layerRaw = false;
+        core.layerWhy = "no_last_copy_seen";
+        for (auto& frame : core.offscreen) { frame.Clear(); frame.guessed = false; }
         core.stats = FrameStats{};
         core.depth.copied = core.velocity.copied = false;
         core.otherDepth.copied = core.otherVelocity.copied = false;
@@ -7530,7 +8981,7 @@ try
     snprintf(text, count,
         "scene_camera d3d12 switch=%d map_hooks=%d mapped=%zu place=%s source=%s parameter=%u slot=%u offset=%u packing=%s looks=%llu "
         "reads=%llu frames=%llu cameras=%llu several=%llu refused=%llu unreadable=%llu searches=%llu identified=%llu lost=%llu "
-        "taa_jitter=%llu missing=%u reports=%u jitter=(%.3f, %.3f) fov=%.2f pixels=%.3f",
+        "taa_jitter=%llu missing=%u reports=%u jitter=(%.3f, %.3f) fov=%.2f pixels=%.3f form=%u turn_only=%d turns=%llu",
         gCameraRead.load(std::memory_order_relaxed) ? 1 : 0, gMapHooked.load(std::memory_order_relaxed) ? 1 : 0, mapped,
         c.place.found ? "found" : "searching", source, c.place.parameter, c.place.slot, c.place.offset,
         c.place.columns ? "columns" : "rows", static_cast<unsigned long long>(c.looks), static_cast<unsigned long long>(c.reads),
@@ -7539,7 +8990,18 @@ try
         static_cast<unsigned long long>(c.unreadable), static_cast<unsigned long long>(c.searches),
         static_cast<unsigned long long>(c.identified), static_cast<unsigned long long>(c.lost),
         static_cast<unsigned long long>(c.taaJitters), c.missFrames, c.reports, double(c.last.jitterX), double(c.last.jitterY),
-        live_policy::CameraFovDegrees(c.last), c.last.pixelShape);
+        live_policy::CameraFovDegrees(c.last), c.last.pixelShape, unsigned(c.last.form), c.last.turnOnly ? 1 : 0,
+        static_cast<unsigned long long>(c.turnedFrames));
+    // takeover.2: the last frames' offsets, the oldest first: what DLSS is told while the game's anti-aliasing is left out.
+    size_t used = strlen(text);
+    for (uint32_t back = c.offsets.count; back && used + 24 < count; --back)
+    {
+        const float* const offset = c.offsets.Back(back);
+        const int wrote = snprintf(text + used, count - used, "%s%.3f/%.3f", back == c.offsets.count ? " offsets=" : ",",
+            double(offset[0]), double(offset[1]));
+        if (wrote <= 0) break;
+        used += size_t(wrote);
+    }
 }
 catch (...) {}
 
@@ -7625,12 +9087,32 @@ void SetMipBias(int32_t centi) noexcept
     // Nothing takes a bias without a chain or without the samplers' hooks.
     if (!gActive.load(std::memory_order_acquire) || !gSamplerHooks.load(std::memory_order_acquire)) centi = 0;
     const int32_t was = gMipBiasCenti.exchange(centi, std::memory_order_acq_rel);
-    if (was == centi) return;
-    char now[16]{}, before[16]{};
-    mip_bias::CentiText(centi, now, sizeof(now));
-    mip_bias::CentiText(was, before, sizeof(before));
-    LogLine(L"mip bias %hs (was %hs): samplers the game makes, and copies of ones it made, carry it from now on; descriptors already "
-        L"in place keep theirs", now, before);
+    const bool owed = gSamplersOwed.exchange(false, std::memory_order_acq_rel);
+    if (was != centi || owed) gSamplerRenewal.Changed();
+    if (was != centi) {
+        char now[16]{}, before[16]{};
+        mip_bias::CentiText(centi, now, sizeof(now));
+        mip_bias::CentiText(was, before, sizeof(before));
+        LogLine(L"mip bias %hs (was %hs): samplers the game makes, and copies of ones it made, carry it from now on; those it leaves in "
+            L"place are written again there", now, before);
+    }
+    if (gActive.load(std::memory_order_acquire)) SamplersFrame(centi);
+}
+
+bool MipBiasFixed() noexcept
+{
+    return gFixedSamplers.load(std::memory_order_relaxed);
+}
+
+bool ShareSubmit(void* target, SubmitFn inner, SubmitFn* original) noexcept
+{
+    if (!target || !inner || !original || gSubmitTarget.load(std::memory_order_acquire) != target) return false;
+    const SubmitFn runtime = Original<ExecuteCommandListsFn, 2, kExecuteCommandLists>();
+    if (!runtime) return false;
+    SubmitFn before = gSubmitInner.load(std::memory_order_acquire);
+    if (before && before != inner) return false;
+    *original = runtime;   // before `inner` can be called
+    return before == inner || gSubmitInner.compare_exchange_strong(before, inner, std::memory_order_acq_rel);
 }
 
 bool MipBiasHooked() noexcept
@@ -7653,12 +9135,14 @@ try
     SrwShared guard(table->lock);
     const auto verdicts = [&](Verdict verdict) { return static_cast<unsigned long long>(table->verdicts[size_t(verdict)]); };
     snprintf(text, count, "mip_bias=%s hooked=%d kept=%zu made: material=%llu with_bias=%llu left: unknown_shape=%llu comparison=%llu "
-        "min_max=%llu point=%llu no_mips=%llu clamped=%llu unnormalized=%llu | copies=%llu written_again=%llu full=%llu",
+        "min_max=%llu point=%llu no_mips=%llu clamped=%llu unnormalized=%llu | copies=%llu written_again=%llu full=%llu in_place=%llu "
+        "heaps=%zu fixed=%d",
         centi, int(MipBiasHooked()), table->slots.size(), verdicts(Verdict::eBias), static_cast<unsigned long long>(table->madeBiased),
         verdicts(Verdict::eUnknown), verdicts(Verdict::eComparison), verdicts(Verdict::eMinMax), verdicts(Verdict::ePoint),
         verdicts(Verdict::eNoMips), verdicts(Verdict::eClamped), verdicts(Verdict::eUnnormalized),
         static_cast<unsigned long long>(table->copies), static_cast<unsigned long long>(table->rewritten.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(table->full));
+        static_cast<unsigned long long>(table->full), static_cast<unsigned long long>(table->inPlace.load(std::memory_order_relaxed)),
+        table->heaps.size(), int(MipBiasFixed()));
 }
 catch (...) {}
 
@@ -7737,6 +9221,8 @@ try
             static_cast<unsigned long long>(gPassesTouching.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(gPassesUnknownRoot.load(std::memory_order_relaxed)), period,
             gEffects.load(std::memory_order_relaxed), int(gTaaEvent.load(std::memory_order_relaxed)));
+    const size_t rest = std::strlen(text);
+    if (rest + 1 < count) std::snprintf(text + rest, count - rest, " before_interface=%s", gLayerSaid.load(std::memory_order_relaxed));
 }
 catch (...) {}
 
@@ -7808,6 +9294,17 @@ try
     gPassesTouching.store(0, std::memory_order_relaxed);
     gPassesUnknownRoot.store(0, std::memory_order_relaxed);
     gTaaHandler.store(nullptr, std::memory_order_release);
+    // The samplers' (mipbias.2).
+    gFixedSamplers.store(false, std::memory_order_relaxed);
+    gSamplersOwed.store(false, std::memory_order_relaxed);
+    gSamplerRenewal = mip_bias::Renewal{};
+    gSamplerIncrement.store(0, std::memory_order_relaxed);
+    gSamplerLogs = 0;
+    if (gSamplerSlots) {
+        SrwExclusive guard(gSamplerSlots->lock);
+        gSamplerSlots->slots.clear();
+        gSamplerSlots->inPlace.store(0, std::memory_order_relaxed);
+    }
     gUpscalerHandler.store(nullptr, std::memory_order_release);
     if (gTaa)
     {

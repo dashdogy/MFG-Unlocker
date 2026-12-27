@@ -14,6 +14,17 @@
 // current one, which the engine took for a stale copy and put the wanted one back over (6 Dec 2026, 23:23: 1280x720 and
 // 2560x1440 asked in full screen, both listed, both "put back" within 0.4 s). Nothing here assumes those offsets: the
 // structs are found by their values (FindScreenBlock).
+//
+// sekirores.1: the generation before it (Sekiro) has the same window object under another namespace, NS_SPRJ::CSWindowImp, and
+// no borderless mode: its settings file has a window and a full-screen resolution, so its struct is taken to have those two.
+// Its code cannot be read on disk (Steam's copy protection has it encrypted), so where its mode stands and whether it keeps
+// two structs is not known beforehand: both are found by their values too, and anything that is not one clear answer is none.
+//
+// borderless.1: in borderless the CS engine renders at its display's size and passes its borderless resolution over (eldenring.exe
+// 2.7.2.0: 0x140E95450 and 0x140E94870 take the display's rectangle from 0x140E9AE20 there), so that pair can be any size, and an
+// ask in it changes nothing. A smaller size is asked for in full screen: its pair and the mode, which the engine compares with
+// the window's own on every update (0x140E940B3) and changes it. Only where full screen is a borderless window over the display
+// (fullscreen_policy.h EmulateSeat), which looks the same. The mode has to stay in the structs while it lasts.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -21,13 +32,26 @@
 namespace scene_feed::fromsoft_policy
 {
 enum class ScreenMode : int32_t { eWindow = 0, eFullScreen = 1, eBorderless = 2 };
+enum class Generation : int32_t { eNone = 0, eCs = 1, eSprj = 2 };   // CS::CSWindowImp's; NS_SPRJ::CSWindowImp's
+
+// How a generation lays the struct out: its resolutions, and the mode after them or right before.
+struct BlockShape
+{
+    int pairs = 3;
+    bool modeBefore = false;
+};
+// From the first resolution on (a mode before it is not in it).
+constexpr size_t BlockBytes(const BlockShape& shape) noexcept
+{
+    return (size_t(shape.pairs) * 2 + (shape.modeBefore ? 0 : 1)) * sizeof(int32_t);
+}
 
 struct ScreenBlock
 {
     int32_t width[3]{}, height[3]{};   // per ScreenMode
     int32_t mode = -1;
+    int pairs = 3;                     // of the resolutions, those the struct has
 };
-inline constexpr size_t kBlockBytes = 7 * sizeof(int32_t);
 // The farthest the wanted struct lies after the current one (Elden Ring: 0x64).
 inline constexpr size_t kMaxBlockGap = 0x100;
 
@@ -36,16 +60,21 @@ constexpr bool PlausibleSize(int32_t width, int32_t height) noexcept
     return width >= 320 && width <= 16384 && height >= 200 && height <= 16384;
 }
 
-inline bool ReadBlock(const uint8_t* bytes, size_t size, size_t at, ScreenBlock& out) noexcept
+// `at`: the first resolution.
+inline bool ReadBlock(const uint8_t* bytes, size_t size, size_t at, ScreenBlock& out, const BlockShape& shape = {}) noexcept
 {
-    if (!bytes || at + kBlockBytes > size) return false;
-    int32_t values[7]{};
-    std::memcpy(values, bytes + at, sizeof(values));
-    for (int i = 0; i < 3; ++i) {
+    if (!bytes || shape.pairs < 2 || shape.pairs > 3 || at + BlockBytes(shape) > size) return false;
+    if (shape.modeBefore && at < sizeof(int32_t)) return false;
+    const size_t pairBytes = size_t(shape.pairs) * 2 * sizeof(int32_t);
+    int32_t values[6]{};
+    std::memcpy(values, bytes + at, pairBytes);
+    out = ScreenBlock{};
+    out.pairs = shape.pairs;
+    for (int i = 0; i < shape.pairs; ++i) {
         out.width[i] = values[2 * i];
         out.height[i] = values[2 * i + 1];
     }
-    out.mode = values[6];
+    std::memcpy(&out.mode, bytes + (shape.modeBefore ? at - sizeof(int32_t) : at + pairBytes), sizeof(out.mode));
     return true;
 }
 
@@ -56,22 +85,31 @@ inline bool SameBlock(const ScreenBlock& a, const ScreenBlock& b) noexcept
     return a.mode == b.mode;
 }
 
-// The shape of a screen settings struct: a known mode and three plausible resolutions.
+// The shape of a screen settings struct: a mode it has a resolution for, and plausible resolutions.
 inline bool ScreenShape(const ScreenBlock& block) noexcept
 {
-    if (block.mode < 0 || block.mode > 2) return false;
-    for (int i = 0; i < 3; ++i)
+    if (block.mode < 0 || block.mode >= block.pairs) return false;
+    for (int i = 0; i < block.pairs; ++i)
         if (!PlausibleSize(block.width[i], block.height[i])) return false;
     return true;
 }
 
+// borderless.1: the size of the display the game's window is on, in pixels; 0: not known.
+struct DisplaySize
+{
+    uint32_t width = 0, height = 0;
+};
+
 // A screen settings struct of this game: its shape, and the active mode's resolution the size the game renders at now
 // (`gameWidth` x `gameHeight`), or the size last asked for (`askedWidth` x `askedHeight`, 0 for none: the engine applies
-// an ask at its next update, so for a frame or two the game is still at its old size).
+// an ask at its next update, so for a frame or two the game is still at its old size). borderless.1: in borderless, whatever
+// its resolution says, the game at its display's size.
 inline bool ScreenStruct(const ScreenBlock& block, uint32_t gameWidth, uint32_t gameHeight, uint32_t askedWidth = 0,
-    uint32_t askedHeight = 0) noexcept
+    uint32_t askedHeight = 0, const DisplaySize& display = {}) noexcept
 {
     if (!ScreenShape(block)) return false;
+    if (block.mode == int32_t(ScreenMode::eBorderless) && display.width && gameWidth == display.width && gameHeight == display.height)
+        return true;
     const uint32_t width = uint32_t(block.width[block.mode]), height = uint32_t(block.height[block.mode]);
     return (width == gameWidth && height == gameHeight) || (askedWidth && width == askedWidth && height == askedHeight);
 }
@@ -85,6 +123,7 @@ struct Found
     uint32_t candidates = 0;       // structs that passed ScreenStruct
     uint32_t shapes = 0;           // structs that passed ScreenShape (candidates included)
     const char* why = "";
+    BlockShape shape;              // sekirores.1: how the structs are laid out
 };
 
 // In the first `size` bytes of the window object, at 4-byte steps: the structs that pass ScreenStruct. Two with the same
@@ -93,23 +132,24 @@ struct Found
 // closed); notably one of this game's size beside another of the shape, which is the moment an ask waits for the engine
 // (current and wanted differ), when the one that matches could be either.
 inline Found FindScreenBlock(const uint8_t* bytes, size_t size, uint32_t gameWidth, uint32_t gameHeight,
-    uint32_t askedWidth = 0, uint32_t askedHeight = 0) noexcept
+    uint32_t askedWidth = 0, uint32_t askedHeight = 0, const BlockShape& shape = {}, const DisplaySize& display = {}) noexcept
 {
     Found out;
+    out.shape = shape;
     size_t at[3]{};
     ScreenBlock blocks[3];
-    for (size_t offset = 0; offset + kBlockBytes <= size; offset += 4) {
+    for (size_t offset = 0; offset + BlockBytes(shape) <= size; offset += 4) {
         ScreenBlock block;
-        if (!ReadBlock(bytes, size, offset, block) || !ScreenShape(block)) continue;
+        if (!ReadBlock(bytes, size, offset, block, shape) || !ScreenShape(block)) continue;
         ++out.shapes;
-        if (!ScreenStruct(block, gameWidth, gameHeight, askedWidth, askedHeight)) continue;
+        if (!ScreenStruct(block, gameWidth, gameHeight, askedWidth, askedHeight, display)) continue;
         if (out.candidates < 3) {
             at[out.candidates] = offset;
             blocks[out.candidates] = block;
         }
         ++out.candidates;
     }
-    if (out.candidates == 2 && at[1] - at[0] >= kBlockBytes && at[1] - at[0] <= kMaxBlockGap && SameBlock(blocks[0], blocks[1])) {
+    if (out.candidates == 2 && at[1] - at[0] >= BlockBytes(shape) && at[1] - at[0] <= kMaxBlockGap && SameBlock(blocks[0], blocks[1])) {
         out.found = true;
         out.current = at[0];
         out.wanted = at[1];
@@ -129,25 +169,47 @@ inline Found FindScreenBlock(const uint8_t* bytes, size_t size, uint32_t gameWid
     return out;
 }
 
+// sekirores.1: the same for the object of a generation: the older one's struct with the mode after its two resolutions, as in
+// the newer one's, else with the mode before them.
+inline Found FindScreenBlockOf(Generation generation, const uint8_t* bytes, size_t size, uint32_t gameWidth, uint32_t gameHeight,
+    uint32_t askedWidth = 0, uint32_t askedHeight = 0, const DisplaySize& display = {}) noexcept
+{
+    if (generation != Generation::eSprj)
+        return FindScreenBlock(bytes, size, gameWidth, gameHeight, askedWidth, askedHeight, {}, display);
+    const Found after = FindScreenBlock(bytes, size, gameWidth, gameHeight, askedWidth, askedHeight, BlockShape{2, false});
+    if (after.found) return after;
+    const Found before = FindScreenBlock(bytes, size, gameWidth, gameHeight, askedWidth, askedHeight, BlockShape{2, true});
+    return before.found ? before : after;
+}
+
 // Where an ask for `width` x `height` goes: the active mode's pair in the wanted struct (the only one, where no twin was
-// told apart). Full screen and borderless only: in a window the resolution is the window's size, which would shrink with
-// it. The pair is 8 bytes, written as one store where it is 8-byte aligned (fromsoft_screen.cpp), so the engine never
-// reads a new width with an old height, a size its list does not hold.
+// told apart). Full screen, and borderless.1 borderless where `borderlessToo` (full screen is a borderless window over the
+// display), as full screen: that mode's pair first, then the mode. In a window the resolution is the window's size, which
+// would shrink with it. The pair is 8 bytes, written as one store where it is 8-byte aligned (fromsoft_screen.cpp), so the
+// engine never reads a new width with an old height, a size its list does not hold.
 struct Write
 {
     bool write = false;
     size_t widthAt = 0, heightAt = 0;
+    int32_t mode = -1;                 // the screen mode asked in
+    size_t modeAt = SIZE_MAX;          // where that mode is written too; SIZE_MAX: it is the game's already
     const char* why = "";
 };
-inline Write PlanWrite(const Found& found, uint32_t width, uint32_t height) noexcept
+inline Write PlanWrite(const Found& found, uint32_t width, uint32_t height, bool borderlessToo = false) noexcept
 {
     Write out;
     if (!found.found) { out.why = found.why && *found.why ? found.why : "not_found"; return out; }
     if (found.block.mode == int32_t(ScreenMode::eWindow)) { out.why = "windowed"; return out; }
+    const bool borderless = found.block.mode == int32_t(ScreenMode::eBorderless);
+    // Without a twin told apart the mode would go into a struct that may be the engine's own copy.
+    if (borderless && (!borderlessToo || found.wanted == SIZE_MAX || found.shape.modeBefore)) { out.why = "borderless"; return out; }
     if (!PlausibleSize(int32_t(width), int32_t(height))) { out.why = "size"; return out; }
+    const size_t block = found.wanted != SIZE_MAX ? found.wanted : found.current;
     out.write = true;
-    out.widthAt = (found.wanted != SIZE_MAX ? found.wanted : found.current) + size_t(found.block.mode) * 8;
+    out.mode = borderless ? int32_t(ScreenMode::eFullScreen) : found.block.mode;
+    out.widthAt = block + size_t(out.mode) * 8;
     out.heightAt = out.widthAt + 4;
+    if (borderless) out.modeAt = block + size_t(found.shape.pairs) * 8;
     out.why = "write";
     return out;
 }
@@ -205,12 +267,64 @@ inline constexpr size_t kListEntryBytes = 16;
 inline constexpr uint32_t kMaxListEntries = 512;   // entries a list may have (a display lists a few hundred modes at most)
 inline constexpr uint32_t kMaxListSizes = 64;      // distinct sizes kept per list
 
+// askonce.1: the parts of the game's memory Windows said are readable, kept so that it is asked once and not on every frame.
+// Its answer goes over every page from the address asked about to the end of the block, and this engine's heap is one block of
+// a gigabyte and more: 7 ms a frame at the game's present in Elden Ring, and seven times that whenever the size lists were read
+// (a laptop with an RTX 3070 Ti, 26 Dec 2026). The reads are guarded besides, and one that fails makes the route forget all of it.
+class KnownMemory
+{
+public:
+    // How many of `bytes` from `address` on are readable (0: none; fewer where the block ends). `ask(address, begin, end)`,
+    // Windows' answer about the block `address` is in, is asked only for what is not known as a whole.
+    template <class Ask>
+    size_t Readable(uint64_t address, size_t bytes, const Ask& ask) noexcept
+    {
+        if (!address || !bytes || address > UINT64_MAX - bytes) return 0;
+        ++uses_;
+        for (Part& part : parts_)
+            if (address >= part.begin && address + bytes <= part.end) { part.used = uses_; return bytes; }
+        uintptr_t begin = 0, end = 0;
+        if (!ask(uintptr_t(address), begin, end) || address < begin || address >= end) return 0;
+        // An answer starts at the address it was asked about, so two about one block overlap: joined, they are one part.
+        Part* place = &parts_[0];
+        for (Part& part : parts_) {
+            if (begin < part.end && part.begin < end) {
+                place = &part;
+                if (part.begin < begin) begin = part.begin;
+                if (part.end > end) end = part.end;
+                break;
+            }
+            if (part.used < place->used) place = &part;   // else in the place of the one longest unused
+        }
+        *place = Part{begin, end, uses_};
+        return end - address < bytes ? size_t(end - address) : bytes;
+    }
+    void Forget() noexcept { for (Part& part : parts_) part = Part{}; }
+
+private:
+    struct Part { uintptr_t begin = 0, end = 0; uint64_t used = 0; };
+    Part parts_[8];
+    uint64_t uses_ = 0;
+};
+
 struct SizeList
 {
     uint32_t entries = 0;                  // entries in the engine's list (a size once per refresh rate)
     uint32_t count = 0;                    // distinct sizes kept, in the list's order
     uint32_t sizes[2 * kMaxListSizes]{};   // width, height in turn
 };
+
+// sekirores.1: one more size of a display's modes, each once (the older generation, whose own lists are not known).
+inline void AddSize(SizeList& list, uint32_t width, uint32_t height) noexcept
+{
+    ++list.entries;
+    if (width > INT32_MAX || height > INT32_MAX || !PlausibleSize(int32_t(width), int32_t(height)) || list.count >= kMaxListSizes) return;
+    for (uint32_t index = 0; index < list.count; ++index)
+        if (list.sizes[2 * index] == width && list.sizes[2 * index + 1] == height) return;
+    list.sizes[2 * list.count] = width;
+    list.sizes[2 * list.count + 1] = height;
+    ++list.count;
+}
 
 struct SizeLists
 {
@@ -317,9 +431,11 @@ inline const char* AskOutcomeName(AskOutcome outcome) noexcept
     }
 }
 inline AskOutcome JudgeAsk(const ScreenBlock& current, const ScreenBlock* wanted, int32_t mode, int32_t width,
-    int32_t height, int32_t oldWidth, int32_t oldHeight) noexcept
+    int32_t height, int32_t oldWidth, int32_t oldHeight, bool switched = false) noexcept
 {
-    if (mode < 0 || mode > 2 || current.mode != mode || (wanted && wanted->mode != mode)) return AskOutcome::eModeChanged;
+    if (mode < 0 || mode > 2 || (wanted && wanted->mode != mode)) return AskOutcome::eModeChanged;
+    // borderless.1: `mode` was asked with the size, and the engine has not come to it yet.
+    if (current.mode != mode) return wanted && switched ? AskOutcome::eWaiting : AskOutcome::eModeChanged;
     const ScreenBlock& written = wanted ? *wanted : current;
     if (written.width[mode] == width && written.height[mode] == height) {
         // No twin: the struct holds it, all there is to see.

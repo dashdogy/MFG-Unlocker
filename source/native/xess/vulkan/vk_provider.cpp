@@ -412,9 +412,10 @@ bool PrepareDevice(Device& d)
             d.reason = "intel_recorded_device"; return false;
         }
     }
-    if (xess_mod::PrepareProvider(d.d3d.Get(), fg, why, record.intelDevice) != fg) {
-        d.reason = why.empty() ? "route_pair_changed" : "route_" + why; return false;
-    }
+    // xefgcopy.1: under OptiScaler the providers' own copy of `fg`, so its entry points replace the shared image's.
+    const HMODULE image = xess_mod::PrepareProvider(d.d3d.Get(), fg, why, record.intelDevice);
+    if (!image) { d.reason = why.empty() ? "route_pair_changed" : "route_" + why; return false; }
+    if (image != fg && !xefg_internal::Resolve(image, d.api, why)) { d.reason = "xefg_" + why; return false; }
     if (!record.intelDevice) xess_vulkan::InstallConfiguredTensorCores(d.d3d.Get());
     if (DeviceLost(d, "tensor_cores")) { d.reason = "device_lost_at_tensor_cores"; return false; }
     if (!CreatePipelines(d)) { d.reason = "copy_pipelines"; return false; }

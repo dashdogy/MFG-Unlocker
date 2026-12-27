@@ -89,6 +89,8 @@ love           weak    exedir   lua51.dll
 creation       strong  exedir   *.ccc
 creation       weak    exedir   creations\
 creation       weak    exedir   *_default.ini
+dunia          strong  exedir   fc_m64.dll
+dunia          weak    root     data_final\
 rage           strong  exedir   *.rpf
 rage           weak    exedir   common.rpf
 electron       strong  exedir   v8_context_snapshot.bin
@@ -102,7 +104,7 @@ inline constexpr EngineName kEngineNames[] = {
     {"unity", "Unity"}, {"unreal", "Unreal Engine"}, {"fromsoftware", "FromSoftware engine"},
     {"redengine4", "REDengine 4"}, {"redengine3", "REDengine 3"}, {"frostbite", "Frostbite"}, {"source2", "Source 2"},
     {"source", "Source"}, {"re", "RE Engine"}, {"godot", "Godot"}, {"gamemaker", "GameMaker"}, {"love", "LOVE"},
-    {"creation", "Creation Engine"}, {"rage", "RAGE"}, {"electron", "Electron"}, {"python", "Python"},
+    {"creation", "Creation Engine"}, {"dunia", "Dunia"}, {"rage", "RAGE"}, {"electron", "Electron"}, {"python", "Python"},
 };
 
 inline const char* EngineDisplayName(std::string_view key) noexcept
@@ -403,6 +405,8 @@ inline Verdict Identify(const Observation& observation)
         if (verdict.version.empty() && verdict.flavour.empty())
             verdict.version = UnrealFileVersion(observation.fileVersion, &verdict.flavour);
     }
+    // respawn.1: Titanfall 2's branch of Source draws through a material system of its own.
+    else if (verdict.engine == "source" && Has(observation, Place::eModule, "materialsystem_dx11.dll")) verdict.flavour = "respawn";
     return verdict;
 }
 

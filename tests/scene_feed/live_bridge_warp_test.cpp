@@ -14,6 +14,10 @@
 // ResizeBuffers of the game's, a window resized without one, and emulated fullscreen. A window no larger than the
 // back buffer: everything is as without the request.
 //
+// Then how many frames may wait (bridgequeue.1): whose limit the bridge goes by, and that a present waits for the frame
+// that many presents back. The bridge's queue is stopped on a fence of the test's for it. Once with the wait asked for
+// from inside the presentation chain's Present, as the feed does, and once without.
+//
 // Before those, a back buffer the game writes from compute shaders (Frostbite, usage 0x430): it takes an unordered
 // access view, also after a ResizeBuffers, and what is written through the view is what is presented.
 //
@@ -25,19 +29,25 @@
 #include "scene_feed/live_bridge.h"
 #include "scene_feed/live_d3d11.h"
 #include "scene_feed/live_host.h"
+#include "scene_feed/output_gamma.h"
 #include "scene_feed/seat_dlssg.h"
+#include "scene_feed/window_size.h"
 #include "single_module.h"
 #include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
 #include <new>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -55,6 +65,19 @@ float gJitterX = 0.0f, gJitterY = 0.0f;
 bool gJittered = false, gJitterMixed = false;
 // And the game's own upscaler call it took (dlss11input.1; game_inputs::Runtime, 0: none).
 uint32_t gGameInput = 0;
+// sharedread.1: a depth texture of the observer's, and the feed that reads it on the bridge's queue, not before gGate has let it.
+scene_feed::SharedTexture gDepth;
+struct Reader
+{
+    ComPtr<ID3D12Fence> gate, done;
+    ComPtr<ID3D12Resource> read[2];
+    ComPtr<ID3D12CommandAllocator> allocators[2];
+    ComPtr<ID3D12GraphicsCommandList> lists[2];
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    int next = -1;                               // -1: nobody reads
+    bool failed = false;
+};
+Reader gReader;
 // The scaling draw (urpdirect.1): the one target of the game's the observer has seen reach the screen, and whether it
 // missed the last present.
 ID3D11Texture2D* gIntermediate = nullptr;
@@ -117,7 +140,10 @@ public:
     HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT flags) override
     {
         Ask();
-        return real_->Present(sync, flags);
+        const HRESULT hr = real_->Present(sync, flags);
+        // As the feed does after the seat's chain presented (live::AfterPresent).
+        bridge::HoldQueue(hr);
+        return hr;
     }
     HRESULT STDMETHODCALLTYPE GetBuffer(UINT buffer, REFIID iid, void** surface) override { return real_->GetBuffer(buffer, iid, surface); }
     HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL fullscreen, IDXGIOutput* target) override { return real_->SetFullscreenState(fullscreen, target); }
@@ -181,6 +207,29 @@ private:
         gProbed.captured = bridge::Capture(gProbed.scene);
         gProbed.coloured = bridge::Color(gProbed.color);
         gProbed.colorDesc = gProbed.coloured && gProbed.color.texture ? gProbed.color.texture->GetDesc() : D3D12_RESOURCE_DESC{};
+        if (gReader.next >= 0 && gReader.next < 2) Read(gReader.next++);
+    }
+    // As the feed: its list on the queue, then word that it is there.
+    void Read(int index) noexcept
+    {
+        ID3D12GraphicsCommandList* const list = gReader.lists[index].Get();
+        ID3D12Resource* const depth = gProbed.scene.depth;
+        if (!depth || FAILED(gReader.allocators[index]->Reset()) || FAILED(list->Reset(gReader.allocators[index].Get(), nullptr))) {
+            gReader.failed = true;
+            return;
+        }
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = depth;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.pResource = gReader.read[index].Get();
+        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        to.PlacedFootprint = gReader.footprint;
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        ID3D12CommandList* const lists[] = {list};
+        gReader.failed = gReader.failed || FAILED(list->Close()) || (!index && FAILED(bridge::Queue()->Wait(gReader.gate.Get(), 1)));
+        bridge::Queue()->ExecuteCommandLists(1, lists);
+        bridge::ReadDone();
+        gReader.failed = gReader.failed || FAILED(bridge::Queue()->Signal(gReader.done.Get(), UINT64(index) + 1));
     }
 
     ComPtr<IDXGISwapChain4> real_;
@@ -192,7 +241,12 @@ private:
 namespace single_module
 {
 void Log(const wchar_t* text) noexcept { std::printf("%ls\n", text); }
-HMODULE LoadSystemModule(const wchar_t* basename) noexcept { return LoadLibraryExW(basename, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); }
+// hostgamma.2: none for dxgi.dll, as beside an OptiScaler of that name, which answers the load with itself (Titanfall 2, RX 6700,
+// 27 Dec 2026: "NOT answered for in full (no dxgi.dll)", and the game crashed as before).
+HMODULE LoadSystemModule(const wchar_t* basename) noexcept
+{
+    return _wcsicmp(basename, L"dxgi.dll") ? LoadLibraryExW(basename, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) : nullptr;
+}
 }
 
 namespace scene_feed::live_host
@@ -242,6 +296,8 @@ bool CaptureFrame(Capture& out) noexcept
     out.jitterY = gJitterY;
     out.jittered = gJittered;
     out.jitterMixed = gJitterMixed;
+    out.depth = gDepth;
+    out.depthFresh = gDepth.handle != nullptr;
     if (gGameInput) {
         out.gameInput = gGameInput;
         out.gameScaleX = -320.0f;
@@ -486,6 +542,7 @@ bridge::Request Asked(IDXGIFactory2* factory, ID3D11Device* device, HWND window,
     request.desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
     request.seat = scene_feed::live_policy::Seat::eNone;
     request.outputAtWindow = true;
+    request.tellSize = true;
     return request;
 }
 bool PresentChainIs(UINT width, UINT height)
@@ -734,6 +791,17 @@ int Upscaled(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFactory2* 
             larger ? monitorHeight : kGameHeight, pixels, "320x180 in emulated fullscreen"))
         return result;
     if (larger && !HandedOver(kGameWidth, kGameHeight)) return Fail("Color did not hand over the game-sized image in emulated fullscreen");
+    // sekirores.1: a mode the game asks for there is told it by a WM_SIZE, once in a while, and the window stays.
+    MSG message{};
+    while (PeekMessageW(&message, window, WM_SIZE, WM_SIZE, PM_REMOVE)) {}
+    DXGI_MODE_DESC smaller{};
+    smaller.Width = kGameWidth * 2;
+    smaller.Height = kGameHeight * 2;
+    if (FAILED(chain->ResizeTarget(&smaller)) || FAILED(chain->ResizeTarget(&smaller))) return Fail("ResizeTarget in emulated fullscreen");
+    if (!PeekMessageW(&message, window, WM_SIZE, WM_SIZE, PM_REMOVE) || LOWORD(message.lParam) != smaller.Width || HIWORD(message.lParam) != smaller.Height)
+        return Fail("the game was not told the size it asked for in emulated fullscreen");
+    if (PeekMessageW(&message, window, WM_SIZE, WM_SIZE, PM_REMOVE)) return Fail("the game was told the size twice at once");
+    if (!ClientIs(window, monitorWidth, monitorHeight)) return Fail("ResizeTarget moved the window out of emulated fullscreen");
     if (FAILED(chain->SetFullscreenState(FALSE, nullptr)) || !ClientIs(window, kWindowWidth, kWindowHeight))
         return Fail("SetFullscreenState(FALSE) under outputAtWindow");
     if (const int result = QuartersFrame(chain, device, context, kGameWidth, kGameHeight, kWindowWidth, kWindowHeight, pixels,
@@ -839,6 +907,208 @@ int ComputeWritten(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFact
     gPresentChain = nullptr;
     if (chain->Release() != 0) return Fail("the test's reference was not the last (unordered access)");
     if (bridge::Active() || gDetaches != detaches + 1) return Fail("the bridge did not end at its final release (unordered access)");
+    DestroyWindow(window);
+    return 0;
+}
+
+// ---------------------------------------------------------------- the queue behind the screen (bridgequeue.1)
+constexpr DWORD kLatencyMs = 400;     // after this long the next present has asked the device for its latency again
+constexpr int kStuckMs = 20;          // the bridge's queue is let go this long into the present that has to wait
+constexpr int kReleaseMs = 1000;      // or after this long, where the present must not wait for it
+
+bool QueueIs(const char* expected)
+{
+    char text[640]{};
+    bridge::Describe(text, std::size(text));
+    if (std::strstr(text, expected)) return true;
+    std::printf("expected \"%s\" in: %s\n", expected, text);
+    return false;
+}
+
+// Two presents with the bridge's queue stopped before the first: `released` whether the second one came back only after
+// the queue was let go, `ms` how long it took.
+int Stuck(IDXGISwapChain1* chain, int releaseMs, bool& released, double& ms)
+{
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(bridge::Device()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return Fail("the fence that stops the queue");
+    // Everything before is done, so the first present has nothing to wait for.
+    std::vector<uint8_t> pixels;
+    UINT width = 0, height = 0;
+    const char* what = "";
+    if (FAILED(chain->Present(0, 0)) || !ReadPresented(0, pixels, width, height, what)) return Fail("the presents before the queue is stopped");
+    if (FAILED(bridge::Queue()->Wait(fence.Get(), 1))) return Fail("the bridge queue's wait for the test's fence");
+    if (FAILED(chain->Present(0, 0))) { fence->Signal(1); return Fail("the first present of a stopped queue"); }
+    std::atomic<bool> signalled{false};
+    std::thread release([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(releaseMs));
+        signalled = true;
+        fence->Signal(1);
+    });
+    const auto began = std::chrono::steady_clock::now();
+    const HRESULT hr = chain->Present(0, 0);
+    ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    released = signalled;
+    release.join();
+    if (FAILED(hr)) return Fail("the second present of a stopped queue");
+    // The queue has run dry before the fence goes.
+    if (!ReadPresented(0, pixels, width, height, what)) return Fail(what);
+    return 0;
+}
+
+int Queue(ID3D11Device* device, IDXGIFactory2* factory, HINSTANCE instance)
+{
+    const HWND window = PlainWindow(instance, kGameWidth, kGameHeight);
+    if (!window) return Fail("the queue's window");
+    ComPtr<IDXGIDevice1> latency;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&latency)))) return Fail("the device's IDXGIDevice1");
+    bridge::Request request = Asked(factory, device, window, kGameWidth, kGameHeight);
+    request.outputAtWindow = false;
+    IDXGISwapChain1* chain = nullptr;
+    const char* why = "";
+    if (!bridge::Create(request, &chain, why) || !chain) return Fail("bridge::Create for the queue");
+
+    // Whose limit: none, the device's, the setting's, and none again.
+    if (FAILED(chain->Present(0, 0)) || !QueueIs(" queue=1/none ")) return Fail("a game without a limit is not held to one frame");
+    if (FAILED(latency->SetMaximumFrameLatency(2))) return Fail("the device's SetMaximumFrameLatency");
+    Sleep(kLatencyMs);
+    if (FAILED(chain->Present(0, 0)) || !QueueIs(" queue=2/device ")) return Fail("the device's limit does not count");
+    bridge::SetFrameQueue(3);
+    if (FAILED(chain->Present(0, 0)) || !QueueIs(" queue=3/setting ")) return Fail("[SceneFeed] FrameQueue does not count");
+    bool released = false;
+    double ms = 0;
+    if (const int result = Stuck(chain, kReleaseMs, released, ms)) return result;
+    std::printf("three frames: the second present took %.1f ms with the queue stopped%s\n", ms, released ? ", and waited for it" : "");
+    if (released) return Fail("a present waited for the frame before it although three may be out");
+    bridge::SetFrameQueue(0);
+    if (FAILED(latency->SetMaximumFrameLatency(0))) return Fail("the device's latency back to its default");
+    Sleep(kLatencyMs);
+    if (FAILED(chain->Present(0, 0)) || !QueueIs(" queue=1/none ")) return Fail("the limit did not go with the device's");
+    if (const int result = Stuck(chain, kStuckMs, released, ms)) return result;
+    std::printf("one frame: the second present took %.1f ms with the queue stopped%s\n", ms, released ? ", and waited for it" : "");
+    if (!released) return Fail("a present did not wait for the frame before it");
+    gPresentChain = nullptr;
+    if (chain->Release() != 0 || bridge::Active()) return Fail("the bridge did not end at its final release (queue)");
+
+    // A waitable chain: its own limit, and a handle that is signalled once per present.
+    request.desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    request.desc.BufferCount = 2;
+    request.desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    if (!bridge::Create(request, &chain, why) || !chain) return Fail("bridge::Create for a waitable chain");
+    HANDLE waitable = nullptr;
+    {
+        ComPtr<IDXGISwapChain2> chain2;
+        if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&chain2)))) return Fail("the waitable chain's IDXGISwapChain2");
+        waitable = chain2->GetFrameLatencyWaitableObject();
+        if (!waitable) return Fail("GetFrameLatencyWaitableObject");
+        if (WaitForSingleObject(waitable, 1000) != WAIT_OBJECT_0 || WaitForSingleObject(waitable, 0) != WAIT_TIMEOUT)
+            return Fail("a waitable chain does not start with one frame");
+        if (FAILED(chain->Present(0, 0)) || !QueueIs(" queue=1/chain ")) return Fail("a waitable chain's own limit does not count");
+        if (WaitForSingleObject(waitable, 1000) != WAIT_OBJECT_0) return Fail("a present did not signal the waitable object");
+        if (FAILED(chain2->SetMaximumFrameLatency(2)) || FAILED(chain->Present(0, 0)) || !QueueIs(" queue=2/chain "))
+            return Fail("a waitable chain's new limit does not count");
+    }
+    CloseHandle(waitable);
+    gPresentChain = nullptr;
+    if (chain->Release() != 0 || bridge::Active()) return Fail("the bridge did not end at its final release (waitable)");
+    DestroyWindow(window);
+    return 0;
+}
+
+// sharedread.1: a game a frame ahead of the graphics card. Its next frame has its depth drawn while the queue has not read this
+// one's yet: each of the two has to read its own.
+int NextFrameEarly(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFactory2* factory, HINSTANCE instance)
+{
+    const HWND window = PlainWindow(instance, kGameWidth, kGameHeight);
+    if (!window) return Fail("the window of a game that runs ahead");
+    bridge::Request request = Asked(factory, device, window, kGameWidth, kGameHeight);
+    gProbe = true;
+    IDXGISwapChain1* chain = nullptr;
+    const char* why = "";
+    if (!bridge::Create(request, &chain, why) || !chain) return Fail("bridge::Create for a game that runs ahead");
+    if (FAILED(chain->Present(0, 0))) return Fail("the first present of a game that runs ahead");
+
+    ComPtr<ID3D11Texture2D> depth;
+    ComPtr<ID3D11RenderTargetView> view;
+    ComPtr<IDXGIResource1> resource;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = kGameWidth;
+    desc.Height = kGameHeight;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R32_FLOAT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    HANDLE handle = nullptr;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &depth)) || FAILED(device->CreateRenderTargetView(depth.Get(), nullptr, &view))
+        || FAILED(depth.As(&resource))
+        || FAILED(resource->CreateSharedHandle(nullptr, DWORD(DXGI_SHARED_RESOURCE_READ) | DWORD(DXGI_SHARED_RESOURCE_WRITE), nullptr, &handle)))
+        return Fail("the shared depth of a game that runs ahead");
+    ID3D12Device* const device12 = bridge::Device();
+    gReader = Reader{};
+    D3D12_RESOURCE_DESC of{};
+    of.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    of.Width = kGameWidth;
+    of.Height = kGameHeight;
+    of.DepthOrArraySize = of.MipLevels = 1;
+    of.Format = DXGI_FORMAT_R32_FLOAT;
+    of.SampleDesc.Count = 1;
+    UINT64 bytes = 0;
+    device12->GetCopyableFootprints(&of, 0, 1, 0, &gReader.footprint, nullptr, nullptr, &bytes);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = bytes;
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bool made = SUCCEEDED(device12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gReader.gate)))
+        && SUCCEEDED(device12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gReader.done)));
+    for (int index = 0; index < 2; ++index)
+        made = made && SUCCEEDED(device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                IID_PPV_ARGS(&gReader.read[index])))
+            && SUCCEEDED(device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gReader.allocators[index])))
+            && SUCCEEDED(device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, gReader.allocators[index].Get(), nullptr,
+                IID_PPV_ARGS(&gReader.lists[index])))
+            && SUCCEEDED(gReader.lists[index]->Close());
+    if (!made) return Fail("the reader's DirectX 12 objects");
+    gDepth.handle = handle;
+    gDepth.generation = 1;
+    gDepth.width = kGameWidth;
+    gDepth.height = kGameHeight;
+    gDepth.format = DXGI_FORMAT_R32_FLOAT;
+
+    const auto draw = [&](float value) {
+        const FLOAT colour[4] = {value, value, value, value};
+        context->ClearRenderTargetView(view.Get(), colour);
+        context->Flush();
+    };
+    gReader.next = 0;
+    draw(0.25f);
+    if (FAILED(chain->Present(0, 0))) return Fail("the present whose reader is held");
+    draw(0.75f);                                  // the next frame, already drawn while the queue still stands before the read
+    Sleep(200);
+    gReader.gate->Signal(1);
+    if (FAILED(chain->Present(0, 0))) return Fail("the present of the frame after");
+    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const bool finished = event && SUCCEEDED(gReader.done->SetEventOnCompletion(2, event)) && WaitForSingleObject(event, kGpuWaitMs) == WAIT_OBJECT_0;
+    if (event) CloseHandle(event);
+    if (!finished || gReader.failed) return Fail("the two readers did not run");
+    float found[2]{};
+    for (int index = 0; index < 2; ++index) {
+        void* mapped = nullptr;
+        if (FAILED(gReader.read[index]->Map(0, nullptr, &mapped)) || !mapped) return Fail("the reader's Map");
+        std::memcpy(&found[index], static_cast<const uint8_t*>(mapped) + gReader.footprint.Offset, sizeof(float));
+        gReader.read[index]->Unmap(0, nullptr);
+    }
+    std::printf("a game a frame ahead: its frames had the depths 0.25 and 0.75, and %.2f and %.2f were read for them\n", double(found[0]), double(found[1]));
+    gReader = Reader{};
+    gDepth = {};
+    if (found[0] != 0.25f || found[1] != 0.75f) return Fail("a frame's depth was read from the one after it");
+    if (FAILED(chain->Present(0, 0))) return Fail("the present after the readers");
+    gPresentChain = nullptr;
+    if (chain->Release() != 0 || bridge::Active()) return Fail("the bridge did not end at its final release (a game that runs ahead)");
+    CloseHandle(handle);
+    gProbe = false;
     DestroyWindow(window);
     return 0;
 }
@@ -1058,6 +1328,38 @@ int ScaleDraw(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFactory2*
         if (!bridge::ScaleEvent(packed, &view) || !view || gHandedTargetDesc.Format != DXGI_FORMAT_R11G11B10_FLOAT)
             return Fail("the scaling draw after a pass of another format");
     }
+    // stretchdraw.1: a pass that writes the scene's size, stretched over the screen by a draw after it: the image is handed out
+    // in the format asked for, the right way up, and the pass's output is left alone. With no place for it nothing is taken.
+    {
+        ComPtr<ID3D11Texture2D> written;
+        if (!Picture(device, kGameWidth, kGameHeight, DXGI_FORMAT_R8G8B8A8_TYPELESS, written)) return Fail("the pass's small output");
+        scene_feed::live11::TaaPass taa{};
+        static_cast<scene_feed::live11::ColourPass&>(taa) = pass;
+        taa.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        taa.output = written.Get();
+        taa.outputFormat = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        taa.stretched = true;
+        const int handled = gHandled;
+        if (bridge::GameUpscale(taa) || std::strcmp(bridge::SceneWhy(), "stretched") || gHandled != handled)
+            return Fail("a stretched pass without a place for the image");
+        for (const DXGI_FORMAT format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB}) {
+            taa.imageFormat = format;
+            view.Reset();
+            taa.image = view.GetAddressOf();
+            D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+            uint8_t shown[4]{};
+            UINT shownWidth = 0, shownHeight = 0;
+            if (!bridge::GameUpscale(taa) || !view || std::strcmp(bridge::SceneWhy(), "taa_stretched") || gHandedScene.upsideDown
+                || gHandedScene.width != kGameWidth || gHandedScene.height != kGameHeight || gHandedTargetDesc.Width != kWindowWidth
+                || gHandedTargetDesc.Height != kWindowHeight) {
+                std::printf("format %u: the bridge says %s\n", unsigned(format), bridge::SceneWhy());
+                return Fail("a stretched pass was not taken");
+            }
+            view->GetDesc(&desc);
+            if (desc.Format != format || !ReadView(device, context, view.Get(), shown, shownWidth, shownHeight) || shownWidth != kWindowWidth
+                || shownHeight != kWindowHeight || !Near(shown, kScaleBytes, 1)) return Fail("a stretched pass's image");
+        }
+    }
     // That target did not reach the screen after all: the feed is told at the present.
     gScaleLost = true;
     if (FAILED(chain->Present(0, 0)) || std::strcmp(bridge::SceneWhy(), "unity_scale_not_presented"))
@@ -1206,6 +1508,10 @@ int Run()
     const uint8_t secondBytes[4] = {191, 64, 128, 255};
     if (const int result = Frame(chain, device.Get(), context.Get(), second, secondBytes, "800x450")) return result;
 
+    // hostgamma.2: the display's functions are hooked once a process, here as beside OptiScaler, which hands over no display.
+    scene_feed::output_gamma::StandIn(scene_feed::output_gamma::Owner::eHost, true, nullptr);
+    scene_feed::output_gamma::StandIn(scene_feed::output_gamma::Owner::eHost, false, nullptr);
+
     // Exclusive fullscreen is the window borderless over its monitor, and back.
     RECT before{}, covered{}, after{};
     MONITORINFO monitor{};
@@ -1220,6 +1526,52 @@ int Run()
         return Fail("emulated fullscreen does not cover the monitor");
     if (GetWindowLongPtrW(window, GWL_STYLE) & WS_THICKFRAME) return Fail("emulated fullscreen kept the window's frame");
     if (FAILED(chain->GetDesc(&legacy)) || legacy.Windowed) return Fail("GetDesc still says windowed");
+    // gammaramp.1: a game in fullscreen asks its display for the points of its brightness curve and sets one (Titanfall 2, which
+    // counted them from what was on its stack where Windows refused). While the chain stands in, it gets the answers it would.
+    {
+        ComPtr<IDXGIFactory1> factory;
+        ComPtr<IDXGIOutput> display;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return Fail("a factory to look for a display with");
+        for (UINT at = 0; at < 16 && !display; ++at) {
+            ComPtr<IDXGIAdapter> adapter;
+            if (factory->EnumAdapters(at, &adapter) != S_OK) break;
+            if (adapter->EnumOutputs(0, &display) != S_OK) display.Reset();
+        }
+        if (!display) return Fail("no display: whether its gamma controls are answered for cannot be told here");
+        const auto points = std::make_unique<DXGI_GAMMA_CONTROL_CAPABILITIES>();
+        const auto curve = std::make_unique<DXGI_GAMMA_CONTROL>(), back = std::make_unique<DXGI_GAMMA_CONTROL>();
+        std::memset(points.get(), 0xCD, sizeof(*points));
+        if (FAILED(display->GetGammaControlCapabilities(points.get())) || points->NumGammaControlPoints < 2 || points->NumGammaControlPoints > 1025
+            || points->MinConvertedValue != 0.0f || !(points->MaxConvertedValue >= 1.0f)) return Fail("the display's gamma capabilities in emulated fullscreen");
+        for (UINT at = 1; at < points->NumGammaControlPoints; ++at)
+            if (!(points->ControlPointPositions[at] > points->ControlPointPositions[at - 1])) return Fail("the points of the gamma curve do not rise");
+        if (FAILED(display->GetGammaControl(back.get())) || back->GammaCurve[0].Red != 0.0f || back->GammaCurve[1024].Green != 1.0f)
+            return Fail("the curve before the game set one");
+        curve->Scale = {1.0f, 1.0f, 1.0f};
+        for (UINT at = 0; at < 1025; ++at) curve->GammaCurve[at] = {float(at) / 2048.0f, float(at) / 1024.0f, float(at) / 1024.0f};
+        if (FAILED(display->SetGammaControl(curve.get())) || FAILED(display->GetGammaControl(back.get()))
+            || std::memcmp(curve.get(), back.get(), sizeof(*curve))) return Fail("the curve the game set does not come back");
+        // Out of fullscreen Windows' own answer stands again: a refusal, with nothing written.
+        if (FAILED(chain->SetFullscreenState(FALSE, nullptr))) return Fail("leaving emulated fullscreen for the gamma controls");
+        std::memset(points.get(), 0xCD, sizeof(*points));
+        if (SUCCEEDED(display->GetGammaControlCapabilities(points.get())) || points->NumGammaControlPoints != 0xCDCDCDCDu)
+            return Fail("the gamma controls are answered for outside of fullscreen");
+        // hostgamma.1: but for a game whose frames OptiScaler shows through a chain of its own, which the mod does not see. The
+        // bridge's own coming and going leaves that alone.
+        namespace answers = scene_feed::output_gamma;
+        answers::StandIn(answers::Owner::eHost, true, nullptr);
+        const HRESULT hosted = display->GetGammaControlCapabilities(points.get());
+        if (FAILED(chain->SetFullscreenState(TRUE, nullptr)) || FAILED(chain->SetFullscreenState(FALSE, nullptr)))
+            return Fail("fullscreen beside a host's chain");
+        const UINT asked = points->NumGammaControlPoints;
+        std::memset(points.get(), 0xCD, sizeof(*points));
+        const bool stands = SUCCEEDED(display->GetGammaControlCapabilities(points.get())) && points->NumGammaControlPoints == asked;
+        answers::StandIn(answers::Owner::eHost, false, nullptr);
+        if (FAILED(hosted) || asked < 2 || asked > 1025 || !stands) return Fail("the gamma controls beside a host's chain");
+        if (SUCCEEDED(display->GetGammaControlCapabilities(points.get()))) return Fail("the host's stand-in stayed");
+        if (FAILED(chain->SetFullscreenState(TRUE, nullptr))) return Fail("emulated fullscreen again");
+        std::printf("a display's gamma controls: answered for in emulated fullscreen and beside a host's chain, and only there\n");
+    }
     if (FAILED(chain->SetFullscreenState(FALSE, nullptr)) || FAILED(chain->GetFullscreenState(&fullscreen, nullptr)) || fullscreen)
         return Fail("SetFullscreenState(FALSE)");
     if (!GetWindowRect(window, &after) || !EqualRect(&before, &after)) return Fail("leaving fullscreen did not restore the window's rectangle");
@@ -1242,9 +1594,12 @@ int Run()
     DestroyWindow(window);
 
     if (const int result = ComputeWritten(device.Get(), context.Get(), factory.Get(), instance)) return result;
+    if (const int result = Queue(device.Get(), factory.Get(), instance)) return result;
+    if (const int result = NextFrameEarly(device.Get(), context.Get(), factory.Get(), instance)) return result;
 
     // Request::outputAtWindow: a bridge and a window per case, the presentation chain behind the probe.
     gProbe = true;
+    if (const int result = Queue(device.Get(), factory.Get(), instance)) return result;
     if (const int result = Upscaled(device.Get(), context.Get(), factory.Get(), instance)) return result;
     if (const int result = NotLarger(device.Get(), context.Get(), factory.Get(), instance)) return result;
     if (const int result = ScaleDraw(device.Get(), context.Get(), factory.Get(), instance)) return result;
@@ -1253,7 +1608,36 @@ int Run()
 }
 }
 
+// sekirores.1: a window of a thread that knows nothing of display scaling, in the display's pixels (window_size.h).
+int WindowPixels()
+{
+    using SetContext = HANDLE(WINAPI*)(HANDLE);
+    const auto set = reinterpret_cast<SetContext>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext"));
+    if (!set) return 0;
+    const HANDLE own = set(reinterpret_cast<HANDLE>(intptr_t(-1)));
+    const int seenWidth = GetSystemMetrics(SM_CXSCREEN), seenHeight = GetSystemMetrics(SM_CYSCREEN);
+    const HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, seenWidth, seenHeight, nullptr, nullptr, nullptr, nullptr);
+    uint32_t width = 0, height = 0;
+    const bool read = window && scene_feed::ClientPixels(window, width, height);
+    RECT after{};
+    const bool kept = window && GetClientRect(window, &after) && after.right == seenWidth && after.bottom == seenHeight;
+    if (window) DestroyWindow(window);
+    set(reinterpret_cast<HANDLE>(intptr_t(-4)));
+    const int realWidth = GetSystemMetrics(SM_CXSCREEN), realHeight = GetSystemMetrics(SM_CYSCREEN);
+    set(own);
+    std::printf("window over the screen: %dx%d to an unaware thread, %ux%u pixels of %dx%d\n", seenWidth, seenHeight, width, height, realWidth, realHeight);
+    uint32_t none = 1, nothing = 1;
+    if (scene_feed::ClientPixels(nullptr, none, nothing) || none || nothing) return Fail("a window that is none has a size");
+    if (!read || std::abs(int(width) - realWidth) > 1 || std::abs(int(height) - realHeight) > 1) return Fail("the window's size in pixels");
+    return kept ? 0 : Fail("the thread's own view of the window was not put back");
+}
+
 int main()
 {
+    if (const int pixels = WindowPixels()) return pixels;
+    // The sizes below are pixels, on a scaled display too.
+    using SetContext = HANDLE(WINAPI*)(HANDLE);
+    if (const auto set = reinterpret_cast<SetContext>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext")))
+        set(reinterpret_cast<HANDLE>(intptr_t(-4)));
     return Run();
 }

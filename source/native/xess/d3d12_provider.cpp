@@ -347,9 +347,12 @@ bool PrepareDevice(Device& d)
     const HMODULE fg = optiscaler_host::Detected() ? xess_vulkan::ProviderRuntime(why) : xess_d3d12::ProviderRuntime(why);
     if (!fg) { d.reason = ngx_provider::RuntimeReason(why); return false; }
     if (!xefg_internal::Resolve(fg, d.api, why)) { d.reason = "xefg_" + why; return false; }
-    if (!xess_mod::PrepareProvider(d.device.Get(), fg, why)) { d.reason = "route_" + why; return false; }
+    // xefgcopy.1: under OptiScaler the providers' own copy of `fg`, so its entry points replace the shared image's.
+    const HMODULE image = xess_mod::PrepareProvider(d.device.Get(), fg, why);
+    if (!image) { d.reason = "route_" + why; return false; }
+    if (image != fg && !xefg_internal::Resolve(image, d.api, why)) { d.reason = "xefg_" + why; return false; }
     d.adapter = AdapterOf(d.device.Get());
-    d.tensorCores = xess_mod::InstallProviderTensorCores(fg, d.device.Get());
+    d.tensorCores = xess_mod::InstallProviderTensorCores(image, d.device.Get());
     d.ready = true;
     d.reason.clear();
     Log("d3d12_provider_ready", std::string("\"xefg\":\"") + d.api.family + "\",\"generated\":" + std::to_string(kMaxGenerated) +
@@ -469,8 +472,7 @@ bool EnsureDevice(Device& d, ID3D12Device* device)
     if (d.ready) {
         if (d.device.Get() == device) { d.reason.clear(); return true; }
         if (d.liveFeatures) { d.reason = "second_device"; return false; }
-        HMODULE fg{}, ll{};
-        const bool samePair = xess_mod::ActiveSdkPair(fg, ll) && fg == d.api.module;
+        const bool samePair = xess_mod::ProviderImageCurrent(d.api.module);
         if (!d.adapter.Accepts(AdapterOf(device), samePair)) {
             d.reason = samePair ? "provider_adapter_changed" : "provider_pair_changed";
             return false;

@@ -14,6 +14,7 @@
 #include "ui_host.h"
 #include "localization.h"
 #include "menu_input_gate.h"
+#include "display_scaling.h"
 #include <backends/imgui_impl_win32.h>
 #include <imgui_internal.h>
 #include <Windowsx.h>
@@ -494,8 +495,10 @@ LRESULT CALLBACK HookProc(int code, WPARAM message, LPARAM parameter)
     if (code != HC_ACTION || !window || window != gActiveWindow.load(std::memory_order_acquire)
         || !CaptureInput())
         return CallNextHookEx(nullptr, code, message, parameter);
-    // This thread is per-monitor aware: event, cursor and client rectangle
-    // are all physical pixels.
+    // Event, cursor and client rectangle are all physical pixels. The thread asked for that, but Windows calls the hook
+    // with the process's setting (displayscaling.1): in a game that does not know display scaling the pointer was
+    // held to a client area 1.25 times too small and put back 1.25 times too far, into the corner within a few moves.
+    const display_scaling::RealPixels physical;
     const auto& event = *reinterpret_cast<const MSLLHOOKSTRUCT*>(parameter);
     RECT client{};
     POINT origin{};

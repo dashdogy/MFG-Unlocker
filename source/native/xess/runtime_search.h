@@ -30,13 +30,14 @@ enum class Order { eD3D12, eVulkan, eOptiScaler };
 struct Bases
 {
     std::filesystem::path module, game;
+    std::filesystem::path host;   // the identified OptiScaler's folder when the EXE is in another one (AddHost)
     bool moduleTooLong{}, gameTooLong{};
 };
 
 struct Folder
 {
     std::filesystem::path path;
-    const wchar_t* base{};   // L"module" or L"game"
+    const wchar_t* base{};   // L"module", L"host" or L"game"
     const wchar_t* sub{};    // L"", L"RTXMFG-XeSS" or L"OptiScaler"
     bool fg{}, ll{};
     std::vector<std::wstring> misses;
@@ -74,6 +75,14 @@ inline Bases ReadBases(const std::wstring& modulePath, const std::wstring& gameP
     return bases;
 }
 
+// The identified host's own folder, for a game whose EXE is not beside OptiScaler's proxy: Titanfall 2 keeps its EXE in
+// the game's root and its engine, and so the proxy, in bin\x64_retail. Its package's OptiScaler folder is there, not
+// under the EXE's. An unknown host (an empty or relative path) adds nothing.
+inline void AddHost(Bases& bases, const std::filesystem::path& host)
+{
+    if (host.is_absolute() && _wcsicmp(host.parent_path().c_str(), bases.game.c_str())) bases.host = host.parent_path();
+}
+
 // D3D12 and Vulkan providers share the Vulkan loader under OptiScaler. Match the identified
 // host directory used by SDK discovery (PreferHostCopy). A stray OptiScaler folder or
 // an unknown host must not change the standalone order or introduce a new search root.
@@ -85,6 +94,7 @@ inline Order ProviderOrder(const Bases& bases, const std::filesystem::path& host
 
 // D3D12: every base's RTXMFG-XeSS folder first (a game's own older copy beside it stays the game's), then the bases,
 // then their OptiScaler folders. Vulkan: the module's folder, its RTXMFG-XeSS and OptiScaler folders, then the game's.
+// A host outside the game's folder (AddHost) comes between the two, in the order it has beside the EXE.
 // Duplicates (case-insensitive) are searched once.
 inline std::vector<Folder> Folders(const Bases& bases, Order order)
 {
@@ -111,6 +121,7 @@ inline std::vector<Folder> Folders(const Bases& bases, Order order)
         const bool same = !_wcsicmp(bases.module.c_str(), bases.game.c_str());
         if (!same || order != Order::eOptiScaler)
             for (const wchar_t* sub : vulkan) add(bases.module, L"module", sub);
+        for (const wchar_t* sub : {L"RTXMFG-XeSS", L"OptiScaler", L""}) add(bases.host, L"host", sub);
         if (order == Order::eOptiScaler)
         {
             const wchar_t* label = same ? L"module" : L"game";
@@ -261,7 +272,8 @@ inline std::string JsonText(const std::wstring& text)
 }
 
 // The d3d12_runtime / vk_runtime log fields: both bases once ("same" when the game's folder is the module's), then
-// each folder by base and subfolder (a queued log line holds 752 characters), with its files and near misses.
+// each folder by base and subfolder (a queued log line holds 752 characters), with its files and near misses. The host's
+// path is in the log's OptiScaler line.
 inline std::string Json(const Bases& bases, const Result& result)
 {
     const bool same = !bases.game.empty() && _wcsicmp(bases.module.c_str(), bases.game.c_str()) == 0;

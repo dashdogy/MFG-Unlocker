@@ -9,7 +9,7 @@
 int main(int argc, char** argv)
 {
     try {
-        std::vector<fs::path> dirs; fs::path fatbinPath;
+        std::vector<fs::path> dirs; fs::path fatbinPath, secondImage;
         std::string test = "equivalence"; bool dred = false, agility = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -17,6 +17,7 @@ int main(int argc, char** argv)
             if (arg == "--fatbin") fatbinPath = value();
             else if (arg == "--programs") dirs.emplace_back(value());
             else if (arg == "--test") test = value();
+            else if (arg == "--second-image") secondImage = value();
             else if (arg == "--dred") dred = true;
             else if (arg == "--expect-agility") agility = true;
             else if (arg != "--proxy-list") throw std::runtime_error("unknown argument " + arg);
@@ -137,6 +138,55 @@ int main(int argc, char** argv)
                 if (!xefg_cuda::LayerOf(p.routed.Get())) throw std::runtime_error("a pipeline still in use was reclaimed");
             if (created <= 256) throw std::runtime_error("reclaim fixture did not create more than 256 pipelines");
             std::printf("PROXY_TOKENS_RECLAIM_PASS created=%zu\n", created); return 0;
+        }
+        if (test == "two-images") {
+            // xefgcopy.1: the test is the providers' own XeFG image (installed above); the DLL stands in for the shared
+            // one that OptiScaler's XeFG output runs on.
+            const HMODULE shared = LoadLibraryW(secondImage.c_str());
+            const auto make = shared ? reinterpret_cast<HRESULT (*)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, ID3D12PipelineState**)>(
+                GetProcAddress(shared, "MakePipelineOnOwnThread")) : nullptr;
+            if (!make) throw std::runtime_error("second image did not load");
+            const auto require = [](bool ok, const char* what) { if (!ok) throw std::runtime_error(what); };
+            const auto build = [&](bool outside) {
+                std::vector<ComPtr<ID3D12PipelineState>> made;
+                for (auto& [name, p] : programs) {
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{}; desc.pRootSignature = p.root.Get(); desc.CS = {p.dxil.data(), p.dxil.size()};
+                    ComPtr<ID3D12PipelineState> pipeline;
+                    Check(outside ? make(g.device.Get(), &desc, &pipeline) : g.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)),
+                        "two-image pipeline");
+                    made.push_back(pipeline);
+                }
+                return made;
+            };
+            const auto recognized = [](const std::vector<ComPtr<ID3D12PipelineState>>& made) {
+                size_t count = 0;
+                for (const auto& pipeline : made) count += xefg_cuda::LayerOf(pipeline.Get()) != 0;
+                return count;
+            };
+            const auto token = xefg_cuda::NewPipelineToken();
+            std::vector<ComPtr<ID3D12PipelineState>> scoped, late, before, host;
+            { xefg_cuda::PipelineScope scope(token); scoped = build(false); }
+            late = build(false); // the provider's late compile: its context is the last one opened
+            before = build(true);
+            require(recognized(scoped) == programs.size() && recognized(late) == programs.size(), "the providers' pipelines are recognized");
+            require(recognized(before) == 0, "an image the route does not know is left alone");
+            require(xefg_cuda::Install(g.device.Get(), shared, fatbin, reason, true), "the second image is admitted");
+            host = build(true);
+            require(recognized(host) == programs.size(), "the second image's pipelines are recognized");
+            // OptiScaler's last XeFG context goes while the provider's context lives.
+            xefg_cuda::ForgetLayers();
+            require(recognized(host) == 0, "the output's pipelines go with its last context, not with the provider's");
+            require(recognized(scoped) == programs.size() && recognized(late) == programs.size(), "a live provider context keeps its pipelines");
+            host = build(true);
+            xefg_cuda::ForgetPipelines(token);
+            require(recognized(scoped) == 0 && recognized(late) == 0, "the provider's pipelines go with its context");
+            require(recognized(host) == programs.size(), "the output's pipelines outlive a provider context");
+            // Both are known now; a third image is not admitted.
+            require(xefg_cuda::Install(g.device.Get(), GetModuleHandleW(nullptr), fatbin, reason, false), "the first image is still admitted");
+            require(!xefg_cuda::Install(g.device.Get(), GetModuleHandleW(L"kernel32.dll"), fatbin, reason, false)
+                && reason == "other_provider_image", "a third image is refused");
+            xefg_cuda::ForgetLayers();
+            std::printf("PROXY_TWO_IMAGES_PASS programs=%zu\n", programs.size()); return 0;
         }
         xefg_cuda::ProviderList proxy, wrapper;
         void** const table = *reinterpret_cast<void***>(g.list.Get());

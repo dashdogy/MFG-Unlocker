@@ -15,6 +15,9 @@
 #include "latency_probe.h"
 #include "vsync_control.h"
 #include "dlss_sr_policy.h"
+#include "control_wake.h"
+#include "dlss_quality_policy.h"
+#include "dynamic_resolution_policy.h"
 #include "dlss5_settings.h"
 #include "dlss5_auto.h"
 #include "dlss5_presets.h"
@@ -376,6 +379,9 @@ BOOL ParseNativeControlSnapshot(const std::string& control,
 
 // dmfgmax.1: NVIDIA Dynamic MFG's saved limit (0 or 2..6), beside the snapshot ABI as the XeSS state below.
 uint32_t gSavedDynamicMax = 0;
+// dlssquality.1: the saved DLSS quality of a game with its own DLSS (dlss_quality::Mode) and its custom percentage.
+uint32_t gSavedDlssQuality = 0, gSavedDlssQualityPercent = dlss_quality::kDefaultPercent;
+dynamic_resolution::Range gSavedDlssDynamic{};   // dlssquality.10
 
 BOOL ReadNativeControlSnapshot(MfgUnlockReShadeSnapshot* snapshot)
 {
@@ -386,6 +392,16 @@ BOOL ReadNativeControlSnapshot(MfgUnlockReShadeSnapshot* snapshot)
     gSavedDynamicMax = FindJsonValue(control, "dynamicMaxMultiplier", offset)
         && ParseJsonInteger(control, "dynamicMaxMultiplier", dynamicMax)
         ? dynamic_max_policy::Normalize(dynamicMax) : dynamic_max_policy::kNoLimit;
+    uint32_t quality = 0, percent = 0;
+    gSavedDlssQuality = FindJsonValue(control, "dlssQuality", offset)
+        && ParseJsonInteger(control, "dlssQuality", quality) && quality < dlss_quality::kModes ? quality : 0;
+    gSavedDlssQualityPercent = FindJsonValue(control, "dlssQualityPercent", offset)
+        && ParseJsonInteger(control, "dlssQualityPercent", percent) && percent
+        ? dlss_quality::ClampPercent(percent) : dlss_quality::kDefaultPercent;
+    uint32_t low = dynamic_resolution::kDefaultLow, high = dynamic_resolution::kDefaultHigh;
+    if (FindJsonValue(control, "dlssDynamicLow", offset)) ParseJsonInteger(control, "dlssDynamicLow", low);
+    if (FindJsonValue(control, "dlssDynamicHigh", offset)) ParseJsonInteger(control, "dlssDynamicHigh", high);
+    gSavedDlssDynamic = dynamic_resolution::NormalizeRange(low, high);
     return TRUE;
 }
 
@@ -472,6 +488,43 @@ void ParseDynamicMaxUi(const std::string& status) noexcept
     gDynamicMaxUi = view;
 }
 
+// dlssquality.1: where the pick stands and how often the game asks (patcher.cpp DlssQualityStatusFragment).
+struct DlssQualityUi
+{
+    dlss_quality::State state = dlss_quality::State::eNone;
+    dlss_quality::Cadence cadence = dlss_quality::Cadence::eUnknown;
+    bool asked = false, excluded = false;
+    bool live = false;   // dlssquality.2: a pick changes the engine's render scale at once
+    uint32_t askedFrames = 0, window = 0;
+    uint32_t renderWidth = 0, renderHeight = 0;   // of the last frame
+};
+DlssQualityUi gDlssQualityUi;
+bool gDlssQualitySaveFailed = false;
+int gDlssQualityHeldPercent = 0;   // the slider's value until it is let go; 0: none
+int gDlssDynamicHeld[2]{};         // the same for the range of the dynamic mode, lowest and highest
+
+void ParseDlssQualityUi(const std::string& status) noexcept
+{
+    DlssQualityUi view{};
+    uint32_t value = 0;
+    if (ParseJsonInteger(status, "dlssQualityState", value) && value <= uint32_t(dlss_quality::State::eNotOffered))
+        view.state = dlss_quality::State(value);
+    value = 0;
+    if (ParseJsonInteger(status, "dlssQualityCadence", value) && value <= uint32_t(dlss_quality::Cadence::eOnChange))
+        view.cadence = dlss_quality::Cadence(value);
+    BOOL flag = FALSE;
+    if (ParseJsonBool(status, "dlssQualityAsked", flag)) view.asked = flag != FALSE;
+    flag = FALSE;
+    if (ParseJsonBool(status, "dlssQualityExcluded", flag)) view.excluded = flag != FALSE;
+    flag = FALSE;
+    if (ParseJsonBool(status, "dlssQualityLive", flag)) view.live = flag != FALSE;
+    ParseJsonInteger(status, "dlssQualityAskedFrames", view.askedFrames);
+    ParseJsonInteger(status, "dlssQualityWindow", view.window);
+    ParseJsonInteger(status, "dlssQualityRenderWidth", view.renderWidth);
+    ParseJsonInteger(status, "dlssQualityRenderHeight", view.renderHeight);
+    gDlssQualityUi = view;
+}
+
 // One DLSS feature's status keys, prefix "dlssSr" or "dlssRr". Saved intent
 // outranks the status' requested preset.
 void ParseDlssFeature(const std::string& status, const char* prefix, bool haveSavedControl,
@@ -497,6 +550,7 @@ void ParseDlssFeature(const std::string& status, const char* prefix, bool haveSa
     ParseJsonBool(status, key("DrsSuppressed"), feature.drsSuppressed);
     ParseJsonBool(status, key("FixedByDriver"), feature.fixedByDriver);
     ParseJsonBool(status, key("DriverOverrideCached"), feature.driverOverrideCached);
+    ParseJsonInteger(status, key("PresetInUse"), feature.presetInUse);
 }
 
 BOOL WINAPI NativeFileGetSnapshot(MfgUnlockReShadeSnapshot* snapshot)
@@ -528,6 +582,7 @@ BOOL WINAPI NativeFileGetSnapshot(MfgUnlockReShadeSnapshot* snapshot)
         gGpuFamily.store(output.gpuFamily, std::memory_order_release);
         ParseXessUiState(status);
         ParseDynamicMaxUi(status);
+        ParseDlssQualityUi(status);
         if (UiAmpere())
         {
             if (output.statusProtocolVersion != MFG_STATUS_VERSION_NUMBER) return FALSE;
@@ -693,6 +748,7 @@ BOOL WINAPI NativeFileGetSnapshot(MfgUnlockReShadeSnapshot* snapshot)
         ParseJsonBool(status, "dlssgPresetRestartRequired", output.dlssgPresetRestartRequired);
         ParseJsonInteger(status, "dlssgPresetObserved", output.dlssgPresetObserved);
         ParseJsonBool(status, "dlssgPresetObservedValid", output.dlssgPresetObservedValid);
+        ParseJsonInteger(status, "dlssgPresetInUse", output.dlssgPresetInUse);
         ParseJsonInteger(status, "dlssgPresetOverrideReadCount", output.dlssgPresetOverrideReadCount);
         ParseJsonBool(status, "dlssgPresetOverrideInstalled", output.dlssgPresetOverrideInstalled);
         ParseJsonInteger(status, "dlssgPresetOverrideFailure", output.dlssgPresetOverrideFailure);
@@ -983,7 +1039,7 @@ BOOL WriteNativeControl(const std::string& input)
         for (const char* name : {"xessModel", "optiScalerUi", "dlssSrPreset", "dlssRrPreset", "xessVulkan", "xessVulkanFrames",
                  "xemfgStandalone", "xemfgBlockHudless", "xemfgFrames", "xemfgDynamic", "xemfgTargetFps", "xemfgRounding", "xemfgAllow1x",
                  "xemfgTargetAsCap", "xemfgFlipQueue", "xemfgStreamline", "latencyPacing", "dlssgDefaults",
-                 "dynamicMaxMultiplier"})
+                 "dynamicMaxMultiplier", "dlssQuality", "dlssQualityPercent", "dlssDynamicLow", "dlssDynamicHigh"})
             CarryControlField(content, saved, name);
         for (const auto& field : dlss5::settings_json::kFields)
             CarryControlField(content, saved, field.key);
@@ -1012,6 +1068,7 @@ BOOL WriteNativeControl(const std::string& input)
         DeleteFileW(temporary.c_str());
         return FALSE;
     }
+    control_wake::Saved();
     return TRUE;
 }
 
@@ -1858,6 +1915,37 @@ const char* DlssgPresetName(uint32_t preset) noexcept
     }
 }
 
+// presetletter.1: "Game / driver (Preset K)" once DLSS has said which preset that is, plain "Game / driver" until then
+// and with a version that does not say. UI thread; the text is valid until the next call.
+const char* GameDriverPreset(const char* letter) noexcept
+{
+    if (!letter[0]) return T("Game / driver");
+    static char text[96]{};
+    char preset[48]{};
+    snprintf(preset, sizeof(preset), T("Preset %s"), letter);
+    snprintf(text, sizeof(text), "%s (%s)", T("Game / driver"), preset);
+    return text;
+}
+
+// The letter of the preset DLSS-G runs with under Game / driver; "" while the menu's own preset is the one in use.
+const char* DlssgGameDriverLetter(const MfgUnlockReShadeSnapshot& snapshot) noexcept
+{
+    const uint32_t active = snapshot.dlssgPresetSelectionFrozen ? snapshot.dlssgPresetLatched : snapshot.dlssgPresetRequested;
+    return active == 0 && snapshot.dlssgPresetInUse >= 1 && snapshot.dlssgPresetInUse <= 3
+        ? DlssgPresetName(snapshot.dlssgPresetInUse) : "";
+}
+
+// Where that preset comes from: the driver's answer, which the NVIDIA app writes, or nothing the menu can name.
+const char* DlssgGameDriverSource(const MfgUnlockReShadeSnapshot& snapshot, char* text, size_t size) noexcept
+{
+    if (snapshot.dlssgPresetObservedValid && snapshot.dlssgPresetObserved == dlss_sr::kDrsLatest)
+        return T("NVIDIA app override: latest");
+    if (!snapshot.dlssgPresetObservedValid || snapshot.dlssgPresetObserved < 1 || snapshot.dlssgPresetObserved > 3)
+        return T("managed by the game or driver");
+    snprintf(text, size, T("NVIDIA app override: %s"), DlssgPresetName(snapshot.dlssgPresetObserved));
+    return text;
+}
+
 const char* const kDlssgPresetOptions[]{N_("Game / driver default"), "A", "B", N_("Preset C (performance)")};
 
 const char* const kDlssgPresetHelp = N_("The DLSS frame generation model preset.\n"
@@ -1878,6 +1966,16 @@ bool DlssgPresetShown(const MfgUnlockReShadeSnapshot& snapshot) noexcept
     return snapshot.activeProviderVersionMajor != 0 || snapshot.dlssgPresetReadCount > 0;
 }
 
+// dlssquality.9: a live preset change is over within a few tenths of a second, and this menu hears of its end a little
+// later. Its note is for one that takes longer. `since` keeps when it began.
+bool SwitchLasts(uint64_t& since, bool switching) noexcept
+{
+    const uint64_t now = GetTickCount64();
+    if (!switching) since = 0;
+    else if (!since) since = now;
+    return since && now - since >= 1500;
+}
+
 // The note for a saved preset that frame generation has not picked up yet; nullptr when none. A live switch restarts
 // frame generation once; otherwise its next start (said only beside OptiScaler) or a game restart applies it.
 const char* DlssgPresetPendingNote(const MfgUnlockReShadeSnapshot& snapshot, bool besideOptiScaler, char* text,
@@ -1886,8 +1984,10 @@ const char* DlssgPresetPendingNote(const MfgUnlockReShadeSnapshot& snapshot, boo
     const bool pending = snapshot.dlssgPresetSelectionFrozen
         && snapshot.dlssgPresetRequested != snapshot.dlssgPresetLatched;
     const bool live = snapshot.dlssgPresetLiveSwitch == 0;
-    if (snapshot.dlssgPresetSwitching || (pending && live && snapshot.gameFrameGenerationOn))
-        return T("Restarting frame generation with the new preset...");
+    static uint64_t since = 0;
+    const bool switching = snapshot.dlssgPresetSwitching || (pending && live && snapshot.gameFrameGenerationOn);
+    const bool lasts = SwitchLasts(since, switching);
+    if (switching) return lasts ? T("Restarting frame generation with the new preset...") : nullptr;
     if (!pending || (live && !besideOptiScaler)) return nullptr;
     if (snapshot.dlssgPresetRequested == 0)
         return live ? T(kOptiDlssgGameSaved) : T("The game / driver preset is saved. Restart the game to use it.");
@@ -1911,8 +2011,10 @@ void PresetStatusRow(const MfgUnlockReShadeSnapshot& snapshot)
         ? snapshot.dlssgPresetLatched : snapshot.dlssgPresetRequested;
     char value[32]{};
     snprintf(value, sizeof(value), T("Preset %s"), DlssgPresetName(activePreset));
+    char source[96]{};
     if (activePreset == 0)
-        StatusDetail(T("DLSS-G preset"), Tone::Normal, T("Game / driver"), T("managed by the game or driver"));
+        StatusDetail(T("DLSS-G preset"), Tone::Normal, GameDriverPreset(DlssgGameDriverLetter(snapshot)),
+            DlssgGameDriverSource(snapshot, source, sizeof(source)));
     else if (activePreset == 3 && snapshot.dlssgPresetReadCount > 0 && !snapshot.dlssgPresetCAvailable)
         StatusDetail(T("DLSS-G preset"), Tone::Pending, value, T("needs DLSS-G 310.9.16; game / driver in use"));
     else if (snapshot.dlssgPresetObservedValid && snapshot.dlssgPresetObserved == activePreset
@@ -1970,7 +2072,9 @@ void PresetControlRow(MfgUnlockReShadeSnapshot& snapshot, bool statusStale)
     const bool legacyPreset = UiAmpere() && snapshot.ampereLegacySinglePreset;
     ControlRow(T("DLSS-G preset"));
     ImGui::BeginDisabled(legacyPreset);
-    if (ImGui::BeginCombo("##dlssgpreset", legacyPreset ? T("Original preset") : PresetOption(options[std::clamp(gDlssgPreset, 0, 3)])))
+    const char* letter = gDlssgPreset == 0 ? DlssgGameDriverLetter(snapshot) : "";
+    if (ImGui::BeginCombo("##dlssgpreset", legacyPreset ? T("Original preset")
+        : letter[0] ? GameDriverPreset(letter) : PresetOption(options[std::clamp(gDlssgPreset, 0, 3)])))
     {
         for (int preset = 0; preset <= maximumPreset; ++preset)
         {
@@ -2005,22 +2109,11 @@ const char* SrPresetLetter(uint32_t preset) noexcept
     return preset < std::size(kLetters) ? kLetters[preset] : "";
 }
 
-// A render at the output size is DLAA whatever mode the game created it with: MSFS 2024
-// creates its DLAA as Quality (GitHub issue 112).
-const char* SrQualityName(const MfgUnlockDlssFeature& view) noexcept
+// presetletter.1: the letter of the preset DLSS took under Game / driver; "" while the menu's own preset is the one in
+// use, and with a DLSS version that does not say.
+const char* GameDriverLetter(const MfgUnlockDlssFeature& view) noexcept
 {
-    if (view.renderWidth && view.renderWidth == view.outputWidth && view.renderHeight == view.outputHeight)
-        return "DLAA";
-    switch (view.quality)
-    {
-    case 0: return T("Performance");
-    case 1: return T("Balanced");
-    case 2: return T("Quality");
-    case 3: return T("Ultra Performance");
-    case 4: return T("Ultra Quality");
-    case 5: return "DLAA";
-    default: return "";
-    }
+    return view.detected && view.activePreset == 0 ? SrPresetLetter(view.presetInUse) : "";
 }
 
 // Ray Reconstruction while it runs; otherwise the feature the game still has.
@@ -2048,8 +2141,11 @@ void DlssStatusRows(const MfgUnlockDlssFeature& view, bool rr, bool feedRuns = f
     }
     else if (view.running)
     {
-        snprintf(detail, sizeof(detail), "%s, %ux%u -> %ux%u", SrQualityName(view),
-            view.renderWidth, view.renderHeight, view.outputWidth, view.outputHeight);
+        // The sizes only: a mode's name beside them reads as the resolution, and a percentage runs in the nearest mode
+        // (22 Dec 2026). With a live DLSS quality DLSS keeps one feature for every size: the frame's own size then.
+        const bool live = gDlssQualityUi.live && gDlssQualityUi.renderWidth && gDlssQualityUi.renderHeight;
+        snprintf(detail, sizeof(detail), "%ux%u -> %ux%u", live ? gDlssQualityUi.renderWidth : view.renderWidth,
+            live ? gDlssQualityUi.renderHeight : view.renderHeight, view.outputWidth, view.outputHeight);
         StatusDetail(label, Tone::Good, T("Running"), detail);
     }
     else if (view.detected)
@@ -2064,9 +2160,11 @@ void DlssStatusRows(const MfgUnlockDlssFeature& view, bool rr, bool feedRuns = f
         // The provider cached the NVIDIA app's override at its initialization.
         if (view.driverPreset == dlss_sr::kDrsLatest)
             snprintf(detail, sizeof(detail), "%s", T("NVIDIA app override: latest"));
+        else if (!SrPresetLetter(view.driverPreset)[0])   // a code this menu has no name for
+            snprintf(detail, sizeof(detail), "%s", T("managed by the game or driver"));
         else
             snprintf(detail, sizeof(detail), T("NVIDIA app override: %s"), SrPresetLetter(view.driverPreset));
-        StatusDetail(presetLabel, Tone::Normal, T("Game / driver"), detail);
+        StatusDetail(presetLabel, Tone::Normal, GameDriverPreset(GameDriverLetter(view)), detail);
     }
     else if (view.activePreset != 0)
     {
@@ -2075,13 +2173,13 @@ void DlssStatusRows(const MfgUnlockDlssFeature& view, bool rr, bool feedRuns = f
         StatusDetail(presetLabel, view.drsObserved ? Tone::Good : Tone::Normal, value,
             view.drsObserved ? T("override supplied") : T("sent as the game's preset hint"));
     }
-    else if (view.gameHint != 0)
+    else if (SrPresetLetter(view.gameHint)[0])
     {
         snprintf(detail, sizeof(detail), T("game hint: %s"), SrPresetLetter(view.gameHint));
-        StatusDetail(presetLabel, Tone::Normal, T("Game / driver"), detail);
+        StatusDetail(presetLabel, Tone::Normal, GameDriverPreset(GameDriverLetter(view)), detail);
     }
-    else
-        StatusDetail(presetLabel, Tone::Normal, T("Game / driver"), T("DLSS default for this mode"));
+    else   // no hint, or one that is no preset, which DLSS passes over
+        StatusDetail(presetLabel, Tone::Normal, GameDriverPreset(GameDriverLetter(view)), T("DLSS default for this mode"));
 }
 
 // The preset choices of DLSS SR and RR, in menu order (shared with OptiScaler's tab and the preset keys).
@@ -2122,7 +2220,9 @@ void DlssPresetControlRow(const MfgUnlockDlssFeature& view, bool rr, bool status
         if (values[i] == selected) current = i;
     const uint32_t previous = selected;
     ControlRow(rr ? T("RR preset") : T("SR preset"));
-    if (ImGui::BeginCombo(rr ? "##dlssrrpreset" : "##dlsssrpreset", PresetOption(options[current])))
+    const char* letter = selected == dlss_sr::kGameOrDriver ? GameDriverLetter(view) : "";
+    if (ImGui::BeginCombo(rr ? "##dlssrrpreset" : "##dlsssrpreset",
+        letter[0] ? GameDriverPreset(letter) : PresetOption(options[current])))
     {
         for (size_t i = 0; i != count; ++i)
             if (ImGui::Selectable(PresetOption(options[i]), i == current)) selected = values[i];
@@ -2157,7 +2257,10 @@ void DlssNotes(const MfgUnlockDlssFeature& view, bool rr)
     if (!view.drsObserved && selected != dlss_sr::kGameOrDriver)
         Note(Tone::Dim, "%s", T("The NVIDIA app's DLSS preset override could not be checked in this session. "
             "If one is set, it takes priority."));
-    if (!view.running || selected == view.activePreset) return;
+    static uint64_t since[2]{};
+    const bool switching = view.running && selected != view.activePreset, lasts = SwitchLasts(since[rr], switching);
+    // 1 and 2 are answers, not waiting.
+    if (!switching || (!lasts && view.liveSwitch != 1 && view.liveSwitch != 2)) return;
     switch (view.liveSwitch)
     {
     case 1:
@@ -2335,6 +2438,8 @@ const char* Dlss5StateName(uint32_t state,Tone& tone)
     case dlss5::State::eOtherMod:tone=Tone::Dim;return T("Provider already in use");
     case dlss5::State::eMissingInputs:tone=Tone::Dim;return T("DLSS inputs unavailable");
     case dlss5::State::eStageUnavailable:tone=Tone::Dim;return T("Hook method unavailable");
+    case dlss5::State::eHookBlocked:tone=Tone::Bad;return T("Blocked by another hook");
+    case dlss5::State::eSetupFailed:tone=Tone::Bad;return T("Could not start in this game");
     default:tone=Tone::Pending;return T("Waiting for DLSS");
     }
 }
@@ -2409,7 +2514,8 @@ const char* Dlss5StyleHelp() noexcept
     return T("How the network draws its look. All three cost the same.\n"
         "Neutral changes the game's image the least.\n"
         "Rich keeps skin warm and colourful, and deepens bright areas such as sky.\n"
-        "Soft gives a flatter, softer image.");
+        "Soft gives a flatter, softer image.\n"
+        "Some other mods name them differently: Neutral = Default, Rich = Natural, Soft = Cinematic.");
 }
 
 // DLSSNR.Hint.Render.Preset: 0 the provider's choice, 1 its larger network, 2 its smaller one (310.9.16's default).
@@ -3164,6 +3270,8 @@ void DrawDlss5(const MfgUnlockReShadeSnapshot& snapshot,bool stale)
         if(snapshot.dlss5State==static_cast<uint32_t>(dlss5::State::eCreateFailed)
             || snapshot.dlss5State==static_cast<uint32_t>(dlss5::State::eEvaluateFailed))
             Note(Tone::Bad,"DLSSNR 0x%08X",snapshot.dlss5Result);
+        if(dlss5::LogExplains(static_cast<dlss5::State>(snapshot.dlss5State)))
+            Note(Tone::Dim,"%s",T("The log file says what stopped DLSS 5."));
         // XeMFG standalone's game chain carries no menu session, where the Present stage runs.
         if(present && xess_ui::XemfgRuns(gXessUi))
             Note(Tone::Pending,"%s",T("The Present stage does not run with XeMFG standalone. Choose Auto or an upscaling stage."));
@@ -4596,6 +4704,7 @@ bool SceneFeedDlssRuns(const scene_feed::live::Status& status)
 }
 
 const char* SceneFeedGameInputName(uint32_t runtime) noexcept;
+void DlssDynamicRows();
 
 // The DLSS mode for a game with no DLSS setting of its own ([SceneFeed] DlssMode, live_policy::PlanResolution).
 // V1.8 game inputs: while the game's own upscaler (or frame generation) hands its frame over, the game decides the
@@ -4620,13 +4729,15 @@ void SceneFeedDlssModeControlRow(const scene_feed::live::Status& status)
         return;
     }
     // gameprofile.6: from DLAA on. The game's own resolution is no choice of its own any more (ParseFeedDlssMode).
-    const char* const labels[] = {"DLAA", T("Quality"), T("Balanced"), T("Performance"), T("Ultra Performance")};
-    constexpr uint32_t kFirst = uint32_t(DlssMode::eDlaa);
-    static_assert(sizeof(labels) / sizeof(labels[0]) + kFirst == scene_feed::live_policy::kDlssModes);
+    const char* const labels[] = {"DLAA", T("Quality"), T("Balanced"), T("Performance"), T("Ultra Performance"), T("Dynamic")};
+    constexpr uint32_t kFirst = uint32_t(DlssMode::eDlaa), kDynamic = uint32_t(DlssMode::eDynamic) - kFirst;
+    static_assert(sizeof(labels) / sizeof(labels[0]) == kDynamic + 1);
     uint32_t value = SceneFeedModeShown(status);
     uint32_t picked = value > kFirst ? value - kFirst : 0;
     ControlRow(T("DLSS quality"));
-    if (ChoiceCombo("##scenefeed_dlssmode", picked, labels, uint32_t(std::size(labels))))
+    // feeddynamic.1: Dynamic needs a game whose resolution the mod sets; it stays in the list where it is saved.
+    const bool sets = status.sizeRoute != scene_feed::dynamic_size::Route::eNone;
+    if (ChoiceCombo("##scenefeed_dlssmode", picked, labels, sets || picked == kDynamic ? kDynamic + 1 : kDynamic))
     {
         value = picked + kFirst;
         gSceneFeedModePick.held = true;
@@ -4642,6 +4753,7 @@ void SceneFeedDlssModeControlRow(const scene_feed::live::Status& status)
         "back to the window's size. Other games pick their own resolution: set the one shown here in the game's "
         "options. A DirectX 12 game in full screen at a lower resolution than "
         "its display is upscaled to the display's resolution."));
+    if (picked == kDynamic) DlssDynamicRows();
 }
 
 // Where the game's resolution stands for the picked DLSS quality: nothing while the pick waits for the feed, or while the
@@ -4661,6 +4773,17 @@ bool SceneFeedResolutionShown(const scene_feed::live::Status& status, char (&siz
 // What the player sets in the game for the picked DLSS quality, under the control. The reason codes stay English.
 void SceneFeedResolutionNotes(const scene_feed::live::Status& status)
 {
+    using scene_feed::live_policy::DlssMode;
+    // feeddynamic.1: what the dynamic mode does in a game that takes a new size with a hitch, or none.
+    if (status.dlssMode == DlssMode::eDynamic && !status.gameResolution)
+    {
+        if (status.sizeRoute == scene_feed::dynamic_size::Route::eResizes)
+            Note(Tone::Dim, "%s", T("This game pauses for a moment at every new resolution, so Dynamic changes it seldom and in large steps."));
+        else if (status.sizeRoute == scene_feed::dynamic_size::Route::eNone && status.resolutionWhy
+            && (!strcmp(status.resolutionWhy, "game_sets_resolution") || !strcmp(status.resolutionWhy, "screen_percentage")
+                || !strcmp(status.resolutionWhy, "d3d12_dlaa_only")))
+            Note(Tone::Dim, "%s", T("The mod cannot change this game's resolution, so Dynamic has no effect here."));
+    }
     char size[32]{}, text[128]{};
     if (!SceneFeedResolutionShown(status, size)) return;
     const char* why = status.resolutionWhy ? status.resolutionWhy : "";
@@ -4673,7 +4796,8 @@ void SceneFeedResolutionNotes(const scene_feed::live::Status& status)
     {
         // An Unreal game (V1.8 alpha.29): its screen percentage sets the size it renders at; its window and output stay.
         char percent[16]{};
-        snprintf(percent, sizeof(percent), "%u%%", unsigned(scene_feed::live_policy::DlssModeScale(status.dlssMode) * 100.0 + 0.5));
+        snprintf(percent, sizeof(percent), "%u%%", unsigned(scene_feed::live_policy::DlssModeScale(
+            status.dlssMode == DlssMode::eDynamic ? DlssMode::eQuality : status.dlssMode) * 100.0 + 0.5));
         snprintf(text, sizeof(text), T("Set the game's screen percentage to %s"), percent);
         NoteDetail(Tone::Normal, text, T("Unreal Engine: r.ScreenPercentage in its Engine.ini, with r.TemporalAA.Upsampling=1"));
     }
@@ -4688,8 +4812,9 @@ void SceneFeedResolutionStatusRow(const scene_feed::live::Status& status)
     const char* label = T("DLSS quality");
     const char* why = status.resolutionWhy ? status.resolutionWhy : "";
     const char* unity = status.unityWhy ? status.unityWhy : "";
-    // statusgroups.1: applied while DLSS runs, the DLSS row above shows the size already.
-    if (!strcmp(why, "at_mode") && SceneFeedDlssRuns(status))
+    // statusgroups.1: applied while DLSS runs, the DLSS row above shows the size already. feeddynamic.1: and every one of the
+    // dynamic mode's, which is asked for in one frame and there in the next.
+    if ((!strcmp(why, "at_mode") || status.dynamicPercent) && SceneFeedDlssRuns(status))
         return;
     if (!strcmp(why, "at_mode"))
         StatusDetail(label, Tone::Good, T("Applied"), size);
@@ -4798,10 +4923,10 @@ void SceneFeedDlssNotes(const scene_feed::live::Status& status)
 {
     if (!SceneFeedDlssShown(status)) return;
     SceneFeedResolutionNotes(status);
-    // mipbias.1: a DirectX 12 game's samplers take the bias only as the game writes them.
-    if (status.mipBiasD3D12 && status.mipBiasHooked && status.mipBiasCenti)
-        Note(Tone::Normal, T("DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until "
-            "the game sets them up again, for example after loading a save."));
+    // mipbias.2: samplers built into a DirectX 12 game's root signatures are out of reach; every other one takes the bias.
+    if (status.mipBiasFixed && status.mipBiasHooked && status.mipBiasCenti)
+        Note(Tone::Normal, T("DirectX 12: this game has some texture settings built into its shaders. Those textures keep their own "
+            "mip bias while DLSS upscales."));
     // flat2d.4: beside the controls, where a pick would otherwise seem to do nothing. A 3D game's flat menu looks the same.
     if (status.seat == scene_feed::live_policy::Seat::eDlssg && status.dlssSwitch && status.depthEmpty
         && status.dlss == scene_feed::live_policy::DlssState::eWaitingDepth)
@@ -4821,6 +4946,191 @@ void SceneFeedDlssNotes(const scene_feed::live::Status& status)
     else if (!strcmp(status.dlssWhy, "dlss_not_downloaded"))
         Note(Tone::Pending, T("DLSS uses files that NVIDIA's driver downloads, and this PC could not get them. Update the "
             "NVIDIA driver, check the internet connection, then restart the game."));
+}
+
+// dlssquality.1: the DLSS quality of a game that has its own DLSS. Not beside the scene feed's row of the same name
+// (that game has no DLSS), and not under OptiScaler, whose ratio overrides do this.
+bool DlssQualityShown(const MfgUnlockReShadeSnapshot& snapshot, const scene_feed::live::Status& feed) noexcept
+{
+    return BackendUsesNativeFile() && !gXessUi.optiScaler && !SceneFeedDlssShown(feed) && !gDlssQualityUi.excluded
+        && (gDlssQualityUi.asked || snapshot.dlssSr.detected || snapshot.dlssRr.detected || gSavedDlssQuality != 0);
+}
+
+// snap.2: a size, on which the mouse catches at those of DLSS's own modes, and there it says which. What is typed or chosen with the keys stays as it is. The
+// text and the grab are drawn here: ImGui's would follow the mouse and not the catch.
+bool DlssSizeSlider(const char* id, int& percent, int least)
+{
+    constexpr int most = int(dynamic_resolution::kMostPercent);
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    const bool changed = ImGui::SliderInt(id, &percent, least, most, "");
+    ImGui::PopStyleColor(2);
+    percent = std::clamp(percent, least, most);
+    if (ImGui::TempInputIsActive(ImGui::GetItemID())) return changed;
+    const bool active = ImGui::IsItemActive();
+    if (changed && active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) percent = int(dynamic_resolution::Snap(uint32_t(percent)));
+
+    // Where ImGui has them (SliderBehaviorT).
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 from = ImGui::GetItemRectMin(), to = ImGui::GetItemRectMax();
+    const float room = to.x - from.x - 4.0f, grab = std::min(std::max(room / float(most - least + 1), style.GrabMinSize), room);
+    const auto at = [&](int value) { return from.x + 2.0f + 0.5f * grab + (room - grab) * float(value - least) / float(most - least); };
+    ImDrawList* const draw = ImGui::GetWindowDrawList();
+    const float x = at(percent);
+    draw->AddRectFilled(ImVec2(x - 0.5f * grab, from.y + 2.0f), ImVec2(x + 0.5f * grab, to.y - 2.0f),
+        ImGui::GetColorU32(active ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab), style.GrabRounding);
+    const char* const modes[] = {T("Ultra Performance"), T("Performance"), T("Balanced"), T("Quality"), "DLAA"};
+    static_assert(sizeof(modes) / sizeof(modes[0]) == dynamic_resolution::kStops.size());
+    const char* name = nullptr;
+    for (size_t n = 0; n != dynamic_resolution::kStops.size(); ++n)
+        if (percent == int(dynamic_resolution::kStops[n])) name = modes[n];
+    char text[96];
+    ImVec2 size;
+    // The name and the number, or the name alone where a language has a long one.
+    for (int form = name ? 0 : 2; form != 3; ++form)
+    {
+        if (form == 0) snprintf(text, sizeof(text), "%s (%d%%)", name, percent);
+        else if (form == 1) snprintf(text, sizeof(text), "%s", name);
+        else snprintf(text, sizeof(text), "%d%%", percent);
+        size = ImGui::CalcTextSize(text);
+        if (size.x <= to.x - from.x - 4.0f) break;
+    }
+    draw->AddText(ImVec2(IM_ROUND(0.5f * (from.x + to.x - size.x)), from.y + style.FramePadding.y), ImGui::GetColorU32(ImGuiCol_Text), text);
+    return changed;
+}
+
+// dlssquality.10: the dynamic mode's rows. Its target is Dynamic MFG's own, the same control in both places.
+void DlssDynamicRows()
+{
+    // XeMFG's Dynamic MFG has a target of its own, on its page: that one counts then.
+    if (!(gXessUi.xemfgStandalone && gXessUi.xemfgDynamic))
+    {
+        bool changed = false;
+        ControlRow(T("Dynamic target"));
+        changed |= ImGui::Checkbox(l10n::Label("Display refresh rate"), &gDynamicLockToRefreshRate);
+        if (!gDynamicLockToRefreshRate)
+        {
+            ControlRow(T("Target FPS"));
+            ImGui::DragInt("##dlssdynamictarget", &gDynamicCustomTargetFrameRate, 1.0f, 1, 1000, "%d FPS");
+            changed |= ImGui::IsItemDeactivatedAfterEdit();
+        }
+        HelpMarker(T("The frame rate on screen to hold, the same target as Dynamic MFG's. With frame generation the multiplier "
+            "comes first: the resolution only drops when the highest multiplier cannot reach the target, or when the game "
+            "itself renders fewer than 24 frames per second. It comes back first as well. With a fixed multiplier only the resolution changes."));
+        if (changed)
+        {
+            gDynamicCustomTargetFrameRate = std::clamp(gDynamicCustomTargetFrameRate, 1, 1000);
+            gDynamicTargetFrameRate = gDynamicLockToRefreshRate ? 0 : gDynamicCustomTargetFrameRate;
+            gDlssQualitySaveFailed = !NativeFilePersistPreset("dynamicTargetFrameRate", uint32_t(gDynamicTargetFrameRate));
+        }
+    }
+    const char* const names[2]{T("Lowest resolution"), T("Highest resolution")};
+    static const char* const ids[2]{"##dlssdynamiclow", "##dlssdynamichigh"};
+    static const char* const keys[2]{"dlssDynamicLow", "dlssDynamicHigh"};
+    for (int i = 0; i != 2; ++i)
+    {
+        int& held = gDlssDynamicHeld[i];
+        int percent = held ? held : int(i ? gSavedDlssDynamic.high : gSavedDlssDynamic.low);
+        ControlRow(names[i]);
+        const int least = int(i ? dynamic_resolution::kFinePercent : dynamic_resolution::kLeastPercent);
+        if (DlssSizeSlider(ids[i], percent, least)) held = percent;
+        const bool active = ImGui::IsItemActive();
+        const std::string help = std::string(i ? T("The most the game renders, as a share of the output's width and height. Above two thirds, DLSS presets L "
+                "and M need much more graphics memory.")
+            : T("The least the game renders, as a share of the output's width and height. Sizes below Performance are the last resort: the "
+                "resolution only goes there when Performance stays too slow for a few seconds."))
+            + "\n" + T("The slider catches on the sizes of DLSS's own modes and shows their names. Ctrl+click it to type any other size.");
+        HelpMarker(help.c_str());
+        if (!held || active) continue;
+        // The two ends never cross: the other one moves along.
+        const dynamic_resolution::Range range = i ? dynamic_resolution::Range{std::min(gSavedDlssDynamic.low, uint32_t(held)), uint32_t(held)}
+            : dynamic_resolution::Range{uint32_t(held), std::max(gSavedDlssDynamic.high, uint32_t(held))};
+        held = 0;
+        if (range == gSavedDlssDynamic) continue;
+        bool saved = true;
+        if (range.low != gSavedDlssDynamic.low) saved = NativeFilePersistPreset(keys[0], range.low) != FALSE;
+        if (saved && range.high != gSavedDlssDynamic.high) saved = NativeFilePersistPreset(keys[1], range.high) != FALSE;
+        gDlssQualitySaveFailed = !saved;
+        if (saved) gSavedDlssDynamic = range;
+    }
+}
+
+// Inside BeginStaleDisabled, before the preset row.
+void DlssQualityControlRows()
+{
+    const char* const labels[] = {T("Game"), "DLAA", T("Quality"), T("Balanced"), T("Performance"),
+        T("Ultra Performance"), T("Custom"), T("Dynamic")};
+    static_assert(sizeof(labels) / sizeof(labels[0]) == dlss_quality::kModes);
+    uint32_t value = gSavedDlssQuality;
+    ControlRow(T("DLSS quality"));
+    // Dynamic needs a game whose resolution changes at once; it stays in the list where it is saved.
+    constexpr uint32_t kDynamic = uint32_t(dlss_quality::Mode::eDynamic);
+    static_assert(kDynamic + 1 == dlss_quality::kModes);
+    if (ChoiceCombo("##dlssquality", value, labels, gDlssQualityUi.live || value == kDynamic ? kDynamic + 1 : kDynamic))
+    {
+        gDlssQualitySaveFailed = !NativeFilePersistPreset("dlssQuality", value);
+        if (!gDlssQualitySaveFailed) gSavedDlssQuality = value;
+    }
+    HelpMarker(T("The resolution this game renders at for DLSS. The mod answers when the game asks DLSS for its render "
+        "size, so the game's own menu keeps showing its own choice. Some games take a change at once, others when a "
+        "graphics setting changes or at the next start. Game leaves the choice to the game."));
+    if (gSavedDlssQuality == kDynamic) { DlssDynamicRows(); return; }
+    if (gSavedDlssQuality != uint32_t(dlss_quality::Mode::eCustom)) return;
+    int percent = gDlssQualityHeldPercent ? gDlssQualityHeldPercent : int(gSavedDlssQualityPercent);
+    ControlRow(T("Render resolution"));
+    if (ImGui::SliderInt("##dlssqualitypercent", &percent, int(dlss_quality::kMinPercent), int(dlss_quality::kMaxPercent),
+            "%d%%"))
+        gDlssQualityHeldPercent = std::clamp(percent, int(dlss_quality::kMinPercent), int(dlss_quality::kMaxPercent));
+    // Once, on release: a game that follows at once makes its render targets again for every new size.
+    if (gDlssQualityHeldPercent && !ImGui::IsItemActive())
+    {
+        const uint32_t picked = uint32_t(gDlssQualityHeldPercent);
+        gDlssQualityHeldPercent = 0;
+        if (picked != gSavedDlssQualityPercent)
+        {
+            gDlssQualitySaveFailed = !NativeFilePersistPreset("dlssQualityPercent", picked);
+            if (!gDlssQualitySaveFailed) gSavedDlssQualityPercent = picked;
+        }
+    }
+    HelpMarker(T("The share of the output's width and height that the game renders."));
+}
+
+void DlssQualityNotes()
+{
+    if (gDlssQualitySaveFailed) Note(Tone::Bad, "%s", T("The DLSS quality could not be saved."));
+    if (gSavedDlssQuality == 0) return;
+    switch (gDlssQualityUi.state)
+    {
+    case dlss_quality::State::eWaiting:
+        if (gDlssQualityUi.live) break;   // on its way: DLSS is made for the new size first, a tenth of a second
+        Note(Tone::Pending, "%s", T("The game takes this quality the next time it asks DLSS for its render size. If nothing "
+            "changes, change the DLSS quality in the game's options once, or restart the game."));
+        break;
+    case dlss_quality::State::eGameDecides:
+        Note(Tone::Dim, "%s", T("This game sets its render size by itself, so the DLSS quality here does not change it."));
+        break;
+    case dlss_quality::State::eNotOffered:
+        Note(Tone::Pending, "%s", T("DLSS does not offer this quality at this resolution. The game keeps its own."));
+        break;
+    default: break;
+    }
+}
+
+// How often the game asks DLSS for its render size, where a pick has to wait for that.
+void DlssQualityStatusRow()
+{
+    if (gDlssQualityUi.live) return;
+    const char* value = nullptr;
+    switch (gDlssQualityUi.cadence)
+    {
+    case dlss_quality::Cadence::eEveryFrame: value = T("Every frame"); break;
+    case dlss_quality::Cadence::eRegular: value = T("Regularly"); break;
+    case dlss_quality::Cadence::eOnChange: value = T("On a settings change"); break;
+    default: return;
+    }
+    char detail[96]{};
+    snprintf(detail, sizeof(detail), T("%u of %u frames"), gDlssQualityUi.askedFrames, gDlssQualityUi.window);
+    StatusDetail(T("Size requests"), Tone::Normal, value, detail);
 }
 
 // Status rows of the feed's DLSS controls, in their order. The reason codes (dlssWhy) are diagnostics and stay English.
@@ -4890,7 +5200,9 @@ void SceneFeedDlssStatusRows(const scene_feed::live::Status& status)
     }
 
     label = T("Sub-pixel jitter");
-    if (!SceneFeedSwitchOn(gSceneFeedJitter, status.jitterSwitch))
+    if (status.gameJitter)
+        StatusDetail(label, Tone::Good, T("Set by the game"), "");
+    else if (!SceneFeedSwitchOn(gSceneFeedJitter, status.jitterSwitch))
         StatusDetail(label, Tone::Dim, T("Off"), "");
     else if (status.jitterGivenUp)
         StatusDetail(label, Tone::Normal, T("Unavailable"), T("the game draws frames ahead"));
@@ -5042,6 +5354,13 @@ void SceneFeedGeneratorNotes(const scene_feed::live::Status& status, bool d3d11)
         Note(Tone::Pending, T("Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame "
             "Generation of its own, move that file out of the folder and restart the game."), status.refusalFile);
     if (!SceneFeedNeedsGenerator(status)) return;
+    // formatkept.1: the bridge left the game its own chain (live_bridge.cpp PictureFormatKept). No file is missing.
+    if (!strcmp(status.seatWhy, "picture_format_changed"))
+    {
+        Note(Tone::Bad, T("Another mod changes this game's picture format, as RenoDX does for HDR, so scene feed stays off. "
+            "Remove that mod to use DLSS and frame generation in this game."));
+        return;
+    }
     using scene_feed::live_policy::StartNote;
     using scene_feed::live_policy::StartNoteFor;
     // slota.1: the interposer ships with the mod and the rest comes from NVIDIA's driver cache; slota.2: NVIDIA's
@@ -5485,21 +5804,24 @@ void DrawXessPanel(const MfgUnlockReShadeSnapshot& snapshot, bool statusStale)
     const bool rayReconstructionShown = dlssUpscaling && RayReconstructionShown(snapshot);
     const MfgUnlockDlssFeature& dlssView = rayReconstructionShown ? snapshot.dlssRr : snapshot.dlssSr;
     if (feed.seat == scene_feed::live_policy::Seat::eOptiScaler) DrawOptiSceneFeed(nullptr, feed, statusStale);
-    if (dlssUpscaling || SceneFeedDlssShown(feed))
+    const bool dlssQuality = DlssQualityShown(snapshot, feed);
+    if (dlssUpscaling || dlssQuality || SceneFeedDlssShown(feed))
     {
         Section(rayReconstructionShown ? T("DLSS Ray Reconstruction") : T("DLSS Super Resolution"));
         if (BeginGrid("##xessdlsssr"))
         {
             SceneFeedDlssControlRows(feed);
-            if (dlssUpscaling)
+            if (dlssUpscaling || dlssQuality)
             {
                 BeginStaleDisabled(statusStale);
-                DlssPresetControlRow(dlssView, rayReconstructionShown, statusStale);
+                if (dlssQuality) DlssQualityControlRows();
+                if (dlssUpscaling) DlssPresetControlRow(dlssView, rayReconstructionShown, statusStale);
                 ImGui::EndDisabled();
             }
             ImGui::EndTable();
         }
         SceneFeedDlssNotes(feed);
+        if (dlssQuality) DlssQualityNotes();
         if (dlssUpscaling) DlssNotes(dlssView, rayReconstructionShown);
     }
 
@@ -5589,6 +5911,7 @@ void DrawXessPanel(const MfgUnlockReShadeSnapshot& snapshot, bool statusStale)
             StatusGroup(rayReconstructionShown ? T("DLSS Ray Reconstruction") : T("DLSS Super Resolution"));
             SceneFeedDlssStatusRows(feed);
             if (dlssUpscaling) DlssStatusRows(dlssView, rayReconstructionShown, SceneFeedDlssRuns(feed));
+            if (dlssQuality) DlssQualityStatusRow();
             // The readbacks of the panel's latency and display controls, under that section's title.
             StatusGroup(xemfgLatency ? T("Latency and display") : T("Display"));
             SceneFeedGameSpeedStatusRow(feed);
@@ -5803,6 +6126,7 @@ void OptiScalerTabPreset(const OptiPluginApi& ui, const MfgUnlockDlssFeature& vi
         items[i] = labels[i];
         if (values[i] == selected) current = i;
     }
+    if (selected == dlss_sr::kGameOrDriver && GameDriverLetter(view)[0]) items[0] = GameDriverPreset(GameDriverLetter(view));
     if (ui.Combo(rr ? T("RR preset") : T("SR preset"), &current, items, count, nullptr))
     {
         const BOOL saved = NativeFilePersistPreset(rr ? "dlssRrPreset" : "dlssSrPreset", values[current]);
@@ -5815,7 +6139,7 @@ void OptiScalerTabPreset(const OptiPluginApi& ui, const MfgUnlockDlssFeature& vi
     char detail[160]{};
     if (view.running)
     {
-        snprintf(detail, sizeof(detail), "%s: %s, %ux%u -> %ux%u", rr ? T("DLSS RR") : T("DLSS SR"), SrQualityName(view),
+        snprintf(detail, sizeof(detail), "%s: %ux%u -> %ux%u", rr ? T("DLSS RR") : T("DLSS SR"),
             view.renderWidth, view.renderHeight, view.outputWidth, view.outputHeight);
         ui.TextDisabled(detail);
     }
@@ -5850,6 +6174,7 @@ void OptiScalerTabDlssgPreset(const OptiPluginApi& ui, const MfgUnlockReShadeSna
     // Preset C greys out once the provider has shown it lacks C; a saved C still shows.
     const uint32_t unavailable = snapshot.dlssgPresetReadCount > 0 && !snapshot.dlssgPresetCAvailable ? 1u << 3 : 0u;
     int32_t current = std::clamp(gDlssgPreset, 0, 3);
+    if (current == 0 && DlssgGameDriverLetter(snapshot)[0]) items[0] = GameDriverPreset(DlssgGameDriverLetter(snapshot));
     ui.Disabled(stale || legacyPreset);
     if (OptiScalerTabCombo(ui, T("DLSS-G preset"), current, items, static_cast<int32_t>(std::size(items)), unavailable)
         && current != gDlssgPreset)
@@ -5870,14 +6195,15 @@ void OptiScalerTabDlssgPreset(const OptiPluginApi& ui, const MfgUnlockReShadeSna
     const uint32_t active = snapshot.dlssgPresetSelectionFrozen ? snapshot.dlssgPresetLatched : snapshot.dlssgPresetRequested;
     char value[32]{};
     snprintf(value, sizeof(value), T("Preset %s"), DlssgPresetName(active));
-    const char* detail = active == 0 ? T("managed by the game or driver")
+    char source[96]{};
+    const char* detail = active == 0 ? DlssgGameDriverSource(snapshot, source, sizeof(source))
         : active == 3 && snapshot.dlssgPresetReadCount > 0 && !snapshot.dlssgPresetCAvailable
             ? T("needs DLSS-G 310.9.16; game / driver in use")
         : snapshot.dlssgPresetObservedValid && snapshot.dlssgPresetObserved == active && snapshot.dlssgPresetOverrideReadCount > 0
             ? T("override supplied")
         : snapshot.dlssgPresetOverrideFailure != 0 ? T("override unavailable") : T("waiting for the provider");
     char line[160]{};
-    snprintf(line, sizeof(line), "DLSS-G: %s, %s", active == 0 ? T("Game / driver") : value, detail);
+    snprintf(line, sizeof(line), "DLSS-G: %s, %s", active == 0 ? GameDriverPreset(DlssgGameDriverLetter(snapshot)) : value, detail);
     ui.TextDisabled(line);
     if (gPresetSaveFailed) OptiScalerTabStatus(ui, Tone::Bad, T("The preset selection could not be saved."));
     char pending[256]{};
@@ -6468,6 +6794,8 @@ void OptiScalerTabDlss5(const OptiPluginApi& ui, const MfgUnlockReShadeSnapshot&
         snprintf(line, sizeof(line), "DLSSNR 0x%08X", snapshot.dlss5Result);
         OptiScalerTabStatus(ui, Tone::Bad, line);
     }
+    if (dlss5::LogExplains(static_cast<dlss5::State>(snapshot.dlss5State)))
+        ui.TextDisabled(T("The log file says what stopped DLSS 5."));
 }
 
 // portstatus.1: the XeFG fields the tab's card reads, copied right after this thread's own status read. Integers only,
@@ -7586,11 +7914,13 @@ void DrawSettings(reshade::api::effect_runtime* runtime)
         {
             SceneFeedDlssControlRows(feed);
             BeginStaleDisabled(statusStale);
+            if (DlssQualityShown(snapshot, feed)) DlssQualityControlRows();
             DlssPresetControlRow(dlssView, rayReconstructionShown, statusStale);
             ImGui::EndDisabled();
             ImGui::EndTable();
         }
         SceneFeedDlssNotes(feed);
+        if (DlssQualityShown(snapshot, feed)) DlssQualityNotes();
         DlssNotes(dlssView, rayReconstructionShown);
 
         Section(T("Latency and display"));
@@ -7734,6 +8064,7 @@ void DrawSettings(reshade::api::effect_runtime* runtime)
                 StatusGroup(rayReconstructionShown ? T("DLSS Ray Reconstruction") : T("DLSS Super Resolution"));
                 SceneFeedDlssStatusRows(feed);
                 DlssStatusRows(dlssView, rayReconstructionShown, SceneFeedDlssRuns(feed));
+                if (DlssQualityShown(snapshot, feed)) DlssQualityStatusRow();
                 // statusgroups.1: the readbacks of the Latency and display controls, after the DLSS rows.
                 StatusGroup(T("Latency and display"));
                 PresentationStatusRows(snapshot, statusStale);

@@ -14,6 +14,7 @@
 #include "xess/vulkan/vk_provider.h"
 #include "rtx_hair/vk_hair.h"
 #include "scene_feed/live.h"
+#include "scene_feed/vulkan_camera.h"
 #include "scene_feed/vulkan_front.h"
 #include "scene_feed/vulkan_observer.h"
 #include <backends/imgui_impl_vulkan.h>
@@ -615,6 +616,9 @@ struct CreateDeviceTag
             if (hair) rtx_hair::vk::DeviceCreated(std::move(hair), *output);
             if (front) scene_feed::vulkan_front::DeviceCreated(std::move(front), *output);
             if (scene_feed::live::Config().observeVulkan && scene_feed::vulkan_front::CanObserve(*output)) scene_feed::vulkan_observer::Open(*output);
+            if (const auto camera = scene_feed::live::Config().vulkanCamera; camera != scene_feed::live_policy::VulkanCamera::eOff
+                && scene_feed::live::Config().observeVulkan && scene_feed::vulkan_front::CanObserve(*output))
+                scene_feed::vulkan_camera::Open(*output, camera == scene_feed::live_policy::VulkanCamera::eUse);
         }
         return result;
     }
@@ -1050,6 +1054,10 @@ struct QueueSubmitTag
 {
     static VkResult Call(PFN_vkQueueSubmit original, VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence)
     {
+        // The camera first: a present that takes the inputs asks for theirs.
+        if (!gInsideOverlay && submits && scene_feed::vulkan_camera::Watching())
+            for (uint32_t index = 0; index < count; ++index)
+                scene_feed::vulkan_camera::Submitted(submits[index].pCommandBuffers, submits[index].commandBufferCount);
         if (!gInsideOverlay && submits && scene_feed::vulkan_front::WatchesSubmits())
             for (uint32_t index = 0; index < count; ++index)
                 scene_feed::vulkan_front::Submitting(submits[index].pCommandBuffers, submits[index].commandBufferCount,
@@ -1061,7 +1069,9 @@ struct QueueSubmit2Tag
 {
     static VkResult Call(PFN_vkQueueSubmit2KHR original, VkQueue queue, uint32_t count, const VkSubmitInfo2KHR* submits, VkFence fence)
     {
-        if (!gInsideOverlay && submits && scene_feed::vulkan_front::WatchesSubmits())
+        const bool camera = !gInsideOverlay && submits && scene_feed::vulkan_camera::Watching();
+        const bool front = !gInsideOverlay && submits && scene_feed::vulkan_front::WatchesSubmits();
+        if (camera || front)
             try
             {
                 std::vector<VkCommandBuffer> commands;
@@ -1074,8 +1084,10 @@ struct QueueSubmit2Tag
                         commands.push_back(submits[index].pCommandBufferInfos[at].commandBuffer);
                     for (uint32_t at = 0; at < submits[index].signalSemaphoreInfoCount; ++at)
                         signals.push_back(submits[index].pSignalSemaphoreInfos[at].semaphore);
-                    scene_feed::vulkan_front::Submitting(commands.data(), static_cast<uint32_t>(commands.size()),
-                        signals.data(), static_cast<uint32_t>(signals.size()));
+                    if (camera) scene_feed::vulkan_camera::Submitted(commands.data(), static_cast<uint32_t>(commands.size()));
+                    if (front)
+                        scene_feed::vulkan_front::Submitting(commands.data(), static_cast<uint32_t>(commands.size()),
+                            signals.data(), static_cast<uint32_t>(signals.size()));
                 }
             }
             catch (...) {}
@@ -1085,6 +1097,16 @@ struct QueueSubmit2Tag
 // V1.8.1: the scene feed's observer (scene_feed/vulkan_observer.h). Installed only where its feed may take the game
 // (Wrap), and passed straight on for anything but the device it follows.
 namespace observer = scene_feed::vulkan_observer;
+// V1.8.2: and the camera's reader (scene_feed/vulkan_camera.h), which follows the same passes and draws whether the
+// observer counts them or not.
+namespace camera = scene_feed::vulkan_camera;
+template<typename Info> void CameraPass(VkCommandBuffer command, const Info& info) noexcept
+{
+    VkImage depth = VK_NULL_HANDLE;
+    uint32_t width = 0, height = 0;
+    observer::DepthOf(info, depth, width, height);
+    camera::PassBegins(command, depth, width, height);
+}
 struct ObservedCreateImageTag
 {
     static VkResult Call(PFN_vkCreateImage original, VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* allocator, VkImage* image)
@@ -1189,6 +1211,7 @@ struct ObservedBeginTag
     {
         const VkResult result = original(command, info);
         if (!gInsideOverlay && result == VK_SUCCESS && observer::Counting()) observer::Begun(command);
+        if (!gInsideOverlay && result == VK_SUCCESS && camera::Watching()) camera::Begun(command, info);
         return result;
     }
 };
@@ -1197,6 +1220,7 @@ struct ObservedBeginPassTag
     static void Call(PFN_vkCmdBeginRenderPass original, VkCommandBuffer command, const VkRenderPassBeginInfo* info, VkSubpassContents contents)
     {
         if (!gInsideOverlay && info && observer::Counting()) observer::PassBegins(command, *info);
+        if (!gInsideOverlay && info && camera::Watching()) CameraPass(command, *info);
         original(command, info, contents);
     }
 };
@@ -1205,6 +1229,7 @@ struct ObservedBeginPass2Tag
     static void Call(PFN_vkCmdBeginRenderPass2 original, VkCommandBuffer command, const VkRenderPassBeginInfo* info, const VkSubpassBeginInfo* subpass)
     {
         if (!gInsideOverlay && info && observer::Counting()) observer::PassBegins(command, *info);
+        if (!gInsideOverlay && info && camera::Watching()) CameraPass(command, *info);
         original(command, info, subpass);
     }
 };
@@ -1214,6 +1239,7 @@ struct ObservedEndPassTag
     {
         original(command);
         if (!gInsideOverlay && observer::Counting()) observer::Ended(command);
+        if (!gInsideOverlay && camera::Watching()) camera::PassEnds(command);
     }
 };
 struct ObservedEndPass2Tag
@@ -1222,12 +1248,14 @@ struct ObservedEndPass2Tag
     {
         original(command, info);
         if (!gInsideOverlay && observer::Counting()) observer::Ended(command);
+        if (!gInsideOverlay && camera::Watching()) camera::PassEnds(command);
     }
 };
 struct ObservedBeginRenderingTag
 {
     static void Call(PFN_vkCmdBeginRendering original, VkCommandBuffer command, const VkRenderingInfo* info)
     {
+        if (!gInsideOverlay && info && camera::Watching()) CameraPass(command, *info);
         if (gInsideOverlay || !info || !observer::Counting()) { original(command, info); return; }
         VkRenderingInfo edited;
         VkRenderingAttachmentInfo depth;
@@ -1241,6 +1269,7 @@ struct ObservedEndRenderingTag
     {
         original(command);
         if (!gInsideOverlay && observer::Counting()) observer::Ended(command);
+        if (!gInsideOverlay && camera::Watching()) camera::PassEnds(command);
     }
 };
 // One tag for every kind of draw: an indirect one counts as many as it may draw, an indirect-count one as one.
@@ -1250,6 +1279,7 @@ template<uint32_t Kind> struct ObservedDrawTag
     {
         original(command, args...);
         if (observer::Counting() && !gInsideOverlay) observer::Drawn(command, Count(args...));
+        if (camera::Watching() && !gInsideOverlay) camera::Drawn(command, Count(args...));
     }
 private:
     template<typename... Args> static uint32_t Count([[maybe_unused]] Args... args) noexcept
@@ -1265,6 +1295,7 @@ struct ObservedDrawMultiTag
     {
         original(command, draws, info, instances, first, stride);
         if (observer::Counting() && !gInsideOverlay) observer::Drawn(command, draws);
+        if (camera::Watching() && !gInsideOverlay) camera::Drawn(command, draws);
     }
 };
 struct ObservedDrawMultiIndexedTag
@@ -1274,6 +1305,7 @@ struct ObservedDrawMultiIndexedTag
     {
         original(command, draws, info, instances, first, stride, offset);
         if (observer::Counting() && !gInsideOverlay) observer::Drawn(command, draws);
+        if (camera::Watching() && !gInsideOverlay) camera::Drawn(command, draws);
     }
 };
 struct ObservedClearAttachmentsTag
@@ -1293,6 +1325,302 @@ struct ObservedClearDepthTag
         if (!gInsideOverlay && value && observer::Counting()) observer::ClearedDepth(image, value->depth);
     }
 };
+// ---- the camera's reader: the game's memory, buffers and descriptors, followed from the device's creation on (Follows), and
+// what its command buffers bind and copy while the feed presents (Watching). Nothing of the game's is changed.
+struct CameraMapTag
+{
+    static VkResult Call(PFN_vkMapMemory original, VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** data)
+    {
+        const VkResult result = original(device, memory, offset, size, flags, data);
+        if (!gInsideOverlay && result == VK_SUCCESS && data && camera::Follows()) camera::Mapped(memory, offset, size, *data);
+        return result;
+    }
+};
+struct CameraMap2Tag
+{
+    static VkResult Call(PFN_vkMapMemory2 original, VkDevice device, const VkMemoryMapInfo* info, void** data)
+    {
+        const VkResult result = original(device, info, data);
+        if (!gInsideOverlay && result == VK_SUCCESS && info && data && camera::Follows()) camera::Mapped(info->memory, info->offset, info->size, *data);
+        return result;
+    }
+};
+struct CameraUnmapTag
+{
+    static void Call(PFN_vkUnmapMemory original, VkDevice device, VkDeviceMemory memory)
+    {
+        if (!gInsideOverlay && camera::Follows()) camera::Unmapped(memory);
+        original(device, memory);
+    }
+};
+struct CameraUnmap2Tag
+{
+    static VkResult Call(PFN_vkUnmapMemory2 original, VkDevice device, const VkMemoryUnmapInfo* info)
+    {
+        if (!gInsideOverlay && info && camera::Follows()) camera::Unmapped(info->memory);
+        return original(device, info);
+    }
+};
+struct CameraFreeMemoryTag              // which unmaps it too
+{
+    static void Call(PFN_vkFreeMemory original, VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator)
+    {
+        if (!gInsideOverlay && camera::Follows()) camera::Unmapped(memory);
+        original(device, memory, allocator);
+    }
+};
+struct CameraCreateBufferTag
+{
+    static VkResult Call(PFN_vkCreateBuffer original, VkDevice device, const VkBufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkBuffer* buffer)
+    {
+        const VkResult result = original(device, info, allocator, buffer);
+        if (!gInsideOverlay && result == VK_SUCCESS && info && buffer && camera::Follows()) camera::BufferCreated(*info, *buffer);
+        return result;
+    }
+};
+struct CameraDestroyBufferTag
+{
+    static void Call(PFN_vkDestroyBuffer original, VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator)
+    {
+        if (!gInsideOverlay && camera::Follows()) camera::BufferDestroyed(buffer);
+        original(device, buffer, allocator);
+    }
+};
+struct CameraBindBufferTag
+{
+    static VkResult Call(PFN_vkBindBufferMemory original, VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
+    {
+        const VkResult result = original(device, buffer, memory, offset);
+        if (!gInsideOverlay && result == VK_SUCCESS && camera::Follows()) camera::BufferBound(buffer, memory, offset);
+        return result;
+    }
+};
+struct CameraBindBuffer2Tag
+{
+    static VkResult Call(PFN_vkBindBufferMemory2 original, VkDevice device, uint32_t count, const VkBindBufferMemoryInfo* infos)
+    {
+        const VkResult result = original(device, count, infos);
+        if (!gInsideOverlay && result == VK_SUCCESS && infos && camera::Follows())
+            for (uint32_t i = 0; i < count; ++i) camera::BufferBound(infos[i].buffer, infos[i].memory, infos[i].memoryOffset);
+        return result;
+    }
+};
+struct CameraBufferAddressTag
+{
+    static VkDeviceAddress Call(PFN_vkGetBufferDeviceAddress original, VkDevice device, const VkBufferDeviceAddressInfo* info)
+    {
+        const VkDeviceAddress address = original(device, info);
+        if (!gInsideOverlay && info && camera::Follows()) camera::BufferAddress(info->buffer, address);
+        return address;
+    }
+};
+struct CameraCreateLayoutTag
+{
+    static VkResult Call(PFN_vkCreateDescriptorSetLayout original, VkDevice device, const VkDescriptorSetLayoutCreateInfo* info, const VkAllocationCallbacks* allocator,
+        VkDescriptorSetLayout* layout)
+    {
+        const VkResult result = original(device, info, allocator, layout);
+        if (!gInsideOverlay && result == VK_SUCCESS && info && layout && camera::Follows()) camera::LayoutCreated(*info, *layout);
+        return result;
+    }
+};
+struct CameraDestroyLayoutTag
+{
+    static void Call(PFN_vkDestroyDescriptorSetLayout original, VkDevice device, VkDescriptorSetLayout layout, const VkAllocationCallbacks* allocator)
+    {
+        if (!gInsideOverlay && camera::Follows()) camera::LayoutDestroyed(layout);
+        original(device, layout, allocator);
+    }
+};
+struct CameraAllocateSetsTag
+{
+    static VkResult Call(PFN_vkAllocateDescriptorSets original, VkDevice device, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* sets)
+    {
+        const VkResult result = original(device, info, sets);
+        if (!gInsideOverlay && result == VK_SUCCESS && info && sets && camera::Follows()) camera::SetsAllocated(*info, sets);
+        return result;
+    }
+};
+struct CameraUpdateSetsTag
+{
+    static void Call(PFN_vkUpdateDescriptorSets original, VkDevice device, uint32_t writes, const VkWriteDescriptorSet* write, uint32_t copies, const VkCopyDescriptorSet* copy)
+    {
+        original(device, writes, write, copies, copy);
+        if (!gInsideOverlay && camera::Follows()) camera::SetsWritten(writes, write, copies, copy);
+    }
+};
+struct CameraCreateTemplateTag
+{
+    static VkResult Call(PFN_vkCreateDescriptorUpdateTemplate original, VkDevice device, const VkDescriptorUpdateTemplateCreateInfo* info,
+        const VkAllocationCallbacks* allocator, VkDescriptorUpdateTemplate* made)
+    {
+        const VkResult result = original(device, info, allocator, made);
+        if (!gInsideOverlay && result == VK_SUCCESS && info && made && camera::Follows()) camera::TemplateCreated(*info, *made);
+        return result;
+    }
+};
+struct CameraDestroyTemplateTag
+{
+    static void Call(PFN_vkDestroyDescriptorUpdateTemplate original, VkDevice device, VkDescriptorUpdateTemplate gone, const VkAllocationCallbacks* allocator)
+    {
+        if (!gInsideOverlay && camera::Follows()) camera::TemplateDestroyed(gone);
+        original(device, gone, allocator);
+    }
+};
+struct CameraUpdateByTemplateTag
+{
+    static void Call(PFN_vkUpdateDescriptorSetWithTemplate original, VkDevice device, VkDescriptorSet set, VkDescriptorUpdateTemplate by, const void* data)
+    {
+        original(device, set, by, data);
+        if (!gInsideOverlay && camera::Follows()) camera::SetWritten(set, by, data);
+    }
+};
+constexpr VkShaderStageFlags kDrawStages = VK_SHADER_STAGE_ALL_GRAPHICS | 0x40u | 0x80u;     // and the task and mesh shaders'
+struct CameraBindSetsTag
+{
+    static void Call(PFN_vkCmdBindDescriptorSets original, VkCommandBuffer command, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first, uint32_t count,
+        const VkDescriptorSet* sets, uint32_t offsets, const uint32_t* offset)
+    {
+        original(command, point, layout, first, count, sets, offsets, offset);
+        if (camera::Watching() && !gInsideOverlay && (point == VK_PIPELINE_BIND_POINT_GRAPHICS || point == VK_PIPELINE_BIND_POINT_COMPUTE))
+            camera::SetsBound(command, point == VK_PIPELINE_BIND_POINT_COMPUTE, first, count, sets, offsets, offset);
+    }
+};
+struct CameraBindSets2Tag
+{
+    static void Call(PFN_vkCmdBindDescriptorSets2 original, VkCommandBuffer command, const VkBindDescriptorSetsInfo* info)
+    {
+        original(command, info);
+        if (!info || !camera::Watching() || gInsideOverlay) return;
+        for (const bool compute : {false, true})
+            if (info->stageFlags & (compute ? VkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT) : kDrawStages))
+                camera::SetsBound(command, compute, info->firstSet, info->descriptorSetCount, info->pDescriptorSets, info->dynamicOffsetCount, info->pDynamicOffsets);
+    }
+};
+struct CameraPushSetTag
+{
+    static void Call(PFN_vkCmdPushDescriptorSetKHR original, VkCommandBuffer command, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t set, uint32_t writes,
+        const VkWriteDescriptorSet* write)
+    {
+        original(command, point, layout, set, writes, write);
+        if (camera::Watching() && !gInsideOverlay && point == VK_PIPELINE_BIND_POINT_GRAPHICS) camera::SetPushed(command, set, writes, write);
+    }
+};
+struct CameraPushSet2Tag
+{
+    static void Call(PFN_vkCmdPushDescriptorSet2 original, VkCommandBuffer command, const VkPushDescriptorSetInfo* info)
+    {
+        original(command, info);
+        if (info && camera::Watching() && !gInsideOverlay && (info->stageFlags & kDrawStages))
+            camera::SetPushed(command, info->set, info->descriptorWriteCount, info->pDescriptorWrites);
+    }
+};
+struct CameraPushByTemplateTag
+{
+    static void Call(PFN_vkCmdPushDescriptorSetWithTemplateKHR original, VkCommandBuffer command, VkDescriptorUpdateTemplate by, VkPipelineLayout layout, uint32_t set,
+        const void* data)
+    {
+        original(command, by, layout, set, data);
+        if (camera::Watching() && !gInsideOverlay) camera::SetPushed(command, set, by, data);
+    }
+};
+struct CameraPushByTemplate2Tag
+{
+    static void Call(PFN_vkCmdPushDescriptorSetWithTemplate2 original, VkCommandBuffer command, const VkPushDescriptorSetWithTemplateInfo* info)
+    {
+        original(command, info);
+        if (info && camera::Watching() && !gInsideOverlay) camera::SetPushed(command, info->set, info->descriptorUpdateTemplate, info->pData);
+    }
+};
+struct CameraPushConstantsTag
+{
+    static void Call(PFN_vkCmdPushConstants original, VkCommandBuffer command, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset, uint32_t size,
+        const void* values)
+    {
+        original(command, layout, stages, offset, size, values);
+        if (camera::Watching() && !gInsideOverlay && (stages & kDrawStages)) camera::Pushed(command, offset, size, values);
+    }
+};
+struct CameraPushConstants2Tag
+{
+    static void Call(PFN_vkCmdPushConstants2 original, VkCommandBuffer command, const VkPushConstantsInfo* info)
+    {
+        original(command, info);
+        if (info && camera::Watching() && !gInsideOverlay && (info->stageFlags & kDrawStages)) camera::Pushed(command, info->offset, info->size, info->pValues);
+    }
+};
+struct CameraViewportTag
+{
+    static void Call(PFN_vkCmdSetViewport original, VkCommandBuffer command, uint32_t first, uint32_t count, const VkViewport* viewports)
+    {
+        original(command, first, count, viewports);
+        if (camera::Watching() && !gInsideOverlay && !first && count && viewports) camera::ViewportSet(command, viewports[0]);
+    }
+};
+struct CameraViewportsTag
+{
+    static void Call(PFN_vkCmdSetViewportWithCountEXT original, VkCommandBuffer command, uint32_t count, const VkViewport* viewports)
+    {
+        original(command, count, viewports);
+        if (camera::Watching() && !gInsideOverlay && count && viewports) camera::ViewportSet(command, viewports[0]);
+    }
+};
+struct CameraCopyBufferTag
+{
+    static void Call(PFN_vkCmdCopyBuffer original, VkCommandBuffer command, VkBuffer from, VkBuffer to, uint32_t count, const VkBufferCopy* regions)
+    {
+        original(command, from, to, count, regions);
+        if (camera::Watching() && !gInsideOverlay) camera::Copied(command, from, to, count, regions);
+    }
+};
+struct CameraCopyBuffer2Tag
+{
+    static void Call(PFN_vkCmdCopyBuffer2KHR original, VkCommandBuffer command, const VkCopyBufferInfo2KHR* info)
+    {
+        original(command, info);
+        if (!info || !info->pRegions || !camera::Watching() || gInsideOverlay) return;
+        for (uint32_t i = 0; i < info->regionCount; ++i)
+        {
+            const VkBufferCopy region{info->pRegions[i].srcOffset, info->pRegions[i].dstOffset, info->pRegions[i].size};
+            camera::Copied(command, info->srcBuffer, info->dstBuffer, 1, &region);
+        }
+    }
+};
+struct CameraUpdateBufferTag
+{
+    static void Call(PFN_vkCmdUpdateBuffer original, VkCommandBuffer command, VkBuffer to, VkDeviceSize offset, VkDeviceSize size, const void* data)
+    {
+        original(command, to, offset, size, data);
+        if (camera::Watching() && !gInsideOverlay) camera::Updated(command, to, offset, size, data);
+    }
+};
+// Seen for the log alone: constants in these are not found. The extensions are newer than the pinned headers.
+struct CameraDescriptorBuffersTag
+{
+    template<typename Fn> static void Call(Fn original, VkCommandBuffer command, uint32_t count, const void* infos)
+    {
+        original(command, count, infos);
+        if (camera::Watching() && !gInsideOverlay) camera::Unread(camera::Way::eDescriptorBuffer);
+    }
+};
+struct CameraDescriptorHeapTag
+{
+    template<typename Fn> static void Call(Fn original, VkCommandBuffer command, const void* info)
+    {
+        original(command, info);
+        if (camera::Watching() && !gInsideOverlay) camera::Unread(camera::Way::eDescriptorHeap);
+    }
+};
+struct CameraGeneratedTag               // draws all the same, with the constants bound here
+{
+    template<typename Fn> static void Call(Fn original, VkCommandBuffer command, VkBool32 prepared, const void* info)
+    {
+        original(command, prepared, info);
+        if (!camera::Watching() || gInsideOverlay) return;
+        camera::Unread(camera::Way::eGeneratedCommands);
+        camera::Drawn(command, 1);
+    }
+};
 struct ExecuteCommandsTag
 {
     static void Call(PFN_vkCmdExecuteCommands original, VkCommandBuffer primary, uint32_t count, const VkCommandBuffer* secondaries)
@@ -1300,6 +1628,7 @@ struct ExecuteCommandsTag
         if (!gInsideOverlay && scene_feed::vulkan_front::WatchesSubmits())
             scene_feed::vulkan_front::Executing(primary, secondaries, count);
         if (!gInsideOverlay && observer::Counting()) observer::Executed(primary, secondaries, count);
+        if (!gInsideOverlay && camera::Watching()) camera::Executed(primary, secondaries, count);
         original(primary, count, secondaries);
     }
 };
@@ -1387,6 +1716,11 @@ PFN_vkVoidFunction Wrap(const char* name, PFN_vkVoidFunction original)
     if (strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0)
         original = reinterpret_cast<PFN_vkVoidFunction>(HookFamily<EnumerateDeviceExtensionsTag, VkResult, VkPhysicalDevice,
             const char*, uint32_t*, VkExtensionProperties*>::Bind(reinterpret_cast<void*>(original), false));
+    // vkcamera.2: and the scene feed's of this one. Universal hair is asked for by default, and its wrapper took the entry alone:
+    // neither the observer nor the camera's reader ever saw a command buffer begin (Enshrouded, 26 Dec 2026).
+    if (strcmp(name, "vkBeginCommandBuffer") == 0 && scene_feed::live::VulkanPrepared() && scene_feed::live::Config().observeVulkan)
+        original = reinterpret_cast<PFN_vkVoidFunction>(HookFamily<ObservedBeginTag, VkResult, VkCommandBuffer,
+            const VkCommandBufferBeginInfo*>::Bind(reinterpret_cast<void*>(original), false));
     // vkhair.4: universal hair's entries, whatever else the overlay wraps; each passes through on devices it
     // does not convert.
     if (const auto hair = rtx_hair::vk::Wrap(name, original); hair != original) return hair;
@@ -1490,6 +1824,49 @@ PFN_vkVoidFunction Wrap(const char* name, PFN_vkVoidFunction original)
         MFG_VK_WRAP("vkCmdDrawMultiIndexedEXT", ObservedDrawMultiIndexedTag, void, VkCommandBuffer, uint32_t, const VkMultiDrawIndexedInfoEXT*, uint32_t, uint32_t, uint32_t, const int32_t*)
         MFG_VK_WRAP("vkCmdClearAttachments", ObservedClearAttachmentsTag, void, VkCommandBuffer, uint32_t, const VkClearAttachment*, uint32_t, const VkClearRect*)
         MFG_VK_WRAP("vkCmdClearDepthStencilImage", ObservedClearDepthTag, void, VkCommandBuffer, VkImage, VkImageLayout, const VkClearDepthStencilValue*, uint32_t, const VkImageSubresourceRange*)
+    }
+    if (scene_feed::live::VulkanPrepared() && scene_feed::live::Config().observeVulkan
+        && scene_feed::live::Config().vulkanCamera != scene_feed::live_policy::VulkanCamera::eOff)
+    {
+        MFG_VK_WRAP("vkMapMemory", CameraMapTag, VkResult, VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void**)
+        MFG_VK_WRAP("vkUnmapMemory", CameraUnmapTag, void, VkDevice, VkDeviceMemory)
+        MFG_VK_WRAP("vkFreeMemory", CameraFreeMemoryTag, void, VkDevice, VkDeviceMemory, const VkAllocationCallbacks*)
+        MFG_VK_WRAP("vkCreateBuffer", CameraCreateBufferTag, VkResult, VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer*)
+        MFG_VK_WRAP("vkDestroyBuffer", CameraDestroyBufferTag, void, VkDevice, VkBuffer, const VkAllocationCallbacks*)
+        MFG_VK_WRAP("vkBindBufferMemory", CameraBindBufferTag, VkResult, VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize)
+        MFG_VK_WRAP("vkCreateDescriptorSetLayout", CameraCreateLayoutTag, VkResult, VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout*)
+        MFG_VK_WRAP("vkDestroyDescriptorSetLayout", CameraDestroyLayoutTag, void, VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*)
+        MFG_VK_WRAP("vkAllocateDescriptorSets", CameraAllocateSetsTag, VkResult, VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*)
+        MFG_VK_WRAP("vkUpdateDescriptorSets", CameraUpdateSetsTag, void, VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const VkCopyDescriptorSet*)
+        MFG_VK_WRAP("vkCmdBindDescriptorSets", CameraBindSetsTag, void, VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*)
+        MFG_VK_WRAP("vkCmdPushConstants", CameraPushConstantsTag, void, VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*)
+        MFG_VK_WRAP("vkCmdSetViewport", CameraViewportTag, void, VkCommandBuffer, uint32_t, uint32_t, const VkViewport*)
+        MFG_VK_WRAP("vkCmdCopyBuffer", CameraCopyBufferTag, void, VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*)
+        MFG_VK_WRAP("vkCmdUpdateBuffer", CameraUpdateBufferTag, void, VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*)
+        MFG_VK_WRAP("vkCmdBindDescriptorBuffersEXT", CameraDescriptorBuffersTag, void, VkCommandBuffer, uint32_t, const void*)
+        MFG_VK_WRAP("vkCmdBindResourceHeapEXT", CameraDescriptorHeapTag, void, VkCommandBuffer, const void*)
+        MFG_VK_WRAP("vkCmdExecuteGeneratedCommandsEXT", CameraGeneratedTag, void, VkCommandBuffer, VkBool32, const void*)
+        // Under the names they had as extensions too.
+#define MFG_VK_WRAP_ALSO(first, second, Tag, Result, ...) \
+        MFG_VK_WRAP(first, Tag, Result, __VA_ARGS__) \
+        MFG_VK_WRAP(second, Tag, Result, __VA_ARGS__)
+        MFG_VK_WRAP_ALSO("vkMapMemory2", "vkMapMemory2KHR", CameraMap2Tag, VkResult, VkDevice, const VkMemoryMapInfo*, void**)
+        MFG_VK_WRAP_ALSO("vkUnmapMemory2", "vkUnmapMemory2KHR", CameraUnmap2Tag, VkResult, VkDevice, const VkMemoryUnmapInfo*)
+        MFG_VK_WRAP_ALSO("vkBindBufferMemory2", "vkBindBufferMemory2KHR", CameraBindBuffer2Tag, VkResult, VkDevice, uint32_t, const VkBindBufferMemoryInfo*)
+        MFG_VK_WRAP_ALSO("vkGetBufferDeviceAddress", "vkGetBufferDeviceAddressKHR", CameraBufferAddressTag, VkDeviceAddress, VkDevice, const VkBufferDeviceAddressInfo*)
+        MFG_VK_WRAP("vkGetBufferDeviceAddressEXT", CameraBufferAddressTag, VkDeviceAddress, VkDevice, const VkBufferDeviceAddressInfo*)
+        MFG_VK_WRAP_ALSO("vkCreateDescriptorUpdateTemplate", "vkCreateDescriptorUpdateTemplateKHR", CameraCreateTemplateTag, VkResult, VkDevice, const VkDescriptorUpdateTemplateCreateInfo*, const VkAllocationCallbacks*, VkDescriptorUpdateTemplate*)
+        MFG_VK_WRAP_ALSO("vkDestroyDescriptorUpdateTemplate", "vkDestroyDescriptorUpdateTemplateKHR", CameraDestroyTemplateTag, void, VkDevice, VkDescriptorUpdateTemplate, const VkAllocationCallbacks*)
+        MFG_VK_WRAP_ALSO("vkUpdateDescriptorSetWithTemplate", "vkUpdateDescriptorSetWithTemplateKHR", CameraUpdateByTemplateTag, void, VkDevice, VkDescriptorSet, VkDescriptorUpdateTemplate, const void*)
+        MFG_VK_WRAP_ALSO("vkCmdBindDescriptorSets2", "vkCmdBindDescriptorSets2KHR", CameraBindSets2Tag, void, VkCommandBuffer, const VkBindDescriptorSetsInfo*)
+        MFG_VK_WRAP_ALSO("vkCmdPushConstants2", "vkCmdPushConstants2KHR", CameraPushConstants2Tag, void, VkCommandBuffer, const VkPushConstantsInfo*)
+        MFG_VK_WRAP_ALSO("vkCmdPushDescriptorSet", "vkCmdPushDescriptorSetKHR", CameraPushSetTag, void, VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t, const VkWriteDescriptorSet*)
+        MFG_VK_WRAP_ALSO("vkCmdPushDescriptorSet2", "vkCmdPushDescriptorSet2KHR", CameraPushSet2Tag, void, VkCommandBuffer, const VkPushDescriptorSetInfo*)
+        MFG_VK_WRAP_ALSO("vkCmdPushDescriptorSetWithTemplate", "vkCmdPushDescriptorSetWithTemplateKHR", CameraPushByTemplateTag, void, VkCommandBuffer, VkDescriptorUpdateTemplate, VkPipelineLayout, uint32_t, const void*)
+        MFG_VK_WRAP_ALSO("vkCmdPushDescriptorSetWithTemplate2", "vkCmdPushDescriptorSetWithTemplate2KHR", CameraPushByTemplate2Tag, void, VkCommandBuffer, const VkPushDescriptorSetWithTemplateInfo*)
+        MFG_VK_WRAP_ALSO("vkCmdSetViewportWithCount", "vkCmdSetViewportWithCountEXT", CameraViewportsTag, void, VkCommandBuffer, uint32_t, const VkViewport*)
+        MFG_VK_WRAP_ALSO("vkCmdCopyBuffer2", "vkCmdCopyBuffer2KHR", CameraCopyBuffer2Tag, void, VkCommandBuffer, const VkCopyBufferInfo2KHR*)
+#undef MFG_VK_WRAP_ALSO
     }
 #define MFG_VK_HOST_WRAP(nameLiteral, Tag, Result, ...) \
     if (strcmp(name, nameLiteral) == 0) { \

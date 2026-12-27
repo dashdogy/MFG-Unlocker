@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <algorithm>
 
@@ -21,6 +22,9 @@ class VertexRecording
     bool detached_{}, uncertain_{};
     std::atomic<bool> sealed_{};
     mutable std::atomic<bool> completedOnce_{}, retained_{};
+    // For OneQueue, from any thread: the queue's fence, whether that is unclear, and whether the recording is over.
+    std::atomic<const void*> queue_{};
+    std::atomic<bool> unclear_{}, over_{};
     void Seal() noexcept
     {
         if (!detached_ || pending_) return;
@@ -32,7 +36,12 @@ public:
     // combine two queues' values or trust a partially observed submission.
     void Submit(void* fence, ReadFence completed) noexcept
     {
-        if (!fence || !completed || (fence_ && fence_ != fence)) uncertain_ = true;
+        if (!fence || !completed || (fence_ && fence_ != fence))
+        {
+            uncertain_ = true;
+            unclear_.store(true, std::memory_order_release);
+        }
+        else queue_.store(fence, std::memory_order_release);
         ++pending_;
         fence_ = fence;
         completed_ = completed;
@@ -44,8 +53,11 @@ public:
         if (value > value_) value_ = value;
         Seal();
     }
-    void MarkUncertain() noexcept { uncertain_ = true; }
-    void Detach() noexcept { detached_ = true; Seal(); }
+    void MarkUncertain() noexcept { uncertain_ = true; unclear_.store(true, std::memory_order_release); }
+    void Detach() noexcept { detached_ = true; Seal(); over_.store(true, std::memory_order_release); }
+    const void* Queue() const noexcept { return queue_.load(std::memory_order_acquire); }
+    bool Unclear() const noexcept { return unclear_.load(std::memory_order_acquire); }
+    bool Over() const noexcept { return over_.load(std::memory_order_acquire); }
     bool Retained() const noexcept { return retained_.load(std::memory_order_acquire); }
     bool Completed() const noexcept
     {
@@ -81,9 +93,54 @@ public:
     }
 };
 
+// hairshare.1: whether every hair build of one kind of command list goes to the same queue. The GPU works a queue off in order, so there one buffer
+// can hold the converted vertices of one hair model after the other, with the barriers each build has anyway. On two queues they could overlap. Not
+// taken for granted: some recordings have to be seen on their queue first, and the first one on another, or that cannot be told, ends it for good.
+class OneQueue
+{
+    struct Seen { VertexUse use; bool counted{}; };
+    std::vector<Seen> seen_; // recordings that are not over yet
+    const void* queue_{};
+    uint32_t count_{};
+    bool refused_{};
+    void Refuse() noexcept { refused_ = true; seen_.clear(); }
+public:
+    static constexpr uint32_t kRecordings = 30;
+    static constexpr size_t kMostOpen = 256;
+    void Record(const VertexUse& use)
+    {
+        if (refused_) return;
+        if (!use) return Refuse(); // an uninstrumented caller
+        for (const auto& seen : seen_) if (seen.use == use) return;
+        if (seen_.size() >= kMostOpen) return Refuse();
+        seen_.push_back({use});
+    }
+    void Look()
+    {
+        for (size_t i = 0; i < seen_.size();)
+        {
+            auto& seen = seen_[i];
+            const bool over = seen.use->Over(); // before its queue is read: nothing comes after it
+            const void* const queue = seen.use->Queue();
+            if (seen.use->Unclear() || (queue && queue_ && queue != queue_)) return Refuse();
+            if (queue && !seen.counted)
+            {
+                queue_ = queue;
+                seen.counted = true;
+                if (count_ < kRecordings) ++count_;
+            }
+            if (!over) { ++i; continue; }
+            seen = std::move(seen_.back());
+            seen_.pop_back();
+        }
+    }
+    bool Proven() const noexcept { return !refused_ && count_ >= kRecordings; }
+    bool Refused() const noexcept { return refused_; }
+};
+
 struct VertexMemory
 {
-    uint64_t active{}, retiring{}, peak{}, released{}, growths{}, evictions{};
+    uint64_t active{}, retiring{}, peak{}, released{}, growths{}, evictions{}, merged{};
     void Allocate(uint64_t bytes) noexcept
     {
         active += bytes;
@@ -95,6 +152,13 @@ struct VertexMemory
         retiring += bytes;
         if (growth) ++growths;
         else ++evictions;
+    }
+    // Not needed any more, because its hair model uses the shared one.
+    void Merge(uint64_t bytes) noexcept
+    {
+        active -= bytes;
+        retiring += bytes;
+        ++merged;
     }
     void Release(uint64_t bytes) noexcept
     {

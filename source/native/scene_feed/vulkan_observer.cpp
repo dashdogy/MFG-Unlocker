@@ -439,6 +439,46 @@ void RenderingBegins(VkCommandBuffer command, const VkRenderingInfo& info) noexc
     } catch (...) { *recording = Recording{}; }
 }
 
+namespace
+{
+void DepthOfView(VkImageView view, VkImage& image, uint32_t& width, uint32_t& height)     // with gObjects held
+{
+    const auto found = gViews.find(view);
+    if (found == gViews.end() || found->second->motion) return;
+    image = found->second->handle;
+    width = found->second->width;
+    height = found->second->height;
+}
+}
+void DepthOf(const VkRenderPassBeginInfo& info, VkImage& image, uint32_t& width, uint32_t& height) noexcept
+{
+    image = VK_NULL_HANDLE;
+    width = height = 0;
+    try {
+        std::shared_lock lock(gObjects);
+        const auto pass = gPasses.find(info.renderPass);
+        if (pass == gPasses.end() || pass->second->depth == VK_ATTACHMENT_UNUSED) return;
+        const uint32_t index = pass->second->depth;
+        for (auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next; next = next->pNext)
+            if (next->sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
+                const auto* named = reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(next);
+                if (index < named->attachmentCount) { DepthOfView(named->pAttachments[index], image, width, height); return; }
+            }
+        if (const auto frame = gFramebuffers.find(info.framebuffer); frame != gFramebuffers.end() && index < frame->second.size())
+            DepthOfView(frame->second[index], image, width, height);
+    } catch (...) {}
+}
+void DepthOf(const VkRenderingInfo& info, VkImage& image, uint32_t& width, uint32_t& height) noexcept
+{
+    image = VK_NULL_HANDLE;
+    width = height = 0;
+    if (!info.pDepthAttachment || !info.pDepthAttachment->imageView) return;
+    try {
+        std::shared_lock lock(gObjects);
+        DepthOfView(info.pDepthAttachment->imageView, image, width, height);
+    } catch (...) {}
+}
+
 void Drawn(VkCommandBuffer command, uint32_t draws) noexcept
 {
     if (Recording* const recording = RecordingOf(command)) recording->draws += draws;

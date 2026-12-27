@@ -1,4 +1,4 @@
-# Universal MFG Unlocker V1.8.1
+# Universal MFG Unlocker V1.8.2
 
 **README** · [Install](docs/install.md) · [Using the menu](docs/menu.md) · [Game compatibility](docs/compatibility.md) · [Games without DLSS](docs/scene-feed.md) · [OptiScaler](docs/optiscaler.md) · [XeMFG](docs/xemfg.md) · [Troubleshooting](docs/troubleshooting.md)
 
@@ -27,7 +27,7 @@ If this mod helps you, [help me get through university on Ko-fi](https://ko-fi.c
 
 ## Quick start
 
-1. Download `MFGUnlocker-v1.8.1.zip` from
+1. Download `MFGUnlocker-v1.8.2.zip` from
    [Releases](https://github.com/dashdogy/MFG-Unlocker/releases) and extract it.
 2. Rename `MFGUnlocker.dll` to a filename the game loads early, usually
    `version.dll` or `winmm.dll`. [Game compatibility](docs/compatibility.md)
@@ -45,33 +45,22 @@ filename, upgrading and uninstalling. To use OptiScaler, see
 [OptiScaler](docs/optiscaler.md). MFG Unlocker is not supported in games with
 [anti-cheat](docs/compatibility.md#games-with-anti-cheat).
 
-## What's new in V1.8.1
+## What's new in V1.8.2
 
-**[DLSS and frame generation in games that never had them](docs/scene-feed.md)**,
-a bunch of bugfixes for V1.8.0:
-
-- **[Vulkan games](docs/scene-feed.md#vulkan-games)** without DLSS Frame
-  Generation get it too, up to 6x, or XeMFG. The mod reads the game's own DLSS,
-  FSR or XeSS, or finds the depth and motion itself.
-- **2D games** such as Vampire Survivors get frame generation, made from the
-  picture alone.
-- **Creation Engine games** run with DLSS upscaling and frame generation. The game
-  itself is held at 60 FPS, so its physics keep their speed.
-- **Newer FromSoftware games, such as Elden Ring:** the DLSS quality now sets the
-  resolution the game renders at.
-- **Unreal Engine games on DirectX 12:** DLSS takes the place of the game's TAA or
-  TSR, and the DLSS quality sets the render scale.
-- **Unity games** on the Universal Render Pipeline upscale with DLSS without
-  OptiScaler, and interfaces and subtitles hold still in more games.
-- **Performance** is the default DLSS quality in games without DLSS.
-- **DLSS starts without the NVIDIA app's override** in games that never had it.
-- **RTX 30 and RTX 20** go past 2x beside ReShade again, and with OptiScaler's
-  other frame generators.
-- **The menu opens in more games:** as `dxgi.dll`, in games whose engine loads
-  DirectX by itself, and in DirectX 11 games that upscale through DirectX 12. It
-  no longer stays empty after some starts.
-- **XeMFG's Dynamic multiplier** set to **At least** comes back down under V-Sync.
-- **PC latency** shows in PresentMon and overlays built on it.
+- **[Custom DLSS](docs/menu.md#dlss-quality)** allows a user to set the exact DLSS
+  internal render resolution.
+- **[Dynamic DLSS](docs/menu.md#dlss-quality)** automatically adjusts the DLSS
+  internal render resolution to maintain a target frame rate.
+- **[Live switching](docs/optiscaler.md#switch-while-you-play)** allows a user to
+  change OptiScaler's frame generation input and output without restarting the
+  game. It requires the updated OptiScaler build.
+- The menu now allows a user to select the DLSS quality mode in games with native
+  DLSS.
+- DLSS upscaling is now supported in Skyrim Special Edition, Titanfall 2, Far Cry 5
+  and Sekiro.
+- Missing motion vectors of moving characters and objects are now estimated, which
+  reduces smearing.
+- The mod now adds less frame time in Elden Ring and Sekiro.
 
 Your game doesn't have to be on a list. Try it, and see
 [a few examples](docs/scene-feed.md#which-games-can-i-use-it-in) with the filename each one

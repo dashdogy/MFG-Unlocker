@@ -53,10 +53,11 @@ uint32_t gResult=0;
 uint64_t gLastEvaluate=0;
 DirectProvider gDirect;
 HMODULE gDirectRuntime=nullptr;
-using ExecuteFn=void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*,UINT,ID3D12CommandList* const*);
+using ExecuteFn=QueueSubmitFn;
 ExecuteFn gExecute=nullptr;
 void* gExecuteTarget=nullptr;
 std::atomic<QueueForwardFn> gQueueForward{nullptr};
+std::atomic<QueueShareFn> gQueueShare{nullptr};
 // One descriptor set per live recording: encode (4 SRV + 1 UAV), decode (4 SRV
 // + 1 UAV) and four more tables: the Present stage's two neutral-input copies,
 // or Boost's compose/copy, fit/carry, solve and hold.
@@ -1035,6 +1036,8 @@ void STDMETHODCALLTYPE Execute(ID3D12CommandQueue* queue,UINT count,ID3D12Comman
 // holds our own table hook (Witcher 3 hair, witcher_dots), the runtime method
 // that hook forwards to is hooked: every submission still reaches it with the
 // same command list pointers.
+// queueshare.1: where the scene feed hooked that method first, MinHook takes no second hook on it: DLSS 5 goes behind the
+// feed's (SetQueueShare), inside it, so that this file's lock is never held around the feed's.
 // `detail` says which part failed, with MinHook's status and the entry's first bytes, so an entry another hook
 // already rewrote can be told from a pin or protection failure.
 bool PrepareQueue(ID3D12Device* device,std::wstring& owner,std::wstring& detail) noexcept {
@@ -1070,6 +1073,16 @@ bool PrepareQueue(ID3D12Device* device,std::wstring& owner,std::wstring& detail)
         reinterpret_cast<LPCWSTR>(&Execute),&self) || self==module){detail=L"own module";return false;}
     const auto init=MH_Initialize();if(init!=MH_OK && init!=MH_ERROR_ALREADY_INITIALIZED)return refused(L"MinHook initialize",init);
     const auto made=MH_CreateHook(target,reinterpret_cast<void*>(&Execute),reinterpret_cast<void**>(&gExecute));
+    if(made==MH_ERROR_ALREADY_CREATED){
+        const auto share=gQueueShare.load(std::memory_order_acquire);
+        if(share && share(target,&Execute,&gExecute)){
+            gExecuteTarget=target;
+            wchar_t message[2048]{};
+            swprintf_s(message,L"DLSS 5 queue submission hook: owner=%.1800ls (behind the scene feed's hook)",owner.c_str());
+            Log(message);
+            return true;
+        }
+    }
     if(made!=MH_OK)return refused(L"MinHook create",made);
     HMODULE pinned=nullptr;
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -1474,13 +1487,14 @@ bool Setup(Slot& slot,const Api& api,ID3D12GraphicsCommandList* cmd) noexcept {
         }
         return true;
     }
-    const wchar_t* step=nullptr;std::wstring owner,detail;
+    // queueshare.1: which of the refusals the menu names: the GPU, a hook in the way, or anything else of the game's set-up.
+    const wchar_t* step=nullptr;std::wstring owner,detail;State refusal=State::eSetupFailed;
     if(!api.Complete())step=L"NGX entry points incomplete";
     else if(FAILED(cmd->GetDevice(IID_PPV_ARGS(&slot.device))))step=L"command list device";
-    else if(!Nvidia(slot.device.Get()))step=L"adapter is not NVIDIA";
+    else if(!Nvidia(slot.device.Get())){step=L"adapter is not NVIDIA";refusal=State::eUnsupported;}
     else if(cmd->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT)step=L"command list is not DIRECT";
     else if(slot.device->GetNodeCount()!=1)step=L"multi-node device";
-    else if(!PrepareQueue(slot.device.Get(),owner,detail))step=L"queue submission hook";
+    else if(!PrepareQueue(slot.device.Get(),owner,detail)){step=L"queue submission hook";refusal=State::eHookBlocked;}
     else if(!PipelineFor(slot.device.Get()))step=L"compute pipeline";
     else if(FAILED(slot.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&slot.fence))))step=L"fence";
     if(step){
@@ -1488,7 +1502,7 @@ bool Setup(Slot& slot,const Api& api,ID3D12GraphicsCommandList* cmd) noexcept {
         swprintf_s(message,L"DLSS 5 setup refused: step=%ls%ls%ls%ls%.1700ls",step,detail.empty()?L"":L" (",detail.c_str(),
             detail.empty()?L"":L")",owner.empty()?L"":(L" owner="+owner).c_str());
         Log(message);
-        SlotFailure(slot,State::eUnsupported,NVSDK_NGX_Result_FAIL_FeatureNotSupported);return false;
+        SlotFailure(slot,refusal,NVSDK_NGX_Result_FAIL_FeatureNotSupported);return false;
     }
     slot.api=api;return true;
 }
@@ -2301,6 +2315,7 @@ void Configure(Settings settings) noexcept {
 Settings Requested() noexcept {std::lock_guard lock(gSettingsMutex);return gWanted;}
 void SetLogCallback(LogCallback callback) noexcept {gLog.store(callback);}
 void SetQueueForward(QueueForwardFn forward) noexcept {gQueueForward.store(forward,std::memory_order_release);}
+void SetQueueShare(QueueShareFn share) noexcept {gQueueShare.store(share,std::memory_order_release);}
 dlss_sr::CreateKeys ReadCreate(const NVSDK_NGX_Parameter* params) noexcept {
     dlss_sr::CreateKeys keys{};if(!params)return keys;
     const char* names[]{"Width","Height","OutWidth","OutHeight","DLSS.Feature.Create.Flags"};

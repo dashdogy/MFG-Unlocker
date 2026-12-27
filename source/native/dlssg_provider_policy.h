@@ -97,6 +97,27 @@ constexpr bool ImplementsPresetC(VersionTriplet version) noexcept
     return version.major == 310 && version.minor == 9 && version.build == 16;
 }
 
+// presetletter.1: the preset these builds take for the driver's answer, 1 (A) to 3 (C). The NVIDIA app writes a letter or
+// one of two codes for a choice of NVIDIA's own. Read in the code of each build named here (ApplyRenderPreset); 0 for
+// any other build and for an answer they ignore.
+inline constexpr uint32_t kDriverRecommendedPreset = 0xFFFFFEu;
+inline constexpr uint32_t kDriverLatestPreset = 0xFFFFFFu;
+constexpr uint32_t PresetOfDriverValue(VersionTriplet version, uint32_t value) noexcept
+{
+    const bool checked = version.major == 310 && ((version.minor == 6 && version.build == 0)
+        || (version.minor == 7 && version.build == 129)
+        || (version.minor == 9 && (version.build == 0 || version.build == 1 || version.build == 16)));
+    if (!checked) return 0;
+    if (value == 1 || value == kDriverRecommendedPreset) return 1;
+    if (value == 2 || value == kDriverLatestPreset) return 2;
+    return value == 3 && ImplementsPresetC(version) ? 3 : 0;
+}
+static_assert(PresetOfDriverValue({310, 9, 16}, 3) == 3 && PresetOfDriverValue({310, 9, 1}, 3) == 0);
+static_assert(PresetOfDriverValue({310, 6, 0}, kDriverRecommendedPreset) == 1
+    && PresetOfDriverValue({310, 9, 16}, kDriverLatestPreset) == 2);
+static_assert(!PresetOfDriverValue({310, 5, 0}, 1) && !PresetOfDriverValue({310, 9, 17}, 1)
+    && !PresetOfDriverValue({310, 9, 16}, 0));
+
 static_assert(IsSupportedVersion({310, 1, 0}));
 static_assert(IsSupportedVersion({310, 2, 0}));
 static_assert(IsSupportedVersion({310, 2, 1}));
@@ -137,6 +158,8 @@ bool IsSupportedProvider(HMODULE module, const wchar_t* path) noexcept;
 // reference to that loaded module. Export identity is still checked on every
 // call. Retention prevents unloading and base-address reuse across generations.
 bool IsSupportedRetainedProvider(HMODULE module) noexcept;
+// The embedded version of such a provider; false when it is not one.
+bool SupportedRetainedProviderVersion(HMODULE module, VersionTriplet& version) noexcept;
 // RTX 30 admissions: the shared rules without the Ada-only builds.
 bool IsSupportedAmpereProvider(HMODULE module, const wchar_t* path) noexcept;
 bool IsSupportedRetainedAmpereProvider(HMODULE module) noexcept;

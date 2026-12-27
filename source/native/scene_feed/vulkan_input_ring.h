@@ -38,7 +38,8 @@ public:
 
     // The game's render thread, on its open command buffer outside a render pass. An input without a view (FSR names the
     // image alone) gets one of ours, by its format. False: nothing was recorded.
-    bool Record(VkCommandBuffer command, const xess_vulkan::DlssInputs& inputs, uint32_t runtime) noexcept;
+    // `serial`: the copy's own number, which Taken has again.
+    bool Record(VkCommandBuffer command, const xess_vulkan::DlssInputs& inputs, uint32_t runtime, uint64_t* serial = nullptr) noexcept;
     // An attachment the observer found, after the pass that drew it: the scene's depth or its vectors.
     struct Found
     {
@@ -52,7 +53,7 @@ public:
         uint32_t draws = 0;                                 // behind it: of several copies in a frame the most is taken
         bool reversedKnown = false, reversed = false;
     };
-    bool RecordFound(VkCommandBuffer command, const Found& found) noexcept;
+    bool RecordFound(VkCommandBuffer command, const Found& found, uint64_t* serial = nullptr) noexcept;
     // The game records this command buffer anew: what was copied on it and never submitted will not be.
     void Begun(VkCommandBuffer command) noexcept;
     // The game runs secondary command buffers from a primary one, and submits one batch.
@@ -66,6 +67,7 @@ public:
         DXGI_FORMAT motionFormat = DXGI_FORMAT_UNKNOWN;
         xess_vulkan::DlssInputs inputs;
         uint32_t runtime = 0;               // game_inputs::Runtime; 0: the observer's
+        uint64_t serial = 0;                // of the inputs, or of the observer's depth
         // The observer's: what each was copied from. The textures hold them once Convert's commands ran.
         Found foundDepth, foundMotion;
     };

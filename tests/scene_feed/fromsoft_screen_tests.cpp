@@ -185,6 +185,174 @@ struct Engine
     }
 };
 
+// borderless.1: the same settings with the engine in borderless, by what Elden Ring 2.7.2.0's update does with the screen mode: the
+// window's own mode follows the wanted struct's on every update, a change of it sizes the buffers, and in borderless they
+// take the display's size, whatever the borderless resolution says.
+struct ModeEngine
+{
+    static constexpr Size kOwn{1920, 1080}, kUnused{1600, 900};   // the player's full-screen resolution; the borderless one
+    Size display, buffers;
+    int32_t mode = 2;
+    bool deaf = false;   // no update runs
+
+    uint8_t* Object() { return reinterpret_cast<uint8_t*>(gWindowObject); }
+    Size Pair(size_t block, int32_t which) { Size size; std::memcpy(&size, Object() + block + which * 8, sizeof(size)); return size; }
+    int32_t Mode(size_t block) { int32_t value = 0; std::memcpy(&value, Object() + block + 24, sizeof(value)); return value; }
+    void Settings(int32_t which)
+    {
+        const int32_t settings[7] = {2560, 1440, kOwn.width, kOwn.height, kUnused.width, kUnused.height, which};
+        std::memcpy(Object() + kWanted, settings, sizeof(settings));
+    }
+    void Update()
+    {
+        if (deaf) return;
+        std::memcpy(Object() + kCurrent, Object() + kWanted, 28);
+        if (mode == Mode(kWanted)) return;
+        mode = Mode(kWanted);
+        buffers = mode == 2 ? display : Pair(kCurrent, mode);
+    }
+    bool Askable(const char*& why) { return screen::Askable(uint32_t(buffers.width), uint32_t(buffers.height), why); }
+    bool Ask(Size size)
+    {
+        const char* why = "";
+        return screen::Ask(uint32_t(buffers.width), uint32_t(buffers.height), uint32_t(size.width), uint32_t(size.height), why);
+    }
+    void GiveBack() { screen::GiveBack(uint32_t(buffers.width), uint32_t(buffers.height)); }
+    // Frames for `ms`, the route looking at the engine on each; whether it could be asked on every one.
+    bool Frames(ULONGLONG ms)
+    {
+        const ULONGLONG end = GetTickCount64() + ms;
+        bool askable = true;
+        do {
+            Update();
+            const char* why = "";
+            askable = Askable(why) && askable;
+            Sleep(8);
+        } while (GetTickCount64() < end);
+        return askable;
+    }
+    bool Holds(int32_t which, Size fullScreen)
+    {
+        return Mode(kWanted) == which && Mode(kCurrent) == which && Pair(kWanted, 1) == fullScreen && Pair(kCurrent, 1) == fullScreen
+            && Pair(kWanted, 2) == kUnused && Pair(kCurrent, 2) == kUnused;
+    }
+};
+
+void BorderlessTests()
+{
+    DEVMODEW now{};
+    now.dmSize = sizeof(now);
+    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &now)) { std::cout << "SKIP borderless: no display\n"; return; }
+    ModeEngine engine;
+    engine.display = engine.buffers = Size{int32_t(now.dmPelsWidth), int32_t(now.dmPelsHeight)};
+    engine.Settings(2);
+    const HWND window = GetDesktopWindow();   // on the primary display, whose size this is
+    const char* why = "";
+    screen::SetWindow(window, false);
+    engine.Update();
+    engine.Askable(why);
+    Sleep(600);   // the route looks for the settings again twice a second
+    Check(!engine.Askable(why) && !std::strcmp(why, "borderless"), "borderless is not asked where full screen would be the real one");
+    screen::SetWindow(window, true);
+    Check(engine.Askable(why), "borderless is found by its display's size, whatever its own resolution says");
+    uint32_t pairs[32]{};
+    Check(screen::ListedSizes(pairs, 16) == 4, "with the sizes of full screen");
+
+    Check(engine.Ask(k720) && engine.Mode(kWanted) == 1 && engine.Pair(kWanted, 1) == k720 && engine.Pair(kWanted, 2) == ModeEngine::kUnused
+        && engine.Mode(kCurrent) == 2, "an ask is for full screen at the size, in the wanted settings");
+    engine.Update();
+    Check(engine.buffers == k720, "the engine renders 1280x720");
+    Check(engine.Frames(1500) && engine.Holds(1, ModeEngine::kOwn) && engine.buffers == k720,
+        "then the settings hold the player's own full-screen resolution, and it goes on at 1280x720");
+    Check(engine.Ask(k1440), "another mode is asked from there, in full screen");
+    engine.buffers = k1440;   // WM_SIZE, as in the cases before
+    Check(engine.Frames(1500) && engine.Holds(1, ModeEngine::kOwn), "and put back the same way");
+    engine.GiveBack();
+    engine.Update();
+    Check(engine.Holds(2, ModeEngine::kOwn) && engine.buffers == engine.display, "with no DLSS mode left the player has borderless again");
+    engine.Settings(1);
+    engine.GiveBack();
+    Check(engine.Mode(kWanted) == 1, "once: what the player picks after that stays");
+    engine.Settings(2);
+    engine.Update();
+
+    // The player's full-screen resolution is the size asked: nothing to put back but the mode.
+    Sleep(600);
+    Check(engine.Frames(50) || engine.Frames(700), "found again");
+    Check(engine.Ask(ModeEngine::kOwn) && engine.Frames(1500) && engine.buffers == ModeEngine::kOwn && engine.Holds(1, ModeEngine::kOwn),
+        "the player's own full-screen resolution can be the size asked");
+    engine.GiveBack();
+    engine.Update();
+    Check(engine.Holds(2, ModeEngine::kOwn) && engine.buffers == engine.display, "and borderless comes back from it");
+
+    // A window picked in the game's options meanwhile is the player's.
+    Check(engine.Frames(50) || engine.Frames(700), "found again");
+    Check(engine.Ask(k720) && engine.Frames(1500), "asked again");
+    engine.Settings(0);
+    engine.Frames(700);
+    engine.GiveBack();
+    Check(engine.Mode(kWanted) == 0, "a window the player picked meanwhile stays");
+
+    // An engine that does not come to it gets its borderless back.
+    engine.Settings(2);
+    engine.Frames(700);
+    Check(engine.Frames(50) || engine.Frames(700), "found again");
+    engine.deaf = true;
+    Check(engine.Ask(k720), "asked of an engine that does not listen");
+    engine.Frames(3400);
+    engine.deaf = false;
+    engine.Update();
+    Check(engine.Holds(2, ModeEngine::kOwn) && engine.buffers == engine.display, "whose settings are left at the player's borderless");
+}
+
+// askonce.1: Windows is asked about the game's memory when something is found there, never on a frame.
+bool Frames(Engine& engine, int frames)
+{
+    bool askable = true;
+    for (int frame = 0; frame < frames; ++frame) askable = engine.Askable() && askable;
+    return askable;
+}
+// The engine's window object in a block of memory of its own, `at` bytes into it.
+uint8_t* MoveObject(size_t at)
+{
+    auto* const block = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x100000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!block) return nullptr;
+    std::memcpy(block + at, gWindowObject, sizeof(CS::CSWindowImp));
+    gWindowObject = reinterpret_cast<CS::CSWindowImp*>(block + at);
+    return block;
+}
+void MemoryTests(Engine& engine)
+{
+    for (const size_t block : {kCurrent, kWanted}) std::memcpy(engine.Object() + block + 24, &kFullScreen, sizeof(kFullScreen));
+    bool found = false;
+    const auto look = [&] {
+        for (const ULONGLONG end = GetTickCount64() + 3000; !(found = engine.Askable()) && GetTickCount64() < end;) Sleep(20);
+        return found;
+    };
+    Check(look(), "the engine can be asked");
+    uint32_t asked = screen::Asked();
+    Check(asked > 0 && Frames(engine, 2000) && screen::Asked() == asked, "2000 frames ask Windows nothing about the game's memory");
+
+    CS::CSWindowImp* const before = gWindowObject;
+    uint8_t* const block = MoveObject(0x80000);
+    Check(block != nullptr, "the engine's window object is another one");
+    if (!block) return;
+    std::memset(static_cast<void*>(before), 0, sizeof(*before));
+    Check(look() && screen::Asked() > asked, "which is found, and Windows asked about it");
+    asked = screen::Asked();
+    Check(Frames(engine, 2000) && screen::Asked() == asked, "once: 2000 frames more ask nothing");
+
+    // The block given back to Windows with what the route knew of it: the read fails, guarded, and nothing old is kept.
+    uint8_t* const next = MoveObject(0x40000);
+    Check(next && VirtualFree(block, 0, MEM_RELEASE), "the engine lets go of the memory its window object was in");
+    if (!next) return;
+    Check(look() && screen::Asked() > asked, "the new one is found, and Windows asked again");
+    asked = screen::Asked();
+    Check(Frames(engine, 2000) && screen::Asked() == asked, "once as well");
+    uint32_t pairs[32]{};
+    Check(screen::ListedSizes(pairs, 16) == 4, "the size lists are known as before");
+}
+
 int main()
 {
     ClosingWindowTests();
@@ -235,6 +403,10 @@ int main()
     Check(engine.Ask(k720) && engine.Until(k1080, k1080, 4500, askable) && engine.applied > given,
         "an engine whose buffers do not follow keeps the player's resolution in its settings");
     Check(askable, "but for the player's own change, the engine could be asked on every frame");
+    const uint32_t asked = screen::Asked();   // askonce.1
+    BorderlessTests();
+    Check(asked > 0 && screen::Asked() == asked, "changes of the screen mode, which have the size lists read again, ask Windows nothing");
+    MemoryTests(engine);
 
     std::cout << (failures ? "FROMSOFT_SCREEN_TESTS_FAIL " : "FROMSOFT_SCREEN_TESTS_PASS ") << checks - failures << '/' << checks << '\n';
     return failures ? 1 : 0;

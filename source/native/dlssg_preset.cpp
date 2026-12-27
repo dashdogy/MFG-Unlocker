@@ -57,6 +57,7 @@ struct ProviderRead
     uint64_t reportReads = 0;
     uint32_t value = 0;
     bool valueValid = false;
+    uint32_t inUse = 0;   // presetletter.1: DLSS-G's own word for the preset of its last feature; 0: none
 };
 std::array<ProviderRead, 64> gReads{};
 bool gReadOverflow = false; // Protected by gReadMutex; unknown readers deny reset.
@@ -107,15 +108,15 @@ struct EndpointCallScope
     }
     ~EndpointCallScope() { --gEndpointDepth; }
 };
-// Preset C reaches only providers that implement it. Providers are retained for the
-// process, so a module handle keeps one answer.
-struct PresetCSupport
+// Preset C reaches only providers that implement it, and the driver's codes for a preset are the version's to read.
+// Providers are retained for the process, so a module handle keeps one answer.
+struct ProviderVersion
 {
     HMODULE module = nullptr;
-    bool supported = false;
+    dlssg_provider_policy::VersionTriplet version{};   // 0.0.0: not a provider we support
 };
-std::array<PresetCSupport, 64> gPresetC{};
-std::mutex gPresetCMutex;
+std::array<ProviderVersion, 64> gVersions{};
+std::mutex gVersionsMutex;
 
 void RecordRead(HMODULE provider, bool valueValid, uint32_t value, bool overridden,
     ReadSource source = ReadSource::eNvapi) noexcept
@@ -168,26 +169,45 @@ bool ReplayDriverRead(HMODULE provider, bool& found, uint32_t& value) noexcept
     return false;
 }
 
-bool PresetCSupported(HMODULE provider) noexcept
+dlssg_provider_policy::VersionTriplet VersionOf(HMODULE provider) noexcept
 {
-    if (!provider) return false;
+    if (!provider) return {};
     {
-        std::lock_guard lock(gPresetCMutex);
-        for (const auto& entry : gPresetC)
-            if (entry.module == provider) return entry.supported;
+        std::lock_guard lock(gVersionsMutex);
+        for (const auto& entry : gVersions)
+            if (entry.module == provider) return entry.version;
     }
-    const bool supported = dlssg_provider_policy::ProviderImplementsPresetC(provider);
-    std::lock_guard lock(gPresetCMutex);
-    for (auto& entry : gPresetC)
+    dlssg_provider_policy::VersionTriplet version{};
+    if (!dlssg_provider_policy::SupportedRetainedProviderVersion(provider, version)) version = {};
+    std::lock_guard lock(gVersionsMutex);
+    for (auto& entry : gVersions)
     {
-        if (entry.module == provider) return entry.supported;
+        if (entry.module == provider) return entry.version;
         if (!entry.module)
         {
-            entry = {provider, supported};
+            entry = {provider, version};
             break;
         }
     }
-    return supported;
+    return version;
+}
+
+bool PresetCSupported(HMODULE provider) noexcept
+{
+    return dlssg_provider_policy::ImplementsPresetC(VersionOf(provider));
+}
+
+void RecordInUse(HMODULE provider, uint32_t preset) noexcept
+{
+    if (!provider) return;
+    std::lock_guard lock(gReadMutex);
+    for (auto& read : gReads)
+    {
+        if (read.module && read.module != provider) continue;
+        read.module = provider;
+        read.inUse = preset;
+        return;
+    }
 }
 
 // The selection this provider receives: C becomes the game/driver value on providers without it.
@@ -387,6 +407,33 @@ uint32_t HookEndpointEvaluate(void* a, void* b, void* c, void* d)
     return original ? original(a, b, c, d) : 0xbad00001u;
 }
 
+// presetletter.1: at the end of each Create the provider reports its configuration, read here before it goes on.
+using EndpointReport = uint32_t (*)(void*, void*, void*, void*);
+template<size_t Index>
+uint32_t HookEndpointReport(void* core, void* states, void* configuration, void* unused)
+{
+    const auto& reader = gCachedReaders[Index];
+    const HMODULE provider = reader.module.load(std::memory_order_acquire);
+    const auto state = entry_detour::ReadSnapshot(entry_detour::Kind::eDlssgPresetReport, provider);
+    const auto original = reinterpret_cast<EndpointReport>(state.original);
+    if (state.current) RecordInUse(provider, config::PresetInUse(reader.config.effective, configuration));
+    return original ? original(core, states, configuration, unused) : 1u;
+}
+
+template<size_t... I>
+constexpr auto ReportThunks(std::index_sequence<I...>) noexcept
+{ return std::array<EndpointReport, sizeof...(I)>{&HookEndpointReport<I>...}; }
+constexpr auto kReportThunks = ReportThunks(std::make_index_sequence<64>{});
+
+// Only to show the preset: nothing depends on it, and a build without the function is left alone.
+void InstallReport(const CachedReader& reader, size_t index, HMODULE module, const entry_detour::InstallOptions& options) noexcept
+{
+    if (!reader.config.effective) return;
+    void* original = nullptr;
+    entry_detour::Install(entry_detour::Kind::eDlssgPresetReport, module,
+        reinterpret_cast<void*>(reader.config.report.begin), reinterpret_cast<void*>(kReportThunks[index]), original, options);
+}
+
 template<size_t... I>
 constexpr auto CreateThunks(std::index_sequence<I...>) noexcept
 { return std::array<EndpointCreate, sizeof...(I)>{&HookEndpointCreate<I>...}; }
@@ -457,6 +504,7 @@ void InstallCachedReader(HMODULE module, uint64_t generation) noexcept
             reinterpret_cast<void*>(reader.config.evaluate.begin), reinterpret_cast<void*>(kEvaluateThunks[index]),
             original, options);
         reader.configReady.store(create && evaluate, std::memory_order_release);
+        InstallReport(reader, index, module, options);
         return;
     }
 }
@@ -607,12 +655,12 @@ bool RelatchPending() noexcept
         // Once a reset is attempted, old configuration evidence must not remain
         // valid even if readback detects an external writer.
         for (auto& read : gReads)
-            if (read.module == selected[i]->config.module) read.valueValid = false;
+            if (read.module == selected[i]->config.module) { read.valueValid = false; read.inUse = 0; }
         if (!config::Reset(selected[i]->config, states[i]))
         { gResetDenied.store(true, std::memory_order_release); return false; }
         if (states[i].object) selected[i]->resets.fetch_add(1, std::memory_order_relaxed);
     }
-    for (auto& read : gReads) read.valueValid = false;
+    for (auto& read : gReads) { read.valueValid = false; read.inUse = 0; }
     gSelection.latched = gSelection.requested;
     gSelection.selectionFrozen = false;
     gSelection.restartRequired = false;
@@ -687,6 +735,7 @@ bool AdoptRouteReader(HMODULE module, void* reader, uint64_t generation,
             reinterpret_cast<void*>(entry.config.evaluate.begin), reinterpret_cast<void*>(kEvaluateThunks[index]),
             original, options);
         entry.configReady.store(create && evaluate, std::memory_order_release);
+        InstallReport(entry, index, module, options);
         return ConfigHooksCurrent(entry);
     }
     return false;
@@ -863,7 +912,8 @@ Snapshot ReadSnapshot(HMODULE provider) noexcept
     if (state.installed && !state.current)
         result.failure = 100u + static_cast<uint32_t>(entry_detour::Failure::eHookConflict);
     if (!provider) return result;
-    result.presetCAvailable = PresetCSupported(provider);
+    const auto version = VersionOf(provider);
+    result.presetCAvailable = dlssg_provider_policy::ImplementsPresetC(version);
     for (const auto& reader : gCachedReaders)
     {
         if (reader.module.load(std::memory_order_acquire) != provider) continue;
@@ -895,6 +945,9 @@ Snapshot ReadSnapshot(HMODULE provider) noexcept
             result.reportReads = read.reportReads;
             result.observedPreset = read.value;
             result.observedPresetValid = read.valueValid;
+            // What DLSS-G said of its feature, or else what this version takes for the driver's answer.
+            result.presetInUse = read.inUse ? read.inUse
+                : read.valueValid ? dlssg_provider_policy::PresetOfDriverValue(version, read.value) : 0;
             break;
         }
     return result;

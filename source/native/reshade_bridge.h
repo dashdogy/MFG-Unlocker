@@ -33,6 +33,8 @@ struct MfgUnlockDlssFeature
     BOOL drsSuppressed = FALSE;
     BOOL fixedByDriver = FALSE;
     BOOL driverOverrideCached = FALSE;
+    // presetletter.1: the preset DLSS itself took, 1 (A) to 15 (O), whoever asked for it; 0: not known.
+    uint32_t presetInUse = 0;
 };
 
 struct MfgUnlockReShadeSnapshot
@@ -212,6 +214,7 @@ struct MfgUnlockReShadeSnapshot
     BOOL dlssgPresetRestartRequired = FALSE;
     uint32_t dlssgPresetObserved = 0;
     BOOL dlssgPresetObservedValid = FALSE;
+    uint32_t dlssgPresetInUse = 0; // presetletter.1: 1 (A) to 3 (C), whoever asked for it; 0: not known
     uint64_t dlssgPresetOverrideReadCount = 0;
     float appliedDynamicTargetFrameRate = 0.0f;
     BOOL appliedDynamicTargetValid = FALSE;

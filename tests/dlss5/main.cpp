@@ -6,6 +6,8 @@
 #include "overlay_native.h"
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <MinHook.h>
+#include <atomic>
 #include <map>
 #include <variant>
 #include <vector>
@@ -1009,7 +1011,7 @@ void OwnQueueLayer(){
  const auto* handle=reinterpret_cast<const NVSDK_NGX_Handle*>(0x100);
  GameCreated(1,handle,keys);Configure(On());
  auto run=[&]{AfterEvaluate(1,api,gpu.cmd.Get(),handle,&game,NVSDK_NGX_Result_Success);};
- run();CHECK(creates==0&&Read().state==State::eUnsupported);
+ run();CHECK(creates==0&&Read().state==State::eHookBlocked&&LogExplains(Read().state));
  // GitHub issue 160: the refusal names the part that failed (here the entry is in this executable, as our own code).
  CHECK(Logged(L"DLSS 5 setup refused: step=queue submission hook (own module) owner=")==1&&Logged(L"DLSS 5 queue submission hook: owner=")==0);
  SetQueueForward(&LayerForward);
@@ -1021,6 +1023,46 @@ void OwnQueueLayer(){
  CHECK(images.Unchanged(output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
  BeforeRelease(1,handle);AfterRelease(1,handle,NVSDK_NGX_Result_Success);CHECK(releases==1&&allocates==destroys);
  SetQueueSlot(slot,reinterpret_cast<void*>(layerRuntime));
+}
+// queueshare.1: the scene feed's own hook stands on the runtime's ExecuteCommandLists (Elden Ring). Without its share DLSS 5 says
+// that a hook is in the way; with it DLSS 5 goes behind that hook and its fences follow the game's submissions through it.
+void* feedTarget=nullptr;QueueExecuteFn feedRuntime=nullptr;std::atomic<QueueExecuteFn> feedInner{nullptr};unsigned feedCalls=0;
+void STDMETHODCALLTYPE FeedExecute(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList* const* lists){
+ ++feedCalls;const auto inner=feedInner.load();(inner?inner:feedRuntime)(queue,count,lists);
+}
+bool FeedShare(void* target,dlss5::QueueSubmitFn inner,dlss5::QueueSubmitFn* original) noexcept {
+ if(target!=feedTarget)return false;
+ *original=feedRuntime;feedInner=inner;return true;
+}
+void SharedQueueHook(){
+ using namespace dlss5;Gpu gpu;testing::AllowSoftwareDevice();
+ auto output=gpu.Texture(DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_STATE_COPY_DEST);
+ auto color=gpu.Texture(DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_STATE_COPY_DEST);
+ auto depth=gpu.Texture(DXGI_FORMAT_R32G8X24_TYPELESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+ auto motion=gpu.Texture(DXGI_FORMAT_R16G16_FLOAT,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+ Images images(gpu,output.Get());
+ images.Fill(output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+ images.Fill(color.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+ const auto init=MH_Initialize();CHECK(init==MH_OK||init==MH_ERROR_ALREADY_INITIALIZED);
+ feedTarget=(*reinterpret_cast<void***>(gpu.queue.Get()))[10];
+ CHECK(MH_CreateHook(feedTarget,reinterpret_cast<void*>(&FeedExecute),reinterpret_cast<void**>(&feedRuntime))==MH_OK&&MH_EnableHook(feedTarget)==MH_OK);
+ Params game;game.Set("Output",output.Get());game.Set("Color",color.Get());game.Set("Depth",depth.Get());game.Set("MotionVectors",motion.Get());
+ game.Set("Width",64u);game.Set("Height",64u);game.Set("OutWidth",64u);game.Set("OutHeight",64u);game.Set("DLSS.Feature.Create.Flags",3);
+ const auto keys=ReadCreate(&game);CHECK(keys.Complete());
+ Api api{GetModuleHandleW(nullptr),&Create,&Evaluate,&Release,&Allocate,&Destroy};
+ const auto* handle=reinterpret_cast<const NVSDK_NGX_Handle*>(0x100);
+ GameCreated(1,handle,keys);Configure(On());
+ auto run=[&]{AfterEvaluate(1,api,gpu.cmd.Get(),handle,&game,NVSDK_NGX_Result_Success);};
+ run();CHECK(creates==0&&Read().state==State::eHookBlocked);
+ CHECK(Logged(L"DLSS 5 setup refused: step=queue submission hook (MinHook create (MH_ERROR_ALREADY_CREATED)")==1);
+ SetQueueShare(&FeedShare);
+ Settings retry=On();retry.intensity=0.71f;Configure(retry);run();CHECK(creates==1&&evaluates==0);
+ CHECK(feedInner.load()&&Logged(L" (behind the scene feed's hook)")==1);
+ const unsigned before=feedCalls;gpu.Submit();CHECK(feedCalls==before+1);
+ run();CHECK(evaluates==1&&Read().state==State::eRunning);gpu.Submit();
+ run();CHECK(evaluates==2&&creates==1);gpu.Submit();
+ CHECK(images.Unchanged(output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+ BeforeRelease(1,handle);AfterRelease(1,handle,NVSDK_NGX_Result_Success);CHECK(releases==1&&allocates==destroys);
 }
 // autoscale.1: a replacement that cannot be created beside the live feature
 // leaves that feature evaluating; the slot then replaces in place (once the work
@@ -1392,6 +1434,7 @@ int main(int argc,char**argv){
  else if(mode=="present-streamline")PresentStreamline();
  else if(mode=="slots")Slots();
  else if(mode=="own-queue-layer")OwnQueueLayer();
+ else if(mode=="shared-queue-hook")SharedQueueHook();
  else if(mode=="replace-failure")ReplaceFailure();
  else if(mode=="replace-memory")ReplaceMemory();
  else if(mode=="auto-capacity")AutoCapacity();

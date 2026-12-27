@@ -18,7 +18,7 @@ bool CatchSelectorSeh(dlss_sr_override::CachedValue* value,std::unique_lock<std:
 
 int wmain(int argc,wchar_t** argv)
 {
-    if(argc!=3){std::cerr<<"usage: audit sr.dll rr.dll\n";return 2;}
+    if(argc!=3&&argc!=4){std::cerr<<"usage: audit sr.dll rr.dll [sr-310.9.1.dll]\n";return 2;}
     using namespace dlss_sr_override;
     for(unsigned k=0;k<2;++k)
     {
@@ -46,14 +46,25 @@ int wmain(int argc,wchar_t** argv)
             if(!memcmp(p,shape,9)){witness=p+9;break;}
         }
         if(!witness)return 2;
-        const auto originalByte=*witness;DWORD protection=0,unused=0;
-        if(!VirtualProtect(witness,1,PAGE_EXECUTE_WRITECOPY,&protection))return 2;
-        *witness^=4;FlushInstructionCache(GetCurrentProcess(),witness,1);
+        // The page's protection goes back before Discover looks: it takes a section only while all of it has one
+        // protection, so a page left writable would be refused for that and not for its byte.
+        const auto originalByte=*witness;
+        const auto write=[&](uint8_t value){DWORD protection=0,unused=0;
+            if(!VirtualProtect(witness,1,PAGE_EXECUTE_WRITECOPY,&protection))return false;
+            *witness=value;FlushInstructionCache(GetCurrentProcess(),witness,1);
+            return VirtualProtect(witness,1,protection,&unused)!=0&&*witness==value;};
+        if(!write(originalByte))return 2;
+        Check(Discover(module,kind).effective==layout.effective,"the same byte written again changes nothing");
+        if(!write(static_cast<uint8_t>(originalByte^4)))return 2;
         const bool refused=!Discover(module,kind).selector.begin;
-        *witness=originalByte;FlushInstructionCache(GetCurrentProcess(),witness,1);
-        if(!VirtualProtect(witness,1,protection,&unused))return 2;
+        if(!write(originalByte))return 2;
         Check(refused&&Discover(module,kind).effective==layout.effective,
             "changed consumer layout fails closed; original byte/protection restore cleanly");
+        const auto answers=DiscoverSelector(module,kind);
+        Check(answers.selector.begin==layout.selector.begin&&answers.parent.begin==layout.parent.begin&&!answers.report.begin,
+            "the selector alone is found the same way");
+        Check(!DiscoverSelector(module,k?Kind::eSuperResolution:Kind::eRayReconstruction).selector.begin,
+            "and not for the other feature");
         Check(Ensure(module,kind)&&Supports(kind),"real registry installs all reader/report/selector detours");
         auto& owner=gSlots[k];
         alignas(16) std::array<uint8_t,0x1800> object{},second{};
@@ -105,6 +116,25 @@ int wmain(int argc,wchar_t** argv)
             CachedValue value(owner,closure,reinterpret_cast<void*>(1));
             Check(!value.armed&&!request.Confirmed()&&second==saved,"unowned caller cannot mutate a cache");
         }
+        {
+            // presetletter.1: the answer for the Create's own quality mode, whoever asked for the preset.
+            const auto& names=dlss_sr::HintNamesFor(kind);
+            const uint32_t performance=12,quality=selected,none=0,code=0xFFFFFF;
+            Request request(kind,0,false,nullptr,names[2]);
+            NoteChoice(kind,names[0],&performance);
+            Check(!request.choice.preset,"another mode's preset is not taken for this one's");
+            NoteChoice(kind,names[2],&quality);NoteChoice(kind,names[0],&performance);
+            Check(request.choice.preset==selected,"the mode's own preset is kept");
+            NoteChoice(k?Kind::eSuperResolution:Kind::eRayReconstruction,names[2],&performance);
+            NoteChoice(kind,names[2],&none);NoteChoice(kind,names[2],&code);
+            NoteChoice(kind,names[2],nullptr);NoteChoice(kind,reinterpret_cast<const char*>(8),&performance);
+            Check(request.choice.preset==selected,"another feature, no letter and unreadable memory change nothing");
+            {Request inner(kind,0,false);NoteChoice(kind,names[2],&performance);Check(!inner.choice.preset,"no mode, no preset");}
+            NoteChoice(kind,names[2],&performance);
+            Check(request.choice.preset==performance,"a Create inside another gives its place back");
+            request.Leave();NoteChoice(kind,names[2],&quality);
+            Check(request.choice.preset==performance&&!gChoice,"nothing is noted once the Create is over");
+        }
         std::atomic<bool> entered{false},release{false},observer{false};
         std::thread selector([&]{Request r(kind,selected,true);std::lock_guard lock(owner.calls);
             CachedValue v(owner,closure,caller);entered.store(true);entered.notify_one();release.wait(false);});
@@ -127,6 +157,21 @@ int wmain(int argc,wchar_t** argv)
                 &&*reinterpret_cast<uint32_t*>(second.data()+layout.effective)==foreign,
                 "restore CAS detects a conflicting writer, preserves it and disables the route");
         }
+    }
+    if(argc==4)
+    {
+        // presetletter.1: 310.9.1 reads the driver's key once. Its cache stays as it is; its selector is heard all the same.
+        HMODULE module=LoadLibraryExW(argv[3],nullptr,DONT_RESOLVE_DLL_REFERENCES);
+        if(!module){std::cerr<<"provider mapping failed\n";return 2;}
+        const auto kind=Kind::eSuperResolution;
+        const auto answers=DiscoverSelector(module,kind);
+        std::cout<<"SR older selector=0x"<<std::hex<<answers.selector.begin-reinterpret_cast<uintptr_t>(module)<<std::dec<<'\n';
+        Check(!Discover(module,kind).selector.begin&&answers.selector.begin,"an unsupported cache layout still has a known selector");
+        Check(!Ensure(module,kind)&&!Ensure(module,kind),"it never becomes a route for the menu's preset");
+        const auto hook=entry_detour::ReadSnapshot(entry_detour::Kind::eSrPresetSelector,module);
+        Check(hook.current&&reinterpret_cast<uintptr_t>(hook.target)==answers.selector.begin,"its selector is hooked");
+        Check(!entry_detour::ReadSnapshot(entry_detour::Kind::eSrPresetReader,module).installed
+            &&!entry_detour::ReadSnapshot(entry_detour::Kind::eSrPresetReport,module).installed,"and nothing else of it");
     }
     std::cout<<"SR_OVERRIDE_AUDIT checks="<<checks<<" failures="<<failures<<'\n';
     return failures?1:0;

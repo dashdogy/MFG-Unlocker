@@ -8,6 +8,7 @@
 #include "optiscaler_host.h"
 #include "dxvk_module.h"
 #include "engine_module.h"
+#include "module_load_state.h"
 #include "xess/xess_mod.h"
 #include "scene_feed/census_common.h"
 #include "scene_feed/live.h"
@@ -132,7 +133,24 @@ FARPROC GraphicsReplacement(const char* name,void* value) noexcept {
     FreeLibrary(owner);
     return replacement;
 }
-bool Inspect(HMODULE module,size_t index,slots::Batch& batch,bool& graphics) noexcept {
+// packeddx11.1: "inspection-rejected" alone does not say which import of a renderer DLL was refused, nor what is odd
+// about its slot (Far Cry 6, GitHub 262).
+bool Take(HMODULE module,void** slot,void* value,void* replacement,const char* name,slots::Batch& batch,bool engine) noexcept {
+    if (batch.Add(module,slot,value,replacement,nullptr,nullptr,engine)) return true;
+    static std::atomic<unsigned> refused{0};
+    if (refused.fetch_add(1,std::memory_order_relaxed)>=8) return false;
+    MEMORY_BASIC_INFORMATION page{};
+    VirtualQuery(slot,&page,sizeof(page));
+    const auto address=reinterpret_cast<uintptr_t>(slot);
+    wchar_t line[256]{};
+    swprintf_s(line,L"MFG_PROXY_UI renderer-imports refused symbol=%hs slotRva=0x%llX offset=%u protection=0x%lX dataSlot=%d",name,
+        static_cast<unsigned long long>(address-reinterpret_cast<uintptr_t>(module)),static_cast<unsigned>(address%8),page.Protect,
+        int(slots::ImageSlot(module,slot)));
+    single_module::Log(line);
+    return false;
+}
+// `engine`: a DLL that looks DirectX up itself. A protector may have left the page of its imports executable.
+bool Inspect(HMODULE module,size_t index,slots::Batch& batch,bool& graphics,bool engine) noexcept {
     return slots::VisitImports(module,[&](const char* name,void** slot) {
         void* value=protected_pointer::ReadPointer(reinterpret_cast<uintptr_t>(slot));
         if (!strcmp(name,"D3D12CreateDevice") && SystemExport(value,L"d3d12.dll",name)) graphics=true;
@@ -143,20 +161,68 @@ bool Inspect(HMODULE module,size_t index,slots::Batch& batch,bool& graphics) noe
         if (GraphicsEntry(name)||device11) {
             if (const auto replacement=GraphicsReplacement(name,value)) {
                 graphics=true;
-                return batch.Add(module,slot,value,reinterpret_cast<void*>(replacement));
+                return Take(module,slot,value,reinterpret_cast<void*>(replacement),name,batch,engine);
             }
         } else if (!strcmp(name,"GetProcAddress") && SystemExport(value,L"kernel32.dll",name)) {
             const auto previous=bindings[index].original.load(std::memory_order_acquire);
             if (previous && previous!=reinterpret_cast<Resolver>(value)) return false;
             bindings[index].original.store(reinterpret_cast<Resolver>(value),std::memory_order_release);
-            return batch.Add(module,slot,value,reinterpret_cast<void*>(resolvers[index]));
+            return Take(module,slot,value,reinterpret_cast<void*>(resolvers[index]),name,batch,engine);
         }
         return true;
     });
 }
-bool SafeInspect(HMODULE module,size_t index,slots::Batch& batch,bool& graphics) noexcept {
-    __try { return Inspect(module,index,batch,graphics); }
+// linkeddx11.1: the D3D11 device entries a renderer links, each only where its slot holds that very system entry.
+void InspectLinked(HMODULE module,slots::Batch& batch) noexcept {
+    slots::VisitImports(module,[&](const char* name,void** slot) {
+        if (strcmp(name,"D3D11CreateDevice") && strcmp(name,"D3D11CreateDeviceAndSwapChain")) return true;
+        void* const value=protected_pointer::ReadPointer(reinterpret_cast<uintptr_t>(slot));
+        if (const auto replacement=GraphicsReplacement(name,value))
+            batch.Add(module,slot,value,reinterpret_cast<void*>(replacement));
+        return true;
+    });
+}
+bool SafeInspectLinked(HMODULE module,slots::Batch& batch) noexcept {
+    __try { InspectLinked(module,batch); return true; }
     __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool SafeInspect(HMODULE module,size_t index,slots::Batch& batch,bool& graphics,bool engine) noexcept {
+    __try { return Inspect(module,index,batch,graphics,engine); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// hiddenimports.1: a protected engine DLL's own import table, which its header does not name (engine_module.h). Its
+// DirectX creation entries get the menu's gateways and its GetProcAddress the resolver, each only where the slot holds
+// that very system entry. Any other is left as it is, and the log says what it held.
+struct Unlisted {
+    struct Entry { const char* name=nullptr; void* value=nullptr; DWORD protection=0; };
+    size_t tables=0,entries=0,taken=0,leftCount=0;
+    std::array<Entry,6> left{};
+};
+void InspectUnlisted(HMODULE module,size_t index,slots::Batch& batch,Unlisted& found) noexcept {
+    found.tables=engine_module::VisitUnlistedImports(module,[&](const char* name,void** slot) {
+        const bool resolver=!strcmp(name,"GetProcAddress");
+        if (!resolver && !GraphicsEntry(name) && strcmp(name,"D3D11CreateDevice")
+            && strcmp(name,"D3D11CreateDeviceAndSwapChain")) return;
+        ++found.entries;
+        void* const value=protected_pointer::ReadPointer(reinterpret_cast<uintptr_t>(slot));
+        void* replacement=nullptr;
+        if (!resolver) replacement=reinterpret_cast<void*>(GraphicsReplacement(name,value));
+        else if (SystemExport(value,L"kernel32.dll",name)) {
+            Resolver none=nullptr;
+            auto& original=bindings[index].original;
+            if (original.compare_exchange_strong(none,reinterpret_cast<Resolver>(value),std::memory_order_acq_rel)
+                || none==reinterpret_cast<Resolver>(value)) replacement=reinterpret_cast<void*>(resolvers[index]);
+        }
+        if (replacement && batch.Add(module,slot,value,replacement,nullptr,nullptr,true)) { ++found.taken; return; }
+        if (found.leftCount==found.left.size()) return;
+        auto& entry=found.left[found.leftCount++];
+        entry.name=name; entry.value=value;
+        protected_pointer::QueryProtection(reinterpret_cast<uintptr_t>(slot),entry.protection,sizeof(void*));
+    });
+}
+void SafeInspectUnlisted(HMODULE module,size_t index,slots::Batch& batch,Unlisted& found) noexcept {
+    __try { InspectUnlisted(module,index,batch,found); }
+    __except(EXCEPTION_EXECUTE_HANDLER) {}   // What it took until then was checked one by one.
 }
 // A declared slInit import whose bound slot holds the interposer's own entry.
 bool ImportsInit(HMODULE module,void* entry,bool& imported) noexcept {
@@ -176,6 +242,27 @@ void Log(const wchar_t* result,const wchar_t* path,const slots::Batch& batch) no
     swprintf_s(line.get(),33000,L"MFG_PROXY_UI renderer-imports result=%s imports=%zu published=%zu rollbackVerified=%d path=%s",
         result,batch.count,batch.published,batch.rollbackVerified,path);
     single_module::Log(line.get());
+}
+void LogUnlisted(const Unlisted& found,const wchar_t* path) noexcept {
+    if (!found.tables) return;
+    std::unique_ptr<wchar_t[]> line(new(std::nothrow) wchar_t[33000]);
+    std::unique_ptr<wchar_t[]> owner(new(std::nothrow) wchar_t[32768]);
+    if (!line || !owner) return;
+    swprintf_s(line.get(),33000,L"MFG_PROXY_UI unlisted-imports tables=%zu entries=%zu taken=%zu path=%s",
+        found.tables,found.entries,found.taken,path);
+    single_module::Log(line.get());
+    for (size_t i=0;i<found.leftCount;++i) {
+        const auto& entry=found.left[i];
+        HMODULE module=nullptr;
+        const bool image=entry.value && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+            |GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,reinterpret_cast<LPCWSTR>(entry.value),&module);
+        const DWORD count=image?GetModuleFileNameW(module,owner.get(),32768):0;
+        const wchar_t* leaf=L"no_module";   // Not filled yet, or a protector's own memory.
+        if (count && count<32768) { leaf=wcsrchr(owner.get(),L'\\'); leaf=leaf?leaf+1:owner.get(); }
+        swprintf_s(line.get(),33000,L"MFG_PROXY_UI unlisted-imports left-native symbol=%hs holds=%p in=%s page=0x%lX",
+            entry.name,entry.value,leaf,entry.protection);
+        single_module::Log(line.get());
+    }
 }
 
 // Enumerate only declared, already loaded dependencies; never enumerate the
@@ -255,6 +342,7 @@ struct UsedDll {
     bool decided=false;
     bool engine=false;
     bool reported=false;
+    bool unlisted=false;   // Its unlisted import tables are in the log.
 };
 std::array<UsedDll,128> usedDlls{};
 size_t usedDllNext=0;
@@ -295,6 +383,13 @@ void ReportUnarmed(HMODULE module,const wchar_t* path,const wchar_t* reason) noe
     if (!line) return;
     swprintf_s(line.get(),33000,L"MFG_PROXY_UI renderer-imports result=left-native reason=%s path=%s",reason,path);
     single_module::Log(line.get());
+}
+// Once per image: a DLL that nothing could be published for is looked at again on every pass.
+bool FirstUnlistedLook(HMODULE module) noexcept {
+    const uint64_t image=ImageId(module);
+    UsedDllGuard guard;
+    UsedDll* used=FindUsed(module,image);
+    return used && !std::exchange(used->unlisted,true);
 }
 // Whether the menu's gateways should answer this DLL's own lookups (engine_module.h). The game's code has to use the DLL:
 // `asked` now, or in an earlier call. The answer needs the DLL's data pages, so a call inside the loader only notes the
@@ -354,7 +449,7 @@ bool ArmOne(HMODULE module,bool asked) noexcept {
     if (index==bindings.size()) return dxvk;
     slots::Batch batch;
     bool graphics=false;
-    const bool inspected=SafeInspect(module,index,batch,graphics);
+    const bool inspected=SafeInspect(module,index,batch,graphics,looksUp);
     // SceneFeed: Unity's player imports no graphics entry and resolves d3d11 and dxgi with GetProcAddress, so its
     // resolver is the only way to its swap chain: for the census, and for the live feed (V1.8), whose DirectX 12
     // bridge takes the chain at creation. EA's OOA wrapper is the same case one step further: the executable's only
@@ -370,8 +465,17 @@ bool ArmOne(HMODULE module,bool asked) noexcept {
     // keeps the rule it had.
     const bool engine=looksUp&&!graphics&&!dxvk;
     graphics|=dxvk||engine;
-    if (!graphics) return false; // A generic plugin's resolver is not eligible.
+    if (!graphics) {
+        // linkeddx11.1: one that was loaded before the DLL-loaded notification was in place.
+        ArmLinkedRenderer(module);
+        return false; // A generic plugin's resolver is not eligible.
+    }
     if (!inspected) { Log(L"inspection-rejected",paths->module,batch); return dxvk; }
+    if (engine) {
+        Unlisted unlisted;
+        SafeInspectUnlisted(module,index,batch,unlisted);
+        if (FirstUnlistedLook(module)) LogUnlisted(unlisted,paths->module);
+    }
     if (!batch.count) {
         if (engine) ReportUnarmed(module,paths->module,L"its_GetProcAddress_import_is_not_kernel32s");
         return dxvk;
@@ -389,6 +493,94 @@ bool ArmOne(HMODULE module,bool asked) noexcept {
 }
 #endif
 }
+
+#if !MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
+namespace {
+// linkeddx11.1: the game's DLLs that link D3D11 device creation. Not among the bindings above: those are published one at a
+// time, and the thread that loads a DLL can't wait for another that may need the loader.
+struct LinkedRenderer {
+    enum class Outcome : unsigned { ePending,eArmed,eNoGateway,eRejected };
+    std::atomic<HMODULE> importer{nullptr}; // Pinned before its slots are published; never reused.
+    std::atomic<bool> armed{false};
+    std::atomic<Outcome> outcome{Outcome::ePending};
+    size_t imports=0,published=0;           // Written before `outcome`.
+    std::atomic<bool> reported{false};
+};
+std::array<LinkedRenderer,8> linkedRenderers{};
+
+// An executable that links a graphics API draws itself, and a DLL of its folder that links D3D11 is a library of its own
+// there. Unity's player has a rule of its own. Its answer is kept without a guard, which could wait for a thread that is
+// in the loader.
+std::atomic<int> executableDraws{-1};
+bool ExecutableDraws() noexcept {
+    int draws=executableDraws.load(std::memory_order_acquire);
+    if (draws<0) {
+        draws=0;
+        for (const char* leaf:{"d3d11.dll","d3d12.dll","vulkan-1.dll","UnityPlayer.dll"}) draws|=int(ExecutableImports(leaf));
+        executableDraws.store(draws,std::memory_order_release);
+    }
+    return draws!=0;
+}
+}
+#endif
+
+void ArmLinkedRenderer(HMODULE module) noexcept {
+#if !MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
+    if (gInsideOverlay || !single_module::OwnsBackend() || !single_module::OverlayAllowed() || optiscaler_host::Detected()
+        || !engine_module::LinksD3D11(module) || ExecutableDraws()) return;
+    for (const auto& known:linkedRenderers) if (known.importer.load(std::memory_order_acquire)==module) return;
+    std::unique_ptr<ModulePaths> paths(new(std::nothrow) ModulePaths);
+    if (!paths || !LocalApplicationDll(module,*paths)) return;
+    const wchar_t* const leaf=wcsrchr(paths->module,L'\\');
+    if (!leaf || engine_module::Middleware(leaf+1) || engine_module::WindowsName(leaf+1)
+        || engine_module::ExportsDirectX(module)) return;
+    // The loader may still be filling in the imports of a DLL another thread loads (module_load_state.h).
+    if (module_load_state::Read(module)==module_load_state::State::eNotReady) return;
+    HMODULE pinned=nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(module),&pinned) || pinned!=module) return;
+    for (auto& entry:linkedRenderers) {
+        HMODULE none=nullptr;
+        if (!entry.importer.compare_exchange_strong(none,module,std::memory_order_acq_rel)) {
+            if (none==module) return; // Another thread has it.
+            continue;
+        }
+        slots::Batch batch;
+        const bool inspected=SafeInspectLinked(module,batch);
+        const bool armed=inspected && batch.count && batch.Publish();
+        entry.armed.store(armed,std::memory_order_release);
+        entry.imports=batch.count;
+        entry.published=batch.published;
+        entry.outcome.store(armed?LinkedRenderer::Outcome::eArmed:inspected && !batch.count
+            ?LinkedRenderer::Outcome::eNoGateway:LinkedRenderer::Outcome::eRejected,std::memory_order_release);
+        // displayscaling.2: this is the game's renderer, and the game has not asked for the screen's size yet.
+        if (armed) single_module::GiveGameRealPixels();
+        return;
+    }
+#else
+    (void)module;
+#endif
+}
+void ReportLinkedRenderers() noexcept {
+#if !MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
+    for (auto& entry:linkedRenderers) {
+        const auto outcome=entry.outcome.load(std::memory_order_acquire);
+        if (outcome==LinkedRenderer::Outcome::ePending || entry.reported.exchange(true,std::memory_order_acq_rel)) continue;
+        std::unique_ptr<ModulePaths> paths(new(std::nothrow) ModulePaths);
+        std::unique_ptr<wchar_t[]> line(new(std::nothrow) wchar_t[33000]);
+        if (!paths || !line) return;
+        const DWORD count=GetModuleFileNameW(entry.importer.load(std::memory_order_acquire),paths->module,_countof(paths->module));
+        if (!count || count>=_countof(paths->module)) wcscpy_s(paths->module,L"(unknown)");
+        swprintf_s(line.get(),33000,L"MFG_PROXY_UI renderer-imports result=%s imports=%zu published=%zu path=%s",
+            outcome==LinkedRenderer::Outcome::eArmed?L"armed (linked)":outcome==LinkedRenderer::Outcome::eNoGateway
+                ?L"left-native reason=no_gateway_for_its_D3D11_import":L"left-native reason=its_D3D11_import_could_not_be_written",
+            entry.imports,entry.published,paths->module);
+        single_module::Log(line.get());
+    }
+    single_module::LogGameRealPixels();
+#endif
+}
+bool ExecutableLinks(const char* leaf) noexcept { return ExecutableImports(leaf); }
 
 void ArmModule(HMODULE module,bool asked) noexcept {
 #if !MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
@@ -423,6 +615,11 @@ bool EngineCaller(const void* address) noexcept {
     for (const auto& binding:bindings)
         if (binding.engine.load(std::memory_order_acquire) && binding.complete.load(std::memory_order_acquire)
             && slots::ImageEntry(binding.importer.load(std::memory_order_acquire),const_cast<void*>(address))) return true;
+#if !MFG_UNLOCK_DIAGNOSTIC_NO_SINGLE_OVERLAY
+    for (const auto& entry:linkedRenderers)
+        if (entry.armed.load(std::memory_order_acquire)
+            && slots::ImageEntry(entry.importer.load(std::memory_order_acquire),const_cast<void*>(address))) return true;
+#endif
     return false;
 }
 HMODULE StreamlineHost(const void* caller,HMODULE interposer) noexcept {

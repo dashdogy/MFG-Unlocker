@@ -39,6 +39,8 @@ struct Snapshot
     uint64_t configurationReads = 0;
     uint64_t reportReads = 0;
     uint64_t configurationResets = 0;
+    // presetletter.1: the preset DLSS-G runs with, 1 (A) to 3 (C), whoever asked for it; 0: this version does not tell.
+    uint32_t presetInUse = 0;
 };
 
 // 0 leaves game/driver reads untouched; 1 selects A, 2 selects B and 3 selects C

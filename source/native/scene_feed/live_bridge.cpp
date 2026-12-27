@@ -5,7 +5,8 @@
 //   DirectX 11   the observer finishes its copies; back buffer -> shared colour; Signal(shared fence, n); Flush
 //   DirectX 12   queue Wait(shared fence, n); a list: shared colour -> presentation back buffer; presentation Present
 // The queue's wait is on the GPU's timeline, so the CPU never waits for DirectX 11 to finish the frame. What bounds
-// the frames in flight is the ring of command allocators: one is reused only after its list has run.
+// the frames in flight is the wait after the present (bridge_queue.h), with the game's own limit where it set one, and
+// at the latest the ring of command allocators: one is reused only after its list has run.
 //
 // Shared textures rest in COMMON on the DirectX 12 side. A copy source (or a texture a shader only reads) is promoted
 // from COMMON and decays back when its list ends, so no barrier is recorded for one and DirectX 11 may write it again
@@ -22,6 +23,8 @@
 #include "scene_feed/bridge_back.h"
 #include "scene_feed/live_d3d11.h"
 #include "scene_feed/live_host.h"
+#include "scene_feed/live_policy.h"
+#include "scene_feed/output_gamma.h"
 #include "ui_host.h"
 #include "scene_feed_dxbc/stretch.h"
 #include <d3d11_4.h>
@@ -66,7 +69,12 @@ constexpr LONG_PTR kFrameExStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_E
 // How often a present looks at the window's client area (Request::outputAtWindow).
 constexpr ULONGLONG kWindowCheckMs = 250;
 
+// How often a present asks the game's device for its maximum frame latency (bridgequeue.1).
+constexpr ULONGLONG kLatencyCheckMs = 250;
+
 std::atomic<uint32_t> gRefusalsLogged{0};
+// [SceneFeed] FrameQueue, and the limit in use for Describe: its frames, and whose it is (bridge_queue::From).
+std::atomic<uint32_t> gFrameQueue{0}, gQueueFrames{0}, gQueueFrom{0};
 
 // ---------------------------------------------------------------- process-wide state
 class Chain;
@@ -281,11 +289,18 @@ public:
     {
         if (!fullscreen && target) return DXGI_ERROR_INVALID_CALL;
         const Lease lease(this);
+        // gammaramp.1: before the game can see that it is in fullscreen, on any thread.
+        if (fullscreen) {
+            ComPtr<IDXGIOutput> display = target;
+            if (!display) ContainingOutput(&display);
+            output_gamma::StandIn(output_gamma::Owner::eBridge, true, display.Get());
+        }
         WindowChange change;
         {
             const Lock lock(this);
             change = DecideFullscreen(fullscreen != FALSE, target);
         }
+        if (!fullscreen) output_gamma::StandIn(output_gamma::Owner::eBridge, false, nullptr);
         // Outside the lock: a window of another thread changes through messages to that thread, and a game's
         // handler calls back into this chain (it resizes its buffers on WM_SIZE).
         ApplyWindow(change);
@@ -342,6 +357,7 @@ public:
             windowed = !fullscreen_;
         }
         // Emulated fullscreen keeps covering its monitor: there is no display mode to change.
+        if (!windowed) TellSize(mode->Width, mode->Height);
         if (!windowed || !mode->Width || !mode->Height || IsIconic(window_)) return S_OK;
         RECT outer{}, client{};
         if (!GetWindowRect(window_, &outer) || !GetClientRect(window_, &client)) return S_OK;
@@ -452,7 +468,8 @@ public:
         *height = sourceHeight_ ? sourceHeight_ : gameDesc_.Height;
         return S_OK;
     }
-    // Only a chain created with the waitable-object flag has a frame latency of its own.
+    // Only a chain created with the waitable-object flag has a frame latency of its own. The next present holds to it
+    // (DecideQueue).
     HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT latency) override
     {
         const Call call(this);
@@ -469,8 +486,9 @@ public:
         *latency = maxLatency_;
         return S_OK;
     }
-    // A handle of the caller's to the bridge's own semaphore, released once per present (the hidden chain is not
-    // created waitable). Null for a chain created without the flag.
+    // A handle of the caller's to the bridge's own semaphore, released once per present, after the present's own wait
+    // for the queue: that wait is what bounds the game's frames, not the semaphore (the hidden chain is not created
+    // waitable). Null for a chain created without the flag.
     HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override
     {
         const Call call(this);
@@ -600,6 +618,23 @@ private:
         colour12_ = opened;
         resolve11_ = resolve;
         return S_OK;
+    }
+    // formatkept.1: whether the game's back buffer and the shared texture have the formats asked of them, or ones a copy goes
+    // between. An HDR add-on for ReShade (RenoDX) makes the game's textures floats as they are created, the shared one among
+    // them, and leaves the hidden chain's buffer alone, whose window it takes for a tool's: no copy goes from one to the
+    // other, and the screen stayed black (Bulletstorm, GitHub 258, 22 Dec 2026). The shared texture is asked on the
+    // DirectX 12 side, where no layer answers with the description it was asked for.
+    bool PictureFormatKept() noexcept
+    {
+        ComPtr<ID3D11Texture2D> back;
+        D3D11_TEXTURE2D_DESC game{};
+        if (SUCCEEDED(hiddenChain_->GetBuffer(0, IID_PPV_ARGS(&back))) && back) back->GetDesc(&game);
+        const DXGI_FORMAT shared = colour12_ ? colour12_->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
+        if (live_policy::CopiesTo(shared, twin_) && (!back || live_policy::CopiesTo(game.Format, gameDesc_.Format))) return true;
+        Log(L"another mod changed the picture's format: the game's back buffer asked %u, made %u; the shared texture asked %u, made "
+            L"%u. No picture goes from one to the other (HDR add-ons for ReShade such as RenoDX do this)", unsigned(gameDesc_.Format),
+            unsigned(game.Format), unsigned(twin_), unsigned(shared));
+        return false;
     }
     // A texture both devices see: made on DirectX 11 and shared by NT handle, opened on DirectX 12.
     HRESULT CreateShared(UINT width, UINT height, DXGI_FORMAT format, ComPtr<ID3D11Texture2D>& texture11,
@@ -818,12 +853,20 @@ private:
         scene_.jitterMixed = in.jitterMixed;
         scene_.taaLeftOut = in.taaLeftOut;
         scene_.taaKept = in.taaKept;
+        scene_.taaHidden = in.taaHidden;
+        scene_.taaRecorded = in.taaRecorded;
         scene_.gameJitterX = in.gameJitterX;
         scene_.gameJitterY = in.gameJitterY;
         scene_.gameJitterPeriod = in.gameJitterPeriod;
+        scene_.vectorOffsetX = in.vectorOffsetX;
+        scene_.vectorOffsetY = in.vectorOffsetY;
         scene_.gameCameraKnown = in.cameraKnown;
         scene_.gameCameraStored = in.cameraKnown && in.cameraStored;
         if (in.cameraKnown) std::memcpy(scene_.gameCamera, in.camera, sizeof(scene_.gameCamera));
+        scene_.gameLensKnown = in.lensKnown;
+        scene_.gameTurnKnown = in.turnKnown;
+        std::memcpy(scene_.gameLens, in.lens, sizeof(scene_.gameLens));
+        std::memcpy(scene_.gameTurn, in.turn, sizeof(scene_.gameTurn));
         scene_.depthTargets = in.depthTargets;
         scene_.velocityCandidates = in.velocityCandidates;
         // V1.8 game inputs: what the game handed XeSS on DirectX 11 (live11::OfferGameInput).
@@ -854,12 +897,48 @@ private:
             // flags describe its own chain. Tearing as the presentation chain was created for it.
             UINT presentFlags = flags & DXGI_PRESENT_RESTART;
             if (!sync && tearing_) presentFlags |= DXGI_PRESENT_ALLOW_TEARING;
+            DecideQueue();
             result = PresentInner(sync, presentFlags);
+            KeepUntilRead();
+            Hold(result);   // where no feed did from inside that call
             if (hiddenPresent_) hiddenChain_->Present(0, 0);
         }
         if (observer_) live11::EndFrame();
         if (waitable_) ReleaseSemaphore(waitable_, 1, nullptr);
         return result;
+    }
+
+    // sharedread.1: there is one texture for the depth, one for the vectors and one for the picture, and nothing kept the game's next
+    // frame from writing them while the queue still had this one to read. A game that runs ahead of the graphics card did (God of War,
+    // 26 Dec 2026: half the vectors did not belong to the camera, which was put out of use for it). From here on the game's context
+    // waits for the queue. The value is signalled already, and the queue waits for nothing the game has yet to draw.
+    void KeepUntilRead() noexcept
+    {
+        if (!readFence11_ || readValue_ == readWaited_) return;
+        if (SUCCEEDED(context4_->Wait(readFence11_.Get(), readValue_))) readWaited_ = readValue_;
+    }
+
+    // How many frames may wait: the game's own limit, which DXGI enforces on a chain that presents and this one's does
+    // not (bridge_queue.h).
+    void DecideQueue() noexcept
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (now - latencyChecked_ >= kLatencyCheckMs) {
+            latencyChecked_ = now;
+            UINT frames = 0;
+            deviceLatency_ = dxgiDevice1_ && SUCCEEDED(dxgiDevice1_->GetMaximumFrameLatency(&frames)) ? frames : 0;
+        }
+        const bridge_queue::Limit limit =
+            bridge_queue::Choose(gFrameQueue.load(std::memory_order_relaxed), waitableAsked_, maxLatency_, deviceLatency_);
+        if (queueLimit_ && limit == queueChosen_) return;
+        queueChosen_ = limit;
+        queueLimit_ = limit.frames;
+        gQueueFrames.store(limit.frames, std::memory_order_relaxed);
+        gQueueFrom.store(uint32_t(limit.from), std::memory_order_relaxed);
+        // A game that changes its limit all the time does not fill the log.
+        if (queueLogged_++ < 8)
+            Log(L"frames waiting behind the one on the screen: at most %u (limit from: %hs; device=%u waitable=%d chain=%u)",
+                limit.frames, bridge_queue::FromName(limit.from), deviceLatency_, waitableAsked_, maxLatency_);
     }
 
     // ---- resize
@@ -900,6 +979,7 @@ private:
             if (count) gameDesc_.BufferCount = count;
         }
         gameDesc_.Flags = flags;
+        sizeNotice_.Followed(gameDesc_.Width, gameDesc_.Height);
         sourceWidth_ = sourceHeight_ = 0;
         const DXGI_FORMAT twin = UnormTwin(gameDesc_.Format);
         // A game that resizes to what it has (every WM_SIZE of a drag) keeps the shared texture, and the
@@ -929,6 +1009,7 @@ private:
         twin_ = twin;
         DecideFormat();
         const HRESULT colour = game ? CreateColour() : S_OK;
+        if (game && SUCCEEDED(colour)) PictureFormatKept();   // said in the log
         DecideOutput();
         const HRESULT presented = inner_->ResizeBuffers(0, outputWidth_, outputHeight_,
             presentFormat_ == innerFormat_ ? DXGI_FORMAT_UNKNOWN : presentFormat_, innerFlags_);
@@ -973,6 +1054,25 @@ private:
     }
 
     // ---- the game's window
+    // sekirores.1: in emulated fullscreen the window keeps its size, and FromSoftware's engine resizes its buffers on the WM_SIZE
+    // a display mode change would have brought (live_policy.h SizeNotice; the DirectX 12 chain's TellSize says the same to
+    // Elden Ring). Posted: the window's thread may be waiting for this one. Where the feed asks for it (Request::tellSize): other engines resize by themselves.
+    void TellSize(UINT width, UINT height) noexcept
+    {
+        if (!tellSize_ || IsIconic(window_)) return;
+        UINT gameWidth = 0, gameHeight = 0;
+        {
+            const Lock lock(this);
+            gameWidth = gameDesc_.Width;
+            gameHeight = gameDesc_.Height;
+            if (!sizeNotice_.Due(width, height, gameWidth, gameHeight, false, GetTickCount64())) return;
+        }
+        const BOOL posted = PostMessageW(window_, WM_SIZE, SIZE_RESTORED, MAKELPARAM(width, height));
+        static std::atomic<uint32_t> lines{0};
+        if (lines.fetch_add(1) < 16)
+            Log(L"WM_SIZE %ux%u posted to the game's window (posted=%d): it asked for that mode, the window keeps its size and the game's buffers are %ux%u",
+                width, height, int(posted), gameWidth, gameHeight);
+    }
     HRESULT ContainingOutput(IDXGIOutput** output) noexcept
     {
         *output = nullptr;
@@ -1039,6 +1139,8 @@ private:
 
     std::atomic<ULONG> refs_{1};
     CRITICAL_SECTION lock_;
+    live_policy::SizeNotice sizeNotice_;   // under the lock (TellSize)
+    bool tellSize_ = false;
 
     // The game's side.
     ComPtr<ID3D11Device> device11_;
@@ -1058,6 +1160,13 @@ private:
     bool waitableAsked_ = false;
     UINT maxLatency_ = 1;
     HANDLE waitable_ = nullptr;
+    // bridgequeue.1: the game's device, for its maximum frame latency; that latency when it was last asked for (0: not
+    // known) and when; and the limit decided from it.
+    ComPtr<IDXGIDevice1> dxgiDevice1_;
+    UINT deviceLatency_ = 0;
+    ULONGLONG latencyChecked_ = 0;
+    bridge_queue::Limit queueChosen_{};
+    uint32_t queueLogged_ = 0;
 
     // Emulated fullscreen.
     bool fullscreen_ = false, saved_ = false;
@@ -1072,6 +1181,8 @@ private:
 
     // The fence and the image, on DirectX 11.
     ComPtr<ID3D11Fence> sharedFence11_;
+    ComPtr<ID3D11Fence> readFence11_;                     // sharedread.1; null: could not be made, and nothing waits
+    uint64_t readWaited_ = 0;
     ComPtr<ID3D11Texture2D> colour11_, resolve11_;
 
     // The scene event's textures, both made on DirectX 11 and opened on DirectX 12: the camera's image at its own size
@@ -1102,6 +1213,7 @@ bool Chain::Init(const Request& request, const char*& why)
     device11_ = request.device;
     seat_ = request.seat;
     outputAtWindow_ = request.outputAtWindow;
+    tellSize_ = request.outputAtWindow && request.tellSize;
     gameDesc_ = request.desc;
     if (request.fullscreenGiven) fullscreenDesc_ = request.fullscreen;
     else fullscreenDesc_.Windowed = TRUE;
@@ -1128,6 +1240,7 @@ bool Chain::Init(const Request& request, const char*& why)
     if (SUCCEEDED(hr)) hr = dxgiDevice->GetAdapter(&adapter_);
     if (SUCCEEDED(hr) && adapter_) hr = adapter_->GetDesc(&adapterDesc);
     if (FAILED(hr) || !adapter_) return failed("adapter", hr);
+    dxgiDevice.As(&dxgiDevice1_);
     if (!MakeDevice(adapterDesc.AdapterLuid, why)) return false;
 
     // c. The fence both devices see (DirectX 11 signals it, the queue waits for it), and the queue's own.
@@ -1136,6 +1249,11 @@ bool Chain::Init(const Request& request, const char*& why)
     hr = device11_5_->OpenSharedFence(handle, IID_PPV_ARGS(&sharedFence11_));
     if (handle) CloseHandle(handle);
     if (FAILED(hr) || !sharedFence11_) return failed("shared_fence", hr);
+    if (MakeReadFence(handle)) {
+        if (FAILED(device11_5_->OpenSharedFence(handle, IID_PPV_ARGS(&readFence11_)))) readFence11_.Reset();
+        CloseHandle(handle);
+    }
+    if (!readFence11_) Log(L"no fence back to the game's device: its next frame may write what this one's still reads");
     if (!MakeLists(why)) return false;
 
     // d. The game's description as a real DirectX 11 chain on a window nobody sees: its buffer 0 is the game's back
@@ -1156,6 +1274,8 @@ bool Chain::Init(const Request& request, const char*& why)
     // e. The texture the image crosses in.
     hr = CreateColour();
     if (FAILED(hr)) return failed("shared_colour", hr);
+    // Before anything is on the game's window: the game gets a chain of its own then, as without the bridge.
+    if (!PictureFormatKept()) return failed("picture_format_changed", E_INVALIDARG);
 
     // f. The presentation chain on the game's window, through the menu's DXGI layer: the seat takes it and the feed
     //    attaches from inside this call, so what the feed asks the bridge for is there first. Its size is the game's,
@@ -1194,6 +1314,7 @@ Chain::~Chain()
     if (gLive == this) gLive = nullptr;
     ReleaseSRWLockExclusive(&gLiveLock);
     if (observer_) live11::Detach();
+    if (fullscreen_) output_gamma::StandIn(output_gamma::Owner::eBridge, false, nullptr);
     // Only on teardown of a lost D3D11 device can its fence never advance. Never
     // manufacture completion on behalf of a live producer during a resize.
     if (sharedFence12_ && sharedValue_ && device11_ && FAILED(device11_->GetDeviceRemovedReason()))
@@ -1202,6 +1323,7 @@ Chain::~Chain()
     // The DirectX 11 side: what was shared, then the hidden chain and its window. A window is destroyed by the
     // thread that made it; from another thread it is asked to close itself.
     sharedFence11_.Reset();
+    readFence11_.Reset();
     colour11_.Reset();
     resolve11_.Reset();
     scene11_.Reset();
@@ -1214,11 +1336,13 @@ Chain::~Chain()
     context4_.Reset();
     context_.Reset();
     device11_5_.Reset();
+    dxgiDevice1_.Reset();
     device11_.Reset();
     adapter_.Reset();
     factory_.Reset();
     if (published_) {
         SetSummary(Summary{});
+        gQueueFrames.store(0, std::memory_order_relaxed);   // the next bridge has a limit from its first present on
         Withdraw();
     }
     DeleteCriticalSection(&lock_);
@@ -1337,6 +1461,7 @@ bool Chain::PassEvent(const live11::ColourPass& pass, ID3D11ShaderResourceView**
     if (seat_ != Seat::eDlssg) return skip("seat");
     const SceneHandler handler = gSceneHandler.load(std::memory_order_acquire);
     if (!handler) return skip("no_feed");
+    if (pass.stretched && !read) return skip("stretched");   // its output is too small for the image
     // DLSS's image is made at the back buffer's size: the pass's output must have it.
     if (pass.outputWidth != gameDesc_.Width || pass.outputHeight != gameDesc_.Height) return skip("taa_output_size");
     if (!pass.width || !pass.height || pass.width > pass.outputWidth || pass.height > pass.outputHeight) return skip("taa_part");
@@ -1357,7 +1482,9 @@ bool Chain::PassEvent(const live11::ColourPass& pass, ID3D11ShaderResourceView**
         : toned ? UnormTwin(live_policy::TypedColour(pass.format)) : pass.format;
     if ((!SupportedFormat(format) && !packed && !widened && !(read && format == DXGI_FORMAT_R11G11B10_FLOAT))
         || (pass.direct && !SupportedFormat(pass.outputFormat))) return skip("taa_format");
-    if (read) {
+    // stretchdraw.1: handed out like Unity's, and the picture is any engine's: nothing of Unity's holds for it.
+    const bool unity = read && !pass.stretched;
+    if (unity) {
         // The output is the back buffer, or a target the observer has seen reach it unchanged (URP's own intermediate).
         ComPtr<ID3D11Texture2D> back;
         if (FAILED(hiddenChain_->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return skip("back_buffer");
@@ -1372,7 +1499,7 @@ bool Chain::PassEvent(const live11::ColourPass& pass, ID3D11ShaderResourceView**
     if (toned && (pass.x || pass.y || pass.width != pass.outputWidth || pass.height != pass.outputHeight)) return skip("taa_part");
     if (!EnsureSceneTextures(pass.width, pass.height, format, toned || widened || pass.direct ? pass.outputFormat : format))
         return skip("textures");
-    if (read && !EnsureScaleRead(pass.format)) return skip("scale_view");
+    if (read && !EnsureScaleRead(unity ? pass.format : pass.imageFormat)) return skip("scale_view");
     gSceneWidth.store(pass.width, std::memory_order_relaxed);
     gSceneHeight.store(pass.height, std::memory_order_relaxed);
 
@@ -1404,10 +1531,10 @@ bool Chain::PassEvent(const live11::ColourPass& pass, ID3D11ShaderResourceView**
     scene.width = pass.width;
     scene.height = pass.height;
     scene.format = format;
-    scene.display = pass.direct && pass.outputFormat != DXGI_FORMAT_R16G16B16A16_FLOAT;
+    scene.display = (pass.direct || pass.corner) && pass.outputFormat != DXGI_FORMAT_R16G16B16A16_FLOAT;
     scene.decodeOutput = toned && pass.decodedOutput;
     // Unity stores a render texture upside down on Direct3D; the draw this stands in for turns it over.
-    scene.upsideDown = read != nullptr;
+    scene.upsideDown = unity;
     LARGE_INTEGER fed{}, done{};
     QueryPerformanceCounter(&fed);
     const bool shown = RunSceneHandler(handler, scene, upscaled12_.Get());
@@ -1431,12 +1558,12 @@ bool Chain::PassEvent(const live11::ColourPass& pass, ID3D11ShaderResourceView**
             const Unpredicated unpredicated(context_.Get());
             context_->CopyResource(scaleSrgb_.Get(), upscaled11_.Get());
         }
-        if (!scaleLogged_) {
+        if (unity && !scaleLogged_) {
             scaleLogged_ = true;
             Log(L"Unity's scaling draw reads DLSS's image: %ux%u -> %ux%u, view format %u, camera format %u", pass.width, pass.height,
                 pass.outputWidth, pass.outputHeight, unsigned(pass.format), unsigned(input.Format));
         }
-        gSceneWhy.store("unity_scale_draw", std::memory_order_relaxed);
+        gSceneWhy.store(unity ? "unity_scale_draw" : "taa_stretched", std::memory_order_relaxed);
         return SUCCEEDED(scaleRead_.CopyTo(read));
     }
     {
@@ -1448,6 +1575,7 @@ bool Chain::PassEvent(const live11::ColourPass& pass, ID3D11ShaderResourceView**
 }
 
 std::atomic<uint64_t> gDirectPasses{0};
+std::atomic<uint64_t> gTaaPasses{0};
 
 bool Chain::StretchOver(const live11::ColourPass& pass) noexcept
 {
@@ -1545,14 +1673,16 @@ bool RunPass(const live11::ColourPass& pass, ID3D11ShaderResourceView** read) no
 
 bool OnTaaPass(const live11::TaaPass& pass) noexcept
 {
-    const bool done = RunPass(pass, nullptr);
+    const bool done = RunPass(pass, pass.stretched ? pass.image : nullptr);
     // globalfix.1: the observer's miss line says the bridge's reason.
     if (!done) live11::NoteTaaMiss(gSceneWhy.load(std::memory_order_relaxed));
+    else gTaaPasses.fetch_add(1, std::memory_order_release);
     return done;
 }
 } // namespace
 
 uint64_t DirectPasses() noexcept { return gDirectPasses.load(std::memory_order_acquire); }
+uint64_t TaaPasses() noexcept { return gTaaPasses.load(std::memory_order_acquire); }
 
 bool Create(const Request& request, IDXGISwapChain1** chain, const char*& why) noexcept
 {
@@ -1664,8 +1794,20 @@ void Describe(char* text, size_t count) noexcept
     char output[32]{};
     if (summary.outputWidth != summary.width || summary.outputHeight != summary.height)
         snprintf(output, std::size(output), " out=%ux%u", summary.outputWidth, summary.outputHeight);
-    snprintf(text, count, "bridge %ux%u%s fmt=%u->%u msaa=%u swap=%s tear=%d fs=%d wait=fence | %s", summary.width, summary.height,
-        output, summary.gameFormat, summary.presentFormat, summary.samples, summary.swap, summary.tearing, summary.fullscreen,
-        observer);
+    // The queue behind the screen: the limit and whose it is, and how long a present was held for it.
+    char queue[64]{};
+    if (const uint32_t frames = gQueueFrames.load(std::memory_order_relaxed)) {
+        uint32_t heldUs = 0;
+        bool screen = false;
+        QueueHeld(heldUs, screen);
+        snprintf(queue, std::size(queue), " queue=%u/%s held=%.1fms%s", frames,
+            bridge_queue::FromName(bridge_queue::From(gQueueFrom.load(std::memory_order_relaxed))), heldUs / 1000.0,
+            screen ? "/screen" : "");
+    }
+    snprintf(text, count, "bridge %ux%u%s fmt=%u->%u msaa=%u swap=%s tear=%d fs=%d wait=fence%s | %s", summary.width,
+        summary.height, output, summary.gameFormat, summary.presentFormat, summary.samples, summary.swap, summary.tearing,
+        summary.fullscreen, queue, observer);
 }
+
+void SetFrameQueue(uint32_t frames) noexcept { gFrameQueue.store(frames, std::memory_order_relaxed); }
 }

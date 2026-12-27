@@ -71,9 +71,18 @@ struct Capture
     bool taaLeftOut = false;
     float gameJitterX = 0.0f, gameJitterY = 0.0f;
     uint32_t gameJitterPeriod = 0;
+    // respawn.1: this frame's camera offset, which the vectors hold in Respawn's engine (live_policy::DecodeOf), as the game
+    // stores it: 1 is the whole of the part the scene fills. 0 where it is not known, and in every other engine.
+    float vectorOffsetX = 0.0f, vectorOffsetY = 0.0f;
     // The game's anti-aliasing pass was found this frame and ran as the game made it (alpha.32): its camera offset is
     // not known yet, or DLSS did not take its place. The feed does not run DLSS on such a frame.
     bool taaKept = false;
+    // kcdcamera.1: the pass ran as the game made it when it was last found, and this frame could not show it: other vectors
+    // than the ones it was found by are picked (live_policy::TaaSighting). It may be there still.
+    bool taaHidden = false;
+    // listtaa.1: the pass is in the command lists the game records and ran as the game made it: its camera offset is not known
+    // yet, or DLSS did not ask for its place. DLSS runs on the finished picture meanwhile, and no offset is added below the pass.
+    bool taaRecorded = false;
 
     // The part of its targets the scene was drawn in (alpha.29, live_policy::RegionOf): Unreal Engine 4 below 100 %
     // screen percentage draws it into the top-left of full-size targets. The depth above is cut to it (its size is
@@ -89,6 +98,9 @@ struct Capture
     bool cameraKnown = false;
     float camera[11]{};
     bool cameraStored = false;
+    // camerasolve.1: live::SceneCapture's gameLens and gameTurn, of the camera at the scene's depth draws.
+    bool lensKnown = false, turnKnown = false;
+    float lens[2]{}, turn[3]{};
 
     // V1.8 game inputs: this frame's depth and vectors are what the game handed XeSS (OfferGameInput). Its runtime
     // (game_inputs::Runtime), the vector scale it declared (stored value x scale = pixels at the velocity's size), its
@@ -146,8 +158,9 @@ void EndFrame() noexcept;
 // An offset that is not a number, or half a pixel or more on either axis, is taken as (0, 0). The offset is read when
 // a viewport is moved: where the game sets viewports or changes its targets, and at EndFrame for what stays bound
 // into the next frame. So a call before EndFrame reaches that frame's first draw; one after it, the first viewport
-// or target call of the frame. Nothing is moved before the scene's depth target has been picked, on a device whose
-// depth cannot be handed over (below feature level 11_0 among them), or in what a deferred context records.
+// or target call of the frame. Nothing is moved before the scene's depth target has been picked, or on a device whose
+// depth cannot be handed over (below feature level 11_0 among them). What a deferred context records is moved by the
+// offset set while it records, wherever its list runs (listjitter.1).
 void SetJitter(float x, float y) noexcept;
 
 // mipbias.1: the texture mip bias, in hundredths of a mip level, while the feed's DLSS upscales (0: none). From the
@@ -203,6 +216,18 @@ struct ColourPass
     // taatone.1: the pass writes its 8-bit picture out of sRGB into a float image (live_policy::PassTone::eDecoded,
     // measured): the handler's image has to be written the same way. False: values as the picture stores them.
     bool decodedOutput = false;
+    // stretchdraw.1: the pass writes its picture at the scene's size, and a draw of the game's stretches that over the screen
+    // after it (Dunia below its full size). `outputWidth` and `outputHeight` are the screen's. The handler leaves `output`
+    // alone and puts a view of its image, of `imageFormat`, into `image`: that draw reads it in the picture's place.
+    bool stretched = false;
+    DXGI_FORMAT imageFormat = DXGI_FORMAT_UNKNOWN;
+    ID3D11ShaderResourceView** image = nullptr;
+    // skyrim.2: with `stretched`: the smaller picture stands in the top left corner of `output`, which is as large as the
+    // screen, and the draw after it reads that corner by numbers of its own. It runs as it is, and `image` goes over it.
+    bool corner = false;
+    // tsaamask.1: with `stretched`: the pass writes `output` at the screen's size itself, and a mask and the depth beside it that
+    // the rest of the frame needs (Titanfall 2). It runs as it is, once the handler is done, and `image` goes over `output`.
+    bool beside = false;
 };
 struct TaaPass : ColourPass {};
 // Mixed-format replacement is legal only at a handler that produces the target's
@@ -229,6 +254,9 @@ void SetCameraOffset(CameraOffset source) noexcept;
 // gameprofile.6: Creation Engine draws its scene into a part of this screen's size, a pixel short of it each way
 // (creation_policy::WholeView): those viewports and scissors of the game's go on whole. (0, 0): none do.
 void SetWholeParts(uint32_t width, uint32_t height) noexcept;
+// skyrim.2: the engine's anti-aliasing leaves a smaller picture in the corner of a full-size target and stretches it over the
+// screen after that (creation_screen::FillsScreen): such a pass is offered to the handler too (ColourPass::corner).
+void SetCornerPass(bool on) noexcept;
 // A scriptable camera may never issue the built-in camera event. At a verified
 // final scaling draw, hand back one owned view to substitute only for that draw.
 using ScaleHandler = bool (*)(const ColourPass&, ID3D11ShaderResourceView**) noexcept;
@@ -237,6 +265,7 @@ void SetScaleDraw(ScaleHandler handler, uint32_t width = 0, uint32_t height = 0,
 bool ScaleIntermediate(ID3D11Texture2D* output, ID3D11Texture2D* back) noexcept;
 void PresentedTexture(ID3D11Texture2D* target, Capture* present = nullptr) noexcept;
 void MotionAudit(uint64_t key, bool accepted) noexcept;
+void MotionStands(uint64_t key) noexcept;   // choicehold.1: its proof still stands, and it was drawn in this frame
 void DepthAudit(uint64_t key) noexcept;
 uint64_t PassLayout() noexcept;
 
@@ -272,6 +301,8 @@ void SetCameraTrusted(bool trusted) noexcept;
 // ClipToPrevClips refused, batches whose buffers had no copy or no camera, frames looked at since one, reports and
 // dumps made, the jitter taken out and the field of view.
 void DescribeCamera(char* text, size_t count) noexcept;
+// listtaa.1: the anti-aliasing pass in the game's command lists, its camera's offset, and why it stays (the status line).
+void DescribeLists(char* text, size_t count) noexcept;
 
 // ---- The interface at the window's size (V1.8 alpha.4), for the bridge's scene event (live_bridge.h SceneEvent).
 // The colour target the game's draws went to last in this frame (at a scene event: where the camera finished the
@@ -325,6 +356,8 @@ struct RedirectOutcome
     const char* why = "";
 };
 RedirectOutcome LastRedirect() noexcept;
+// stretchdraw.1: whether the game's stretching draw read the last image a handler gave for it.
+bool StretchShown() noexcept;
 // Closes the window early (before a ResizeBuffers), and lets go of the view LastColourTarget would report too.
 void CloseRedirect() noexcept;
 // The last finished frame's window for the log: "ui=none", or sizes and what was redirected and left out.

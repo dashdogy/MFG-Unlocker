@@ -4,6 +4,8 @@
 #include "dlssg_preset.cpp"
 #include "ngx_mfg_gate.h"
 #include "data_image.h"
+#include <array>
+#include <cstring>
 #include <set>
 #include "../ampere_runtime/entry_detour_stub.h"
 
@@ -64,18 +66,58 @@ References DirectReferences(HMODULE module, const void* target)
     return references;
 }
 
-void RefuseMutation(HMODULE module, void* reader, uint8_t* address, const char* reason)
+// Writes one byte of a mapped provider and puts the page's protection back at once: Discover takes a section only while
+// all of it has one protection, so a page left writable would be refused for that and not for its byte.
+void WriteByte(uint8_t* address, uint8_t value)
 {
-    const auto original = *address;
     DWORD protection = 0, replaced = 0;
     Require(VirtualProtect(address, 1, PAGE_EXECUTE_WRITECOPY, &protection) != 0, "negative fixture page made copy-on-write");
-    *address ^= 1;
+    *address = value;
     FlushInstructionCache(GetCurrentProcess(), address, 1);
-    const bool refused = !dlssg_preset::config::Discover(module, reader).slot;
-    *address = original;
-    FlushInstructionCache(GetCurrentProcess(), address, 1);
-    Require(VirtualProtect(address, 1, protection, &replaced) != 0 && *address == original, "negative fixture byte and protection restored");
-    Require(refused, reason);
+    Require(VirtualProtect(address, 1, protection, &replaced) != 0 && *address == value, "negative fixture byte written, protection restored");
+}
+
+// What Discover finds with the lowest bit of one byte changed.
+dlssg_preset::config::Layout DiscoverChanged(HMODULE module, void* reader, uint8_t* address)
+{
+    const auto original = *address;
+    WriteByte(address, original);
+    Require(dlssg_preset::config::Discover(module, reader).slot, "the same byte written again changes nothing");
+    WriteByte(address, static_cast<uint8_t>(original ^ 1));
+    const auto changed = dlssg_preset::config::Discover(module, reader);
+    WriteByte(address, original);
+    return changed;
+}
+
+void RefuseMutation(HMODULE module, void* reader, uint8_t* address, const char* reason)
+{
+    Require(!DiscoverChanged(module, reader, address).slot, reason);
+}
+
+// presetletter.1: the function that names the preset in use, on configurations laid out as ApplyRenderPreset leaves them:
+// two settings (UI recomposition, performance mode), each a value and "is set" byte pair per source, the last source first.
+uint32_t InUse(uintptr_t effective, int recompose, int performance, bool driver)
+{
+    alignas(16) std::array<uint8_t, 0x210> configuration{};
+    const auto setting = [&](size_t offset, int value)
+    {
+        configuration[offset + 1] = 1;   // the provider's default: off
+        for (uint32_t source = 0; source != 3; ++source)
+            std::memcpy(configuration.data() + offset + 8 + source * 4, &source, 4);
+        if (value < 0) return;
+        const size_t source = driver ? 2 : 1;
+        configuration[offset + source * 2] = static_cast<uint8_t>(value);
+        configuration[offset + source * 2 + 1] = 1;
+    };
+    setting(0x50, recompose);
+    setting(0x64, performance);
+    return dlssg_preset::config::PresetInUse(effective, configuration.data());
+}
+
+bool EffectiveRefused(HMODULE module, void* reader, uint8_t* address)
+{
+    const auto changed = DiscoverChanged(module, reader, address);
+    return changed.slot && !changed.effective;
 }
 
 int wmain(int argc, wchar_t** argv)
@@ -139,6 +181,20 @@ int wmain(int argc, wchar_t** argv)
             "absent or mismatched reader fails closed");
         RefuseMutation(newProvider, newReader, reinterpret_cast<uint8_t*>(newConfig.configurationReturn - 9),
             "missing configuration preset-key call refuses live switching");
+        std::cout << std::hex << "effective_rva=0x" << newConfig.effective - reinterpret_cast<uintptr_t>(newProvider) << std::dec << '\n';
+        Require(newConfig.effective == reinterpret_cast<uintptr_t>(newProvider) + 0x33F90 && !oldConfig.effective,
+            "310.9.16 names the preset in use, 310.9.0 has no such function");
+        Require(EffectiveRefused(newProvider, newReader, reinterpret_cast<uint8_t*>(newConfig.effective) + 37),
+            "another answer in that function: not used, live switching stays");
+        Require(EffectiveRefused(newProvider, newReader, reinterpret_cast<uint8_t*>(newConfig.report.begin) + 33),
+            "a report that keeps its configuration elsewhere: not used, live switching stays");
+        // This one function of the provider runs here: it only reads what it is given (config::ReadsOnly).
+        Require(InUse(newConfig.effective, 0, 0, true) == kPresetA && InUse(newConfig.effective, 1, 0, true) == kPresetB
+            && InUse(newConfig.effective, 0, 1, true) == kPresetC, "the driver's A, B and C are named as such");
+        Require(InUse(newConfig.effective, -1, -1, true) == kPresetA, "nobody asked for a preset: A");
+        Require(InUse(newConfig.effective, 1, -1, false) == kPresetB, "the game's own UI recomposition: B");
+        Require(!config::PresetInUse(0, &setting) && !config::PresetInUse(newConfig.effective, nullptr),
+            "no function or no configuration: no preset");
         uintptr_t locator = 0;
         provider_image::SafeRead(newConfig.controlVtable - 8, locator);
         uint32_t typeRva = 0;

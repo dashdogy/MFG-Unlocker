@@ -139,6 +139,7 @@ Runtime& LoadRuntime()
                     xess_runtime_search::ModulePath(nullptr));
                 const auto host = optiscaler_host::Read();
                 const auto order = xess_runtime_search::ProviderOrder(bases, host.detected ? host.path : L"");
+                xess_runtime_search::AddHost(bases, host.detected ? host.path : L"");
                 rt.search = xess_runtime_search::Find(bases, order);
                 if (rt.search.found != SIZE_MAX) {
                     const auto& folder = rt.search.folders[rt.search.found].path;

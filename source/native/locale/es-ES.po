@@ -191,21 +191,6 @@ msgstr "No se pudo guardar el preajuste elegido."
 msgid "Original preset"
 msgstr "Preajuste original"
 
-msgid "Performance"
-msgstr "Rendimiento"
-
-msgid "Balanced"
-msgstr "Equilibrado"
-
-msgid "Quality"
-msgstr "Calidad"
-
-msgid "Ultra Performance"
-msgstr "Ultra rendimiento"
-
-msgid "Ultra Quality"
-msgstr "Ultra calidad"
-
 msgid "DLSS RR"
 msgstr "DLSS RR"
 
@@ -347,6 +332,15 @@ msgstr "Entradas de DLSS no disponibles"
 msgid "Hook method unavailable"
 msgstr "Método de enganche no disponible"
 
+msgid "Blocked by another hook"
+msgstr "Bloqueado por otro enganche"
+
+msgid "Could not start in this game"
+msgstr "No se pudo iniciar en este juego"
+
+msgid "The log file says what stopped DLSS 5."
+msgstr "El archivo de registro indica qué detuvo a DLSS 5."
+
 msgid "Waiting for DLSS"
 msgstr "Esperando a DLSS"
 
@@ -402,12 +396,14 @@ msgid ""
 "How the network draws its look. All three cost the same.\n"
 "Neutral changes the game's image the least.\n"
 "Rich keeps skin warm and colourful, and deepens bright areas such as sky.\n"
-"Soft gives a flatter, softer image."
+"Soft gives a flatter, softer image.\n"
+"Some other mods name them differently: Neutral = Default, Rich = Natural, Soft = Cinematic."
 msgstr ""
 "Cómo dibuja la red su aspecto. Los tres cuestan lo mismo.\n"
 "Neutro es el que menos cambia la imagen del juego.\n"
 "Intenso mantiene la piel cálida y con color, y da profundidad a zonas claras como el cielo.\n"
-"Suave da una imagen más plana y suave."
+"Suave da una imagen más plana y suave.\n"
+"Algunos mods les dan otros nombres: Neutro = Default, Intenso = Natural, Suave = Cinematic."
 
 msgid ""
 "Which of the provider's two networks runs.\n"
@@ -533,6 +529,9 @@ msgstr ""
 msgid "Subtle"
 msgstr "Sutil"
 
+msgid "Balanced"
+msgstr "Equilibrado"
+
 msgid "Strong"
 msgstr "Fuerte"
 
@@ -650,6 +649,9 @@ msgstr "Estilo"
 msgid "Faces & skin"
 msgstr "Caras y piel"
 
+msgid "Performance"
+msgstr "Rendimiento"
+
 msgid "Resolution Scale"
 msgstr "Escala de resolución"
 
@@ -680,6 +682,9 @@ msgstr "Flexible"
 
 msgid "Default"
 msgstr "Predeterminado"
+
+msgid "Quality"
+msgstr "Calidad"
 
 msgid "Fast"
 msgstr "Rápido"
@@ -1585,11 +1590,20 @@ msgstr "Se ajusta en el juego"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS usa el fotograma que el juego envía a su propio reescalador. El juego decide la resolución de partida. Elige la calidad (Calidad, Equilibrado o Rendimiento) en sus opciones gráficas. Este ajuste volverá a aparecer al desactivar el reescalador del juego."
 
+msgid "Ultra Performance"
+msgstr "Ultra rendimiento"
+
 msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
 msgstr "Resolución de partida para DLSS en juegos sin opción de DLSS. En juegos de Unity a pantalla completa con DirectX 11, el mod cambia la resolución y el juego la conserva aunque quites el mod. Elige DLAA para volver al tamaño de la ventana. En otros juegos, selecciona la resolución indicada aquí en las opciones del juego. En DirectX 12, si juegas a pantalla completa a una resolución inferior a la del monitor, la imagen se reescala a la resolución del monitor."
 
 msgid "Set the game's resolution to %s"
 msgstr "Ajusta la resolución del juego a %s"
+
+msgid "This game pauses for a moment at every new resolution, so Dynamic changes it seldom and in large steps."
+msgstr "Este juego se detiene un momento con cada nueva resolución, así que Dinámico la cambia pocas veces y en pasos grandes."
+
+msgid "The mod cannot change this game's resolution, so Dynamic has no effect here."
+msgstr "El mod no puede cambiar la resolución de este juego, así que Dinámico no tiene efecto aquí."
 
 msgid "this game picks its own resolution"
 msgstr "este juego elige su propia resolución"
@@ -1654,8 +1668,8 @@ msgstr "Mantenida a 60 FPS"
 msgid "Follows the frame rate"
 msgstr "Depende de los FPS"
 
-msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
-msgstr "DirectX 12: las texturas que el juego preparó antes de que DLSS empezara a reescalar conservan su propio sesgo de mip hasta que el juego las vuelve a preparar, por ejemplo al cargar una partida."
+msgid "DirectX 12: this game has some texture settings built into its shaders. Those textures keep their own mip bias while DLSS upscales."
+msgstr "DirectX 12: este juego lleva algunos ajustes de textura integrados en sus shaders. Esas texturas conservan su propio sesgo de mip mientras DLSS reescala."
 
 msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
 msgstr "DLSS está desactivado: esta imagen es 2D y no tiene profundidad, que DLSS necesita. La generación de fotogramas sigue funcionando. En un juego 3D, DLSS empieza cuando la escena 3D está en pantalla."
@@ -1671,6 +1685,60 @@ msgstr "El controlador de NVIDIA descargó los archivos que necesita DLSS. Reini
 
 msgid "DLSS uses files that NVIDIA's driver downloads, and this PC could not get them. Update the NVIDIA driver, check the internet connection, then restart the game."
 msgstr "DLSS usa archivos que descarga el controlador de NVIDIA, y este PC no pudo obtenerlos. Actualiza el controlador de NVIDIA, comprueba la conexión a internet y luego reinicia el juego."
+
+msgid "The frame rate on screen to hold, the same target as Dynamic MFG's. With frame generation the multiplier comes first: the resolution only drops when the highest multiplier cannot reach the target, or when the game itself renders fewer than 24 frames per second. It comes back first as well. With a fixed multiplier only the resolution changes."
+msgstr "La tasa de fotogramas en pantalla que se mantiene, el mismo objetivo que el de Dynamic MFG. Con generación de fotogramas, el multiplicador va primero: la resolución solo baja cuando el multiplicador más alto no alcanza el objetivo o cuando el propio juego renderiza menos de 24 fotogramas por segundo. También es lo primero que vuelve a subir. Con un multiplicador fijo solo cambia la resolución."
+
+msgid "Lowest resolution"
+msgstr "Resolución mínima"
+
+msgid "Highest resolution"
+msgstr "Resolución máxima"
+
+msgid "The most the game renders, as a share of the output's width and height. Above two thirds, DLSS presets L and M need much more graphics memory."
+msgstr "Lo máximo que renderiza el juego, como parte del ancho y del alto de la salida. Por encima de dos tercios, los preajustes L y M de DLSS necesitan mucha más memoria gráfica."
+
+msgid "The least the game renders, as a share of the output's width and height. Sizes below Performance are the last resort: the resolution only goes there when Performance stays too slow for a few seconds."
+msgstr "Lo mínimo que renderiza el juego, como parte del ancho y del alto de la salida. Los tamaños por debajo de Rendimiento son el último recurso: la resolución solo llega ahí cuando Rendimiento sigue siendo demasiado lento durante unos segundos."
+
+msgid "The slider catches on the sizes of DLSS's own modes and shows their names. Ctrl+click it to type any other size."
+msgstr "El control se engancha en los tamaños de los modos propios de DLSS y muestra sus nombres. Haz Ctrl+clic en él para escribir cualquier otro tamaño."
+
+msgid "The resolution this game renders at for DLSS. The mod answers when the game asks DLSS for its render size, so the game's own menu keeps showing its own choice. Some games take a change at once, others when a graphics setting changes or at the next start. Game leaves the choice to the game."
+msgstr "La resolución a la que este juego renderiza para DLSS. El mod responde cuando el juego pregunta a DLSS por su tamaño de renderizado, así que el menú del juego sigue mostrando su propia opción. Algunos juegos aplican el cambio al momento; otros, al cambiar un ajuste gráfico o en el siguiente inicio. Juego deja la elección al juego."
+
+msgid "Render resolution"
+msgstr "Resolución de renderizado"
+
+msgid "The share of the output's width and height that the game renders."
+msgstr "La parte del ancho y del alto de la salida que renderiza el juego."
+
+msgid "The DLSS quality could not be saved."
+msgstr "No se pudo guardar la calidad de DLSS."
+
+msgid "The game takes this quality the next time it asks DLSS for its render size. If nothing changes, change the DLSS quality in the game's options once, or restart the game."
+msgstr "El juego aplicará esta calidad la próxima vez que pregunte a DLSS por su tamaño de renderizado. Si nada cambia, cambia una vez la calidad de DLSS en las opciones del juego o reinícialo."
+
+msgid "This game sets its render size by itself, so the DLSS quality here does not change it."
+msgstr "Este juego decide por sí mismo su tamaño de renderizado, así que la calidad de DLSS de aquí no lo cambia."
+
+msgid "DLSS does not offer this quality at this resolution. The game keeps its own."
+msgstr "DLSS no ofrece esta calidad a esta resolución. El juego mantiene la suya."
+
+msgid "Every frame"
+msgstr "En cada fotograma"
+
+msgid "Regularly"
+msgstr "Con regularidad"
+
+msgid "On a settings change"
+msgstr "Al cambiar un ajuste"
+
+msgid "%u of %u frames"
+msgstr "%u de %u fotogramas"
+
+msgid "Size requests"
+msgstr "Consultas de tamaño"
 
 msgid "works with DLSS Frame Generation only"
 msgstr "solo funciona con DLSS Frame Generation"
@@ -1788,6 +1856,9 @@ msgstr "DLSS Frame Generation en su lugar"
 
 msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
 msgstr "Los datos de escena están desactivados por un archivo de la carpeta del juego: %s. Si este juego no tiene DLSS Frame Generation propio, saca ese archivo de la carpeta y reinicia el juego."
+
+msgid "Another mod changes this game's picture format, as RenoDX does for HDR, so scene feed stays off. Remove that mod to use DLSS and frame generation in this game."
+msgstr "Otro mod cambia el formato de imagen de este juego, como hace RenoDX para el HDR, así que los datos de escena siguen desactivados. Quita ese mod para usar DLSS y la generación de fotogramas en este juego."
 
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "El controlador de NVIDIA está descargando los archivos que necesita DLSS Frame Generation. Reinicia el juego en uno o dos minutos."

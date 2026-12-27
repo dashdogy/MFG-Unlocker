@@ -195,6 +195,12 @@ void Bindings()
     Check(flow.Bound() == Binding::NoFeature, "nothing bound yet");
     flow.Bind(key);
     Check(flow.Bound() == Binding::NoPresenter, "a feature without any presenter");
+    // nopresenter.1: beside OptiScaler there is never one. Metering alone admits a shared output there, and nowhere else.
+    Check(!flow.BeginEvaluation(key, 265, 2, 2, true).reuse && AdmitsUnobserved(flow.Bound(), true)
+        && !AdmitsUnobserved(flow.Bound(), false), "no output layer: the driver's metering decides");
+    for (const auto other : {Binding::NoFeature, Binding::FgOff, Binding::Overflow, Binding::OtherDevice, Binding::Ambiguous,
+            Binding::Matched})
+        Check(!AdmitsUnobserved(other, true), "a layer that is there has to prove it");
     flow.Register({1, 60, 200, 201, 10});
     Check(flow.Bound() == Binding::Matched, "its presenter");
     flow.Register({2, 60, 300, 301, 10});

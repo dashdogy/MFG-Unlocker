@@ -412,6 +412,14 @@ uint16_t Unreal5Stored(float ndc) noexcept
     return UnrealStored((ndc < 0.0f ? -1.0f : 1.0f) * std::sqrt(2.0f * std::fabs(ndc)));
 }
 
+// live_policy::Bias::eDunia's encoding of a vector in parts of the screen, as Far Cry 5's own compute shader has it.
+uint8_t DuniaStored(float uv) noexcept
+{
+    const float v = (std::max)(-1.0f, (std::min)(1.0f, uv * 10.0f)), size = std::fabs(v);
+    const float packed = size <= 0.2f ? std::sqrt(std::sqrt(size)) : 0.414075f * size + 0.585925f;
+    return uint8_t(std::lround(((v < 0.0f ? -packed : packed) * 0.5f + 127.0f / 255.0f) * 255.0f));
+}
+
 // The 16-bit unsigned target: the picture's move in that encoding, and a left quarter the game never wrote. Its
 // upper half is cleared; its lower half has an x of zero beside a y left over from something else.
 void UnrealAt(UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) noexcept
@@ -523,13 +531,21 @@ void MisfitVelocityAt(UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) noex
     else FloatAt(storedX, storedY);
 }
 
+// jitteredge.1: the lines a viewport moved left and up by part of a pixel does not reach.
+bool Undrawn(UINT x, UINT y) noexcept
+{
+    return x == kWidth - 1 || y == kHeight - 1;
+}
+
 // ---------------------------------------------------------------- the game
 struct Game
 {
     Gpu gpu;
-    Source image, depth, depth16, velocity, halfVelocity, unrealVelocity, unreal5Velocity, turnedVelocity, ledgeDepth;
+    Source image, depth, depth16, velocity, halfVelocity, unrealVelocity, unreal5Velocity, duniaVelocity, turnedVelocity, ledgeDepth;
     Source fillDepth, fillVelocity, cornerVelocity, smallVelocity, turnVelocity, turnWhole, misfitVelocity;
     Source emptyDepth;   // flat2d.1: what a target holds that was cleared and never written
+    Source moverVelocity;   // movers.1: vectors on the figure alone
+    Source edgeDepth, edgeVelocity;   // jitteredge.1: `depth` and `velocity`, their last column and row still as cleared
     int frame = 0;
     int moveX = kMoveX, moveY = kMoveY;   // how far the picture moves from one frame to the next, in pixels
     Picture picture = Picture::eMoving;
@@ -548,11 +564,16 @@ struct Game
                 unrealVelocity)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
                 unreal5Velocity)
+            || !MakeSource(gpu, kHalfWidth, kHalfHeight, DXGI_FORMAT_R8G8_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
+                duniaVelocity)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
                 turnedVelocity)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE, kRead, ledgeDepth)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE, kRead, fillDepth)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE, kRead, emptyDepth)
+            || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE, kRead, edgeDepth)
+            || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
+                edgeVelocity)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
                 fillVelocity)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
@@ -564,7 +585,9 @@ struct Game
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
                 turnWhole)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
-                misfitVelocity))
+                misfitVelocity)
+            || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
+                moverVelocity))
             return false;
         for (UINT y = 0; y < kHeight; ++y)
             for (UINT x = 0; x < kWidth; ++x)
@@ -579,11 +602,22 @@ struct Game
                 std::memcpy(fillDepth.Row(y) + size_t(x) * 4, &filled, sizeof(filled));
                 const float cleared = 0.0f;
                 std::memcpy(emptyDepth.Row(y) + size_t(x) * 4, &cleared, sizeof(cleared));
+                std::memcpy(edgeDepth.Row(y) + size_t(x) * 4, Undrawn(x, y) ? &cleared : &value, sizeof(value));
             }
         FillPairs(velocity, [](UINT, UINT, uint16_t& storedX, uint16_t& storedY) { FloatAt(storedX, storedY); });
+        FillPairs(edgeVelocity, [](UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) {
+            storedX = storedY = 0;
+            if (!Undrawn(x, y)) FloatAt(storedX, storedY);
+        });
         FillPairs(halfVelocity, StepsAt);
         FillPairs(unrealVelocity, UnrealAt);
         FillPairs(unreal5Velocity, Unreal5At);
+        for (UINT y = 0; y < kHalfHeight; ++y)
+            for (UINT x = 0; x < kHalfWidth; ++x)
+            {
+                const uint8_t texel[2] = {DuniaStored(kVectorX / float(kWidth)), DuniaStored(kVectorY / float(kHeight))};
+                std::memcpy(duniaVelocity.Row(y) + size_t(x) * 2, texel, sizeof(texel));
+            }
         FillPairs(turnedVelocity, TurnedAt);
         FillPairs(fillVelocity, FillVelocityAt);
         FillPairs(cornerVelocity, CornerVelocityAt);
@@ -594,11 +628,15 @@ struct Game
             storedY = 0;
         });
         FillPairs(misfitVelocity, MisfitVelocityAt);
+        FillPairs(moverVelocity, [](UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) {
+            storedX = InFigure(x, y) ? ToHalf(1.0f / 65536.0f) : uint16_t(0);
+            storedY = 0;
+        });
         if (!gpu.Begin()) return false;
-        for (const Source* source : {&depth, &depth16, &velocity, &halfVelocity, &unrealVelocity, &unreal5Velocity,
+        for (const Source* source : {&depth, &depth16, &velocity, &halfVelocity, &unrealVelocity, &unreal5Velocity, &duniaVelocity,
                  &turnedVelocity, &ledgeDepth,
                  &fillDepth, &fillVelocity, &cornerVelocity, &smallVelocity, &turnVelocity, &turnWhole, &misfitVelocity,
-                 &emptyDepth})
+                 &emptyDepth, &edgeDepth, &edgeVelocity, &moverVelocity})
             Upload(gpu.list.Get(), *source);
         return gpu.Finish(false);
     }
@@ -1281,7 +1319,7 @@ int Checks(Game& game)
     // ---- a float target: the audit finds the one decoding that fits
     live_policy::Hypothesis floats[live_policy::kMaxHypotheses]{};
     const uint32_t floatCount = live_policy::BuildHypotheses(DXGI_FORMAT_R16G16_FLOAT, floats);
-    if (floatCount != 24) return Fail("twenty-four hypotheses for a float target");
+    if (floatCount != 32) return Fail("thirty-two hypotheses for a float target");
     live_policy::Audit audit;
     audit.Start(floatCount);
     uint32_t pairs = 0, provenAfter = 0;
@@ -1451,6 +1489,40 @@ int Checks(Game& game)
     if (!game.Present(halfMarked, feed)
         || !MotionIs(gpu, feed, kWidth, kHeight, 0.01f, "motion under the marker rule", StepsExpected{halfMarked.decode, 2}))
         return Fail("the marker rule");
+
+    // jitteredge.1: a scene drawn through a viewport the feed moved. Its targets' last column and row were left as they were
+    // cleared, and come out as the lines beside them, on the sides they lie on in the image: the right one, and the bottom
+    // one or, of targets stored upside down, the top one. Every other texel is its own.
+    live::SceneCapture cut = scene;
+    cut.depth = game.edgeDepth.texture.Get();
+    cut.velocity = game.edgeVelocity.texture.Get();
+    compose::Inputs cutDecoded = decoded;
+    cutDecoded.scene = &cut;
+    cutDecoded.edgeLines = true;
+    if (!game.Present(cutDecoded, feed) || !feed.sceneDepth || !feed.sceneMotion
+        || !DepthIs(gpu, feed, kWidth, kHeight, 0.0f, "depth over undrawn lines",
+            [](UINT x, UINT y) { return SceneDepth((std::min)(x, kWidth - 2), (std::min)(y, kHeight - 2)); })
+        || !MotionIs(gpu, feed, kWidth, kHeight, 0.01f, "motion over undrawn lines", moved))
+        return Fail("the lines the jitter leaves undrawn");
+    compose::Inputs cutTurned = cutDecoded;
+    cutTurned.depthFlipped = true;
+    cutTurned.decode.flipped = 1;
+    if (!game.Present(cutTurned, feed) || !feed.sceneDepth || !feed.sceneMotion
+        || !DepthIs(gpu, feed, kWidth, kHeight, 0.0f, "depth over undrawn lines, upside down",
+            [](UINT x, UINT y) { return SceneDepth((std::min)(x, kWidth - 2), (std::min)(kHeight - 1 - y, kHeight - 2)); })
+        || !MotionIs(gpu, feed, kWidth, kHeight, 0.01f, "motion over undrawn lines, upside down", moved))
+        return Fail("the lines the jitter leaves undrawn in targets stored upside down");
+    // Drawn without an offset of ours, those lines are the scene's like any other: written as they are stored.
+    compose::Inputs cutAsStored = cutDecoded;
+    cutAsStored.edgeLines = false;
+    if (!game.Present(cutAsStored, feed)
+        || !DepthIs(gpu, feed, kWidth, kHeight, 0.0f, "depth as stored to its last lines",
+            [](UINT x, UINT y) { return Undrawn(x, y) ? 0.0f : SceneDepth(x, y); })
+        || !MotionIs(gpu, feed, kWidth, kHeight, 0.01f, "motion as stored to its last lines", [](UINT x, UINT y, float& wantedX, float& wantedY) {
+            wantedX = Undrawn(x, y) ? 0.0f : kVectorX;
+            wantedY = Undrawn(x, y) ? 0.0f : kVectorY;
+        }))
+        return Fail("the last lines of a scene the feed did not move");
 
     // No depth capture: the output takes the velocity target's size, and its depth is the flat far plane.
     live::SceneCapture bare{};
@@ -1696,6 +1768,39 @@ int Checks(Game& game)
                     expected))
                 return Fail("motion from the unsigned target");
         }
+    }
+
+    // ---- the same move as Dunia stores it (dunia.1): the fourth root of small moves, in eight bits, at half the scene's size
+    {
+        compose::ResetHistory();
+        live::SceneCapture dunia = scene;
+        dunia.velocity = game.duniaVelocity.texture.Get();
+        dunia.velocityFormat = DXGI_FORMAT_R8G8_UNORM;
+        dunia.velocityWidth = kHalfWidth;
+        dunia.velocityHeight = kHalfHeight;
+        live_policy::Hypothesis unorms[live_policy::kMaxHypotheses]{};
+        const uint32_t unormCount = live_policy::BuildHypotheses(DXGI_FORMAT_R8G8_UNORM, unorms, live_policy::Bias::eDunia);
+        audit.Start(unormCount);
+        if (!Learn(game, dunia, unorms, unormCount, 20, 0, audit, pairs, provenAfter)) return Fail("learning from Dunia's target");
+        live_policy::DescribeHypothesis(unorms[audit.Best()], best, sizeof(best));
+        std::printf("unsigned target, Dunia: %u pairs, proven after %u, best %s at %.3f of \"nothing moved\"\n", pairs, provenAfter, best,
+            audit.BestRatio());
+        if (audit.State() != live_policy::AuditState::eProven || std::strcmp(best, "dunia/uv/x+/y+")) return Fail("Dunia's decoding was not proven");
+        if (!(audit.BestRatio() < 0.5)) return Fail("Dunia's decoding costs too much");
+        const live_policy::Decode decode = live_policy::DecodeOf(unorms[audit.Best()], kHalfWidth, kHalfHeight);
+        // The readings of every other engine reject it.
+        const uint32_t others = live_policy::BuildHypotheses(DXGI_FORMAT_R8G8_UNORM, unorms);
+        audit.Start(others);
+        if (!Learn(game, dunia, unorms, others, 20, 0, audit, pairs, provenAfter)) return Fail("the other engines' readings");
+        if (audit.State() == live_policy::AuditState::eProven) return Fail("Dunia's target was proven to be another engine's");
+        // Last, as above: a frame that is composed and not audited leaves no picture for the next case to compare with.
+        compose::Inputs inputs = game.InputsFor(&dunia);
+        inputs.motion = live_policy::MotionSource::eVelocity;
+        inputs.decode = decode;
+        const auto expected = [](UINT, UINT, float& x, float& y) { x = float(kVectorX); y = float(kVectorY); };
+        if (!game.Present(inputs, feed) || !feed.sceneMotion
+            || !MotionIs(gpu, feed, kWidth, kHeight, 0.2f, "motion decoded as dunia/uv", expected))   // what eight bits leave
+            return Fail("motion from Dunia's target");
     }
 
     // ---- the camera-motion fill: where the game wrote no vector, the camera's own motion fitted to the ones it did
@@ -2006,6 +2111,71 @@ int Checks(Game& game)
             // The second frame is judged against a picture of the same motion: the camera bears it out.
             if (index == 1 && (report.judged != 1 || !(report.moved * 4 < report.still)))
                 return Fail("the game's camera: judged against the picture");
+        }
+        // temporalvectors.1: Dunia's eight bits are up to a twentieth off. Where they say what the camera says, the camera's
+        // motion is written, exact.
+        {
+            live::SceneCapture duniaScene = gameScene;
+            duniaScene.velocity = game.duniaVelocity.texture.Get();
+            duniaScene.velocityFormat = DXGI_FORMAT_R8G8_UNORM;
+            duniaScene.velocityWidth = kHalfWidth;
+            duniaScene.velocityHeight = kHalfHeight;
+            compose::Inputs duniaInputs = gameInputs;
+            duniaInputs.scene = &duniaScene;
+            duniaInputs.decode = live_policy::DecodeOf({live_policy::Bias::eDunia, live_policy::Units::eUv, 1, 1}, kHalfWidth, kHalfHeight);
+            if (!game.Present(duniaInputs, feed)
+                || !MotionIs(gpu, feed, kWidth, kHeight, 0.01f, "Dunia's vectors beside the game's camera", Everywhere{kVectorX, kVectorY}))
+                return Fail("Dunia's vectors that agree with the game's camera are not the camera's exact motion");
+            compose::CollectFill(report);
+        }
+        // movers.1: a game that writes vectors for what moves of itself alone, here a figure that stays put on the screen while the
+        // picture moves on. Where it has them the reading and "nothing moved" cost next to nothing, and the camera's motion a lot.
+        // On vectors the whole picture has, the reading and the camera agree. Without the game's camera nothing is measured.
+        {
+            live_policy::Hypothesis readings[live_policy::kMaxHypotheses]{};
+            const uint32_t count = live_policy::BuildHypotheses(DXGI_FORMAT_R16G16_FLOAT, readings);
+            const int uv = Find(readings, count, "plain/uv/x-/y+");
+            live::SceneCapture moverScene = gameScene;
+            compose::Inputs moverInputs = gameInputs;
+            moverInputs.scene = &moverScene;
+            moverInputs.audit = true;
+            moverInputs.hypotheses = readings;
+            moverInputs.hypothesisCount = count;
+            moverInputs.moverReading = uint32_t(uv);
+            live_policy::AuditPair collected[8]{};
+            while (compose::Collect(collected, 8)) {}
+            const auto measured = [&](live_policy::AuditPair& pair) {
+                pair = {};
+                compose::ResetHistory();
+                for (int index = 0; index < 3; ++index)
+                {
+                    if (!game.Present(moverInputs, feed)) return false;
+                    if (compose::Collect(collected, 8)) pair = collected[0];
+                }
+                std::printf("movers: reading=%d points=%u still=%llu read=%llu camera=%llu of samples=%u no_data=%u\n",
+                    int(pair.moverReading), pair.movers, static_cast<unsigned long long>(pair.moverStill),
+                    static_cast<unsigned long long>(pair.moverRead), static_cast<unsigned long long>(pair.moverCamera), pair.samples,
+                    pair.noData);
+                return pair.compared;
+            };
+            live_policy::AuditPair figure{}, whole{}, none{};
+            moverScene.velocity = game.moverVelocity.texture.Get();
+            game.picture = Picture::eFigureStill;
+            if (uv < 0 || !measured(figure)) return Fail("vectors on what moves of itself: no pair");
+            // 36 points of the grid lie in the figure, and as many in its mirrored rows, which `samples` counts too.
+            if (figure.moverReading != uint32_t(uv) || figure.movers < 30 || figure.movers > 36 || figure.samples <= figure.movers
+                || figure.moverRead > figure.movers * 4u || figure.moverStill > figure.movers * 4u
+                || figure.moverCamera < figure.movers * 15u)
+                return Fail("vectors on what moves of itself: the reading beside the camera's motion");
+            moverScene.velocity = game.velocity.texture.Get();
+            game.picture = Picture::eMoving;
+            if (!measured(whole) || whole.moverReading != uint32_t(uv) || whole.movers != whole.samples
+                || whole.moverRead * 4 > whole.moverStill || whole.moverCamera * 4 > whole.moverStill)
+                return Fail("vectors everywhere: the reading and the camera's motion agree");
+            moverInputs.gameCamera = false;
+            if (!measured(none) || none.moverReading != UINT32_MAX || none.movers || !none.samples)
+                return Fail("vectors measured beside a camera that is not the game's");
+            compose::CollectFill(report);
         }
         compose::Inputs gameUnfilled = gameInputs;
         gameUnfilled.fill = false;
@@ -2378,6 +2548,32 @@ int Checks(Game& game)
     if (!game.Present(decoded, feed) || !MotionIs(gpu, feed, kWidth, kHeight, 0.01f, "decoded motion after refusals", moved))
         return Fail("a frame after refusals");
 
+    // movers.2: the stage behind the composer's passes, every barrier of its own under the debug layer, also where the presented
+    // image's way up is written. The first frame only leaves its picture. (What it measures: motion_truth_warp_test.cpp.)
+    {
+        compose::Inputs measured = decoded;
+        measured.scene = &reversed;
+        measured.fill = measured.movers = true;
+        compose::ResetHistory();
+        compose::FillReport looked{};
+        compose::CollectFill(looked);
+        looked = compose::FillReport{};
+        for (int index = 0; index < 6; ++index)
+        {
+            measured.screenFlipped = index >= 3;
+            if (!game.Present(measured, feed) || !feed.sceneMotion || (feed.screenMotion != nullptr) != measured.screenFlipped)
+                return Fail("a frame with the motion measured");
+            compose::CollectFill(looked);
+        }
+        if (looked.measured != 5) return Fail("the frames with the motion measured");
+        measured.movers = false;
+        if (!game.Present(measured, feed)) return Fail("a frame without it again");
+        looked = compose::FillReport{};
+        compose::CollectFill(looked);
+        if (looked.measured) return Fail("measured unasked");
+        compose::ResetHistory();
+    }
+
     // ---- the end, and a second life
     compose::Destroy();
     if (compose::Created()) return Fail("Created() after Destroy");
@@ -2391,6 +2587,348 @@ int Checks(Game& game)
         return Fail("a frame after a second Create");
     compose::Destroy();
     if (g_strayLines) return Fail("a log line without the module's prefix");
+    return 0;
+}
+
+// ---------------------------------------------------------------- the camera's own six numbers (camerasolve.1)
+// A scene seen through a lens of 60 degrees, whose every place says how far it is, by a camera that turned and moved: a floor
+// that runs off to a wall 60 m away, and a box 6 m away. The game's vectors are that camera's, whole or in part, as half
+// floats; the picture says nothing (the motion is large, and no veto applies to it).
+struct SolveCamera
+{
+    double turn[3];   // this frame's view to the last one's, an axis times its angle (live_policy::CameraTurn)
+    double move[3];   // and the move, in metres
+};
+constexpr double kSolveNear = 0.1;
+const double kSolveFocalY = 1.7320508075688772, kSolveFocalX = kSolveFocalY * double(kHeight) / double(kWidth);
+constexpr SolveCamera kWalk{{0.2 * 0.017453292519943295, 0.017453292519943295, 0.0}, {0.03, 0.0, 0.08}};
+constexpr SolveCamera kBack{{0.0, 0.5 * 0.017453292519943295, 0.0}, {0.0, 0.0, -0.25}};   // by more than the near plane
+
+double SolveNdcX(UINT x) noexcept { return (double(x) + 0.5) / double(kWidth) * 2.0 - 1.0; }
+double SolveNdcY(UINT y) noexcept { return 1.0 - (double(y) + 0.5) / double(kHeight) * 2.0; }
+double SolveDistance(UINT x, UINT y) noexcept
+{
+    const double ndcX = SolveNdcX(x), ndcY = SolveNdcY(y);
+    if (std::fabs(ndcX - 0.3) < 0.15 && std::fabs(ndcY) < 0.5) return 6.0;
+    return ndcY < -0.08 ? (std::min)(60.0, 2.21 / -ndcY) : 60.0;
+}
+void SolveTurn(const SolveCamera& camera, double r[3][3]) noexcept
+{
+    const double* const w = camera.turn;
+    const double angle = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    const double a = angle > 1e-9 ? std::sin(angle) / angle : 1.0, b = angle > 1e-9 ? (1.0 - std::cos(angle)) / (angle * angle) : 0.5;
+    const double k[3][3] = {{0.0, -w[2], w[1]}, {w[2], 0.0, -w[0]}, {-w[1], w[0], 0.0}};
+    for (int row = 0; row < 3; ++row)
+        for (int column = 0; column < 3; ++column)
+        {
+            double square = 0.0;
+            for (int i = 0; i < 3; ++i) square += k[row][i] * k[i][column];
+            r[row][column] = (row == column ? 1.0 : 0.0) + a * k[row][column] + b * square;
+        }
+}
+// Where texel (x, y)'s place was a frame ago, less where it is, in pixels (+Y down).
+void SolveMotion(const SolveCamera& camera, UINT x, UINT y, double& motionX, double& motionY) noexcept
+{
+    double r[3][3];
+    SolveTurn(camera, r);
+    const double z = SolveDistance(x, y), ndcX = SolveNdcX(x), ndcY = SolveNdcY(y);
+    const double place[3] = {ndcX * z / kSolveFocalX, ndcY * z / kSolveFocalY, z};
+    double was[3];
+    for (int row = 0; row < 3; ++row)
+        was[row] = r[row][0] * place[0] + r[row][1] * place[1] + r[row][2] * place[2] + camera.move[row];
+    motionX = (kSolveFocalX * was[0] / was[2] - ndcX) * double(kWidth) * 0.5;
+    motionY = -(kSolveFocalY * was[1] / was[2] - ndcY) * double(kHeight) * 0.5;
+}
+// The same camera as a game's ClipToPrevClip in FeedFrame::camera's form: over the w row's own term, whatever its sign.
+void SolveClip(const SolveCamera& camera, bool reversed, float out[11]) noexcept
+{
+    double r[3][3];
+    SolveTurn(camera, r);
+    const double scale[3] = {kSolveFocalX, kSolveFocalY, 1.0};
+    double m[12]{};
+    for (int row = 0; row < 3; ++row)
+    {
+        const double move = scale[row] * camera.move[row] / kSolveNear;
+        m[row * 4] = r[row][0] * scale[row] / scale[0];
+        m[row * 4 + 1] = r[row][1] * scale[row] / scale[1];
+        m[row * 4 + 2] = reversed ? move : -move;
+        m[row * 4 + 3] = r[row][2] * scale[row] + (reversed ? 0.0 : move);
+    }
+    for (int k = 0; k < 11; ++k) out[k] = static_cast<float>(m[k] / m[11]);
+}
+// Up to 0.15 pixels either way, the same for a texel every time.
+double SolveNoise(UINT x, UINT y, UINT which) noexcept
+{
+    uint32_t h = (x * 73856093u) ^ (y * 19349663u);
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= h >> 16;
+    return double((h >> (which * 8u)) & 255u) / 255.0 * 0.3 - 0.15;
+}
+
+// The corner the game wrote its vectors in, each a little off the camera's (SolveNoise). They stand as the game wrote them.
+bool SolveCorner(UINT x, UINT y) noexcept
+{
+    return SolveNdcX(x) > 0.25 && SolveNdcY(y) < 0.1;
+}
+
+// How far off the composed motion is from the camera's, in pixels, over the rows above `rows`: the most. `corner`: what the
+// game wrote in its corner is left out, so that the measure is of what the fill made up.
+bool SolveOff(Gpu& gpu, const live::FeedFrame& feed, const SolveCamera& camera, UINT rows, bool corner, double& worst)
+{
+    worst = 0.0;
+    Texels texels;
+    if (feed.width != kWidth || feed.height != kHeight || !feed.motion || !ReadBack(gpu, feed.motion, texels)
+        || texels.format != DXGI_FORMAT_R16G16_FLOAT || texels.width != kWidth || texels.height != kHeight)
+        return false;
+    for (UINT y = 0; y < rows; ++y)
+        for (UINT x = 0; x < kWidth; ++x)
+        {
+            if (corner && SolveCorner(x, y)) continue;
+            float motionX = 0.0f, motionY = 0.0f;
+            double wantedX = 0.0, wantedY = 0.0;
+            texels.Motion(x, y, motionX, motionY);
+            SolveMotion(camera, x, y, wantedX, wantedY);
+            const double off = std::hypot(double(motionX) - wantedX, double(motionY) - wantedY);
+            if (!(off <= worst)) worst = off;   // a number that is not one too
+        }
+    return true;
+}
+
+int CameraSolves(Game& game)
+{
+    Gpu& gpu = game.gpu;
+    const char* why = "";
+    if (!compose::Create(gpu.device.Get(), why)) return Fail("the composer for the camera's solves");
+
+    // The game's textures: how near each place is, both ways a depth runs, and the vectors of the two cameras.
+    enum Vectors { eWhole = 0, eCorner, ePatch, eBand, eBackBand, eVectorSets };
+    Source nearness, standard, vectors[eVectorSets];
+    bool made = MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE, kRead, nearness)
+        && MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE, kRead, standard);
+    for (Source& set : vectors)
+        made = made && MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead, set);
+    if (!made) return Fail("the camera's solves: their textures");
+    for (UINT y = 0; y < kHeight; ++y)
+        for (UINT x = 0; x < kWidth; ++x)
+        {
+            const float reversedDepth = static_cast<float>(kSolveNear / SolveDistance(x, y));
+            const float standardDepth = static_cast<float>(1.0 - kSolveNear / SolveDistance(x, y));
+            std::memcpy(nearness.Row(y) + size_t(x) * 4, &reversedDepth, sizeof(float));
+            std::memcpy(standard.Row(y) + size_t(x) * 4, &standardDepth, sizeof(float));
+        }
+    for (int set = 0; set < eVectorSets; ++set)
+        FillPairs(vectors[set], [set](UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) {
+            const double ndcX = SolveNdcX(x), ndcY = SolveNdcY(y);
+            const bool written = set == eWhole || (set == eCorner && SolveCorner(x, y))
+                || (set == ePatch && std::fabs(ndcX + 0.7) < 0.12 && std::fabs(ndcY + 0.6) < 0.16)
+                || ((set == eBand || set == eBackBand) && std::fabs(ndcY) > 0.25);
+            storedX = storedY = 0;
+            if (!written) return;
+            double motionX = 0.0, motionY = 0.0;
+            SolveMotion(set == eBackBand ? kBack : kWalk, x, y, motionX, motionY);
+            if (set == eCorner)
+            {
+                motionX += SolveNoise(x, y, 0);
+                motionY += SolveNoise(x, y, 1);
+            }
+            storedX = ToHalf(static_cast<float>(motionX / double(kWidth)));
+            storedY = ToHalf(static_cast<float>(motionY / double(kHeight)));
+        });
+    if (!gpu.Begin()) return Fail("the camera's solves: the upload");
+    Upload(gpu.list.Get(), nearness);
+    Upload(gpu.list.Get(), standard);
+    for (const Source& set : vectors) Upload(gpu.list.Get(), set);
+    if (!gpu.Finish(false)) return Fail("the camera's solves: the upload");
+
+    live::SceneCapture scene{};
+    scene.depth = nearness.texture.Get();
+    scene.depthRead = DXGI_FORMAT_R32_FLOAT;
+    scene.depthWidth = scene.velocityWidth = kWidth;
+    scene.depthHeight = scene.velocityHeight = kHeight;
+    scene.depthFresh = scene.velocityFresh = scene.reversedKnown = scene.reversed = true;
+    scene.depthKey = 501;
+    scene.velocity = vectors[eWhole].texture.Get();
+    scene.velocityFormat = DXGI_FORMAT_R16G16_FLOAT;
+    scene.velocityKey = 502;
+    compose::Inputs solving = game.InputsFor(&scene);
+    solving.motion = live_policy::MotionSource::eVelocity;
+    solving.decode.scaleX = float(kWidth);
+    solving.decode.scaleY = float(kHeight);
+    solving.fill = true;
+    const compose::Inputs unlensed = solving;
+    solving.lensX = static_cast<float>(kSolveFocalX);
+    solving.lensY = static_cast<float>(kSolveFocalY);
+
+    live::FeedFrame feed{};
+    compose::FillReport report{};
+    // One frame of `inputs` after nothing, its counts, and how far off its motion is above `rows`.
+    const auto frame = [&](const compose::Inputs& inputs, const SolveCamera& camera, UINT rows, const char* what, double& worst) {
+        compose::ResetHistory();
+        report = compose::FillReport{};
+        compose::CollectFill(report);
+        report = compose::FillReport{};
+        const bool corner = scene.velocity == vectors[eCorner].texture.Get();
+        if (!game.Present(inputs, feed) || !SolveOff(gpu, feed, camera, rows, corner, worst)) return false;
+        const uint32_t counted = compose::CollectFill(report);
+        std::printf("%s: worst %.3f px | free=%u rigid=%u move=%u met=%u refused=%u apart=%.4f | hidden: frames=%u solved=%u texels=%llu "
+            "moving=%llu stirred=%llu miss=%.1f free=%.1f moved=%.1f\n", what, worst, report.solvedFree, report.solvedRigid,
+            report.solvedMove, report.met, report.refused, report.apart, report.truthFrames, report.truthSolved,
+            static_cast<unsigned long long>(report.truthTexels), static_cast<unsigned long long>(report.truthMoving),
+            static_cast<unsigned long long>(report.truthStirred), report.truthMiss, report.truthFreeMiss, report.truthMoved);
+        return counted == 1;
+    };
+    // The lowest rows lie nearer than the nearest place the fit reads.
+    constexpr UINT kRows = kHeight - 8;
+    double worst = 0.0, freeWorst = 0.0;
+
+    // Vectors in one corner, a little off each: the free fit's camera is pixels off at the other end of the picture, the six
+    // numbers' is not (a float32 port of the passes: 2.2 against 0.02), nor is the move with the game's own turn.
+    scene.velocity = vectors[eCorner].texture.Get();
+    if (!frame(unlensed, kWalk, kRows, "vectors in a corner, no lens", freeWorst) || report.solvedFree != 1 || report.solvedRigid
+        || report.met || !(freeWorst > 0.5))
+        return Fail("vectors in a corner, no lens: the free fit");
+    if (!frame(solving, kWalk, kRows, "vectors in a corner, the lens", worst) || report.solvedRigid != 1 || report.solvedFree
+        || report.met != 1 || report.refused || !(worst < 0.1) || !(worst * 5.0 < freeWorst))
+        return Fail("vectors in a corner, the lens: the camera's six numbers");
+    compose::Inputs turning = solving;
+    turning.turnKnown = true;
+    for (int k = 0; k < 3; ++k) turning.turn[k] = static_cast<float>(kWalk.turn[k]);
+    if (!frame(turning, kWalk, kRows, "vectors in a corner, the game's turn", worst) || report.solvedMove != 1 || report.solvedRigid
+        || report.refused || !(worst < 0.1))
+        return Fail("vectors in a corner, the game's turn: the camera's move");
+    // A turn that is not the picture's is refused, and the free fit stands.
+    turning.turn[1] = -turning.turn[1];
+    if (!frame(turning, kWalk, kRows, "vectors in a corner, a wrong turn", worst) || report.solvedFree != 1 || report.refused != 1)
+        return Fail("vectors in a corner, a wrong turn: refused");
+
+    // Vectors on a small patch: too close together for the free fit, which leaves the game's zeros; enough for the six.
+    scene.velocity = vectors[ePatch].texture.Get();
+    if (!frame(unlensed, kWalk, kRows, "vectors on a patch, no lens", freeWorst) || report.fitted || report.used)
+        return Fail("vectors on a patch, no lens: no fit");
+    if (!frame(solving, kWalk, 320, "vectors on a patch, the lens", worst) || report.solvedRigid != 1 || report.met || report.used != 1
+        || !(worst < 0.1))
+        return Fail("vectors on a patch, the lens: the camera's six numbers");
+
+    // Vectors all over: a lens a third too long puts the points elsewhere, is refused, and costs nothing.
+    scene.velocity = vectors[eWhole].texture.Get();
+    compose::Inputs zoomed = solving;
+    zoomed.lensX *= 1.3f;
+    zoomed.lensY *= 1.3f;
+    compose::Inputs holes = zoomed;
+    holes.hide = live_policy::HideVectors::eTiles;
+    holes.worldNear = true;
+    constexpr uint64_t kHiddenPlaces = uint64_t(kWidth / 64) * (kHeight / 64) / 2 * 32 * 32;
+    if (!frame(holes, kWalk, kRows, "holes, a wrong lens", worst) || report.solvedFree != 1 || report.met != 1 || report.refused != 1
+        || !(worst < 0.1))
+        return Fail("holes, a wrong lens: the free fit stands");
+    // Every other tile's vectors hidden: the fill writes them from the rest, and is measured against them.
+    holes.lensX = solving.lensX;
+    holes.lensY = solving.lensY;
+    if (!frame(holes, kWalk, kRows, "holes, the lens", worst) || report.solvedRigid != 1 || report.refused || !(worst < 0.1))
+        return Fail("holes, the lens: filled");
+    if (report.truthFrames != 1 || report.truthSolved != 1 || report.truthTexels != kHiddenPlaces || report.truthMoving != kHiddenPlaces
+        || report.truthStirred || !(report.truthMiss < 0.1 * double(kHiddenPlaces)) || !(report.truthFreeMiss < 0.1 * double(kHiddenPlaces))
+        || !(report.truthMoved > 5.0 * double(kHiddenPlaces)))
+        return Fail("holes: the measurement");
+    for (const auto& set : report.truthBins)
+    {
+        uint64_t counted = 0;
+        for (const uint64_t bin : set) counted += bin;
+        if (counted != kHiddenPlaces) return Fail("holes: every place counted once in each set");
+    }
+    if (!(live_policy::TruthWithin(report.truthBins[0], 0.9) <= 0.25) || !(live_policy::TruthWithin(report.truthBins[1], 0.9) <= 0.25)
+        || !(live_policy::TruthWithin(report.truthBins[2], 0.5) > 4.0))
+        return Fail("holes: how far off nine places of ten are");
+    // Nothing is measured unasked, nor where the frame's motion is not what the question says.
+    compose::Inputs unasked = solving;
+    if (!frame(unasked, kWalk, kRows, "nothing hidden", worst) || report.truthFrames || report.truthTexels) return Fail("measured unasked");
+    unasked.hide = live_policy::HideVectors::eAll;
+    if (!frame(unasked, kWalk, kRows, "all hidden and all used", worst) || report.truthFrames || report.truthTexels)
+        return Fail("measured vectors that are used");
+
+    // A standard depth, 0.95 to 0.998 over the whole scene: the fit finds the camera's move (in stored depth the free fit lost
+    // it), and the generator gets the camera in the depth as the game stores it.
+    scene.depth = standard.texture.Get();
+    scene.reversed = false;
+    scene.velocity = vectors[eBand].texture.Get();
+    if (!frame(unlensed, kWalk, kRows, "a standard depth, no lens", worst) || report.solvedFree != 1 || !(worst < 0.1))
+        return Fail("a standard depth, no lens");
+    if (!game.Present(unlensed, feed) || !feed.cameraKnown) return Fail("a standard depth: the generator's camera");
+    {
+        float wanted[11]{};
+        SolveClip(kWalk, false, wanted);
+        for (UINT y = 4; y < kRows; y += 60)
+            for (UINT x = 4; x < kWidth; x += 100)
+            {
+                const double depth = 1.0 - kSolveNear / SolveDistance(x, y), ndcX = SolveNdcX(x), ndcY = SolveNdcY(y);
+                double at[2][2]{};
+                for (int which = 0; which < 2; ++which)
+                {
+                    const float* const c = which ? wanted : feed.camera;
+                    const double w = c[8] * ndcX + c[9] * ndcY + c[10] * depth + 1.0;
+                    at[which][0] = (c[0] * ndcX + c[1] * ndcY + c[2] * depth + c[3]) / w * double(kWidth) * 0.5;
+                    at[which][1] = (c[4] * ndcX + c[5] * ndcY + c[6] * depth + c[7]) / w * double(kHeight) * 0.5;
+                }
+                if (!(std::hypot(at[0][0] - at[1][0], at[0][1] - at[1][1]) < 0.1))
+                {
+                    std::printf("generator camera, standard depth, at %u,%u: %.3f,%.3f, wanted %.3f,%.3f\n", x, y, at[0][0], at[0][1],
+                        at[1][0], at[1][1]);
+                    return Fail("a standard depth: the generator's camera moves a place wrong");
+                }
+            }
+    }
+    // Backwards by more than the near plane's distance in a frame: the picture gets the right motion all the same, and the
+    // generator no camera, as its form cannot say one.
+    scene.velocity = vectors[eBackBand].texture.Get();
+    if (!frame(unlensed, kBack, kRows, "a standard depth, backwards", worst) || report.solvedFree != 1 || !(worst < 0.15))
+        return Fail("a standard depth, backwards");
+    if (!game.Present(unlensed, feed) || feed.cameraKnown) return Fail("a standard depth, backwards: a camera the form cannot say");
+
+    // The game's own camera over a standard depth, forwards and backwards (its w row's own term below nothing), with every
+    // vector of the game's hidden: what a game that writes none gets, measured against them.
+    compose::Inputs own = game.InputsFor(&scene);
+    own.gameCamera = true;
+    own.motion = live_policy::MotionSource::ePicture;
+    own.decode = solving.decode;
+    own.hide = live_policy::HideVectors::eAll;
+    scene.gameCameraKnown = true;
+    SolveClip(kWalk, false, scene.gameCamera);
+    scene.velocity = vectors[eWhole].texture.Get();
+    if (!frame(own, kWalk, kHeight, "the game's camera, all hidden", worst) || report.game != 1 || !(worst < 0.05) || report.truthFrames != 1
+        || report.truthSolved || report.truthTexels != kHiddenPlaces * 2 || !(report.truthMiss < 0.05 * double(report.truthTexels))
+        || report.truthBins[1][0] || report.solvedFree || report.solvedRigid)
+        return Fail("the game's camera over a standard depth, its vectors hidden");
+    // tracedturns.1: the game's vectors against that camera, as long as it says and four fifths as long.
+    compose::Inputs compared = solving;
+    compared.lensX = compared.lensY = 0.0f;
+    compared.gameCamera = true;
+    for (const float share : {1.0f, 0.8f})
+    {
+        compared.decode.scaleX = float(kWidth) * share;
+        compared.decode.scaleY = float(kHeight) * share;
+        if (!frame(compared, kWalk, kRows, "the game's vectors beside its camera", worst) || report.game != 1 || !report.alongPlaces)
+            return Fail("the game's vectors beside its camera: a frame");
+        const double length = report.along / report.alongCamera, agreement = report.along / std::sqrt(report.alongCamera * report.alongGame);
+        std::printf("the game's vectors against its camera: length %.4f, agreement %.4f at %llu places\n", length, agreement,
+            static_cast<unsigned long long>(report.alongPlaces));
+        // Every eighth texel each way, but for those that moved further than 32 pixels.
+        if (report.alongPlaces > uint64_t(kWidth / 8) * (kHeight / 8) || report.alongPlaces < uint64_t(kWidth / 8) * (kHeight / 8) / 2
+            || !(std::fabs(length - double(share)) < 0.02) || !(agreement > 0.99))
+            return Fail("the game's vectors beside its camera: their length and agreement");
+    }
+    // heightunits.1: vectors in heights read as NDC, across and down apart.
+    compared.decode.scaleX = float(kWidth) * 8.0f / 9.0f;
+    compared.decode.scaleY = float(kHeight) * 0.5f;
+    if (!frame(compared, kWalk, kRows, "vectors read in the wrong unit", worst) || !(report.alongCameraX > 0.0) || !(report.alongCamera > report.alongCameraX))
+        return Fail("vectors read in the wrong unit: a frame");
+    const double across = report.alongX / report.alongCameraX, down = (report.along - report.alongX) / (report.alongCamera - report.alongCameraX);
+    std::printf("vectors read in the wrong unit: across %.4f, down %.4f\n", across, down);
+    if (!(std::fabs(across - 8.0 / 9.0) < 0.03) || !(std::fabs(down - 0.5) < 0.03)) return Fail("vectors read in the wrong unit: across and down");
+    own.hide = live_policy::HideVectors::eNone;
+    SolveClip(kBack, false, scene.gameCamera);
+    if (!frame(own, kBack, kHeight, "the game's camera, backwards", worst) || !(worst < 0.05))
+        return Fail("the game's camera over a standard depth, backwards");
+    compose::Destroy();
     return 0;
 }
 
@@ -2491,11 +3029,92 @@ bool ScreenLayers(Gpu& gpu)
                 }
             }
         }
+        // offscreenhud.2: a frame that is known to have nothing over its picture needs no compare and no proof.
+        // In the second DLSS's image goes into it, and from there on the screen.
+        for (uint32_t frame = 9; frame <= 10; ++frame) {
+            if (!gpu.Begin()) return false;
+            Upload(gpu.list.Get(),replacement);
+            ID3D12Resource* const same = probe.Same(gpu.device.Get(),gpu.list.Get(),frame % 3,frame,gpu.value,final.texture.Get(),frame == 10);
+            if (!same) return false;
+            if (frame == 10) {
+                D3D12_RESOURCE_BARRIER changes[] = {Transition(same,kRead,D3D12_RESOURCE_STATE_COPY_DEST),
+                    Transition(replacement.texture.Get(),kRead,D3D12_RESOURCE_STATE_COPY_SOURCE)};
+                gpu.list->ResourceBarrier(2,changes);
+                gpu.list->CopyResource(same,replacement.texture.Get());
+                for (auto& change : changes) std::swap(change.Transition.StateBefore,change.Transition.StateAfter);
+                gpu.list->ResourceBarrier(2,changes);
+            }
+            probe.Restore(gpu.list.Get(),{final.texture.Get(),nullptr,kRead,true},same);   // nothing where that was not asked for
+            if (!gpu.Finish(false)) return false;
+            probe.Submitted(frame % 3,gpu.value);
+            Texels before, after;
+            if (!ReadBack(gpu,same,before) || !ReadBack(gpu,final.texture.Get(),after,final.rest) || before.bytes != after.bytes
+                || after.bytes[0] != (frame == 10 ? 80 : 230)) return false;
+        }
         std::printf("screen layers mode %u: %u texels, late restore %d, fullscreen veto on the same frame\n",mode,w*h,int(pair.restore));
         probe.Reset();
     }
     probe.Release();
     return true;
+}
+
+// enlarge.1: a game at two thirds of the screen's size. Its picture without the interface is enlarged by DLSS (a flat stand-in), and
+// the interface goes over that; or the menu proxy has stretched the picture with the interface, and the one without is stretched alike.
+bool EnlargedLayers(Gpu& gpu)
+{
+    using scene_feed::layers::Detector;
+    Detector probe;
+    constexpr UINT w = 384, h = 216, W = 576, H = 324;
+    constexpr auto display = DXGI_FORMAT_R8G8B8A8_UNORM;
+    Source world, final, screen;
+    if (!MakeSource(gpu,w,h,display,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT,final)
+        || !MakeSource(gpu,w,h,display,D3D12_RESOURCE_FLAG_NONE,kRead,world)
+        || !MakeSource(gpu,W,H,display,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT,screen)) return false;
+    const Detector::Pair pair{final.texture.Get(),world.texture.Get(),world.rest,false};
+    const auto inside = [](UINT x,UINT y) { return x >= 296 && y >= 156; };
+    uint32_t checked = 0;
+    for (uint32_t frame = 1; frame <= 9; ++frame) {
+        const bool resolved = frame != 6, bare = frame >= 8;     // nothing over the picture in the last two
+        const uint8_t scene = (frame & 1) ? 45 : 148;
+        for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) for (UINT c = 0; c < 4; ++c) {
+            world.Row(y)[4*x+c] = c == 3 ? 255 : scene;
+            final.Row(y)[4*x+c] = c == 3 ? 255 : !bare && inside(x,y) ? 230 : scene;
+        }
+        for (UINT y = 0; y < H; ++y) for (UINT x = 0; x < W; ++x) for (UINT c = 0; c < 4; ++c)
+            screen.Row(y)[4*x+c] = c == 3 ? 200 : resolved ? 80 : inside(x*2/3,y*2/3) ? 230 : scene;
+        if (!gpu.Begin()) return false;
+        Upload(gpu.list.Get(),world);
+        Upload(gpu.list.Get(),final);
+        Upload(gpu.list.Get(),screen);
+        const UINT slot = frame % 3;
+        ID3D12Resource* const kept = bare ? probe.Same(gpu.device.Get(),gpu.list.Get(),slot,frame,gpu.value,final.texture.Get(),false)
+            : probe.Record(gpu.device.Get(),gpu.list.Get(),slot,frame,gpu.value,pair);
+        ID3D12Resource* const enlarged = kept ? probe.Enlarge(gpu.list.Get(),pair,kept,screen.texture.Get(),resolved) : nullptr;
+        if (!gpu.Finish(false)) return false;
+        probe.Submitted(slot,gpu.value);
+        if (bool(kept) != (frame >= 5) || bool(enlarged) != bool(kept)) {
+            std::printf("enlarged layers frame %u: %d %d, %s\n",frame,int(bool(kept)),int(bool(enlarged)),probe.Reason());
+            return false;
+        }
+        if (!enlarged) continue;
+        ++checked;
+        Texels clean, shown;
+        if (!ReadBack(gpu,enlarged,clean) || !ReadBack(gpu,screen.texture.Get(),shown,screen.rest)) return false;
+        for (UINT y = 0; y < H; ++y) for (UINT x = 0; x < W; ++x) {
+            const size_t at = size_t(4)*(y*W+x);
+            // The edge of the panel lies at 444, 234 on the screen. A pixel to each side of it is between the two.
+            const bool panel = !bare && x >= 446 && y >= 236, outside = bare || x < 442 || y < 232;
+            const uint8_t under = resolved ? 80 : scene;
+            if (clean.bytes[at] != under || (panel && shown.bytes[at] != 230) || (outside && shown.bytes[at] != under)
+                || shown.bytes[at] < under || shown.bytes[at] > 230) {
+                std::printf("enlarged layers frame %u pixel %u,%u got clean=%u screen=%u, below %u\n",frame,x,y,clean.bytes[at],shown.bytes[at],under);
+                return false;
+            }
+        }
+    }
+    std::printf("enlarged layers: %u frames at %ux%u on %ux%u, the interface over DLSS's picture and none of it in the other\n",checked,w,h,W,H);
+    probe.Release();
+    return checked == 5;
 }
 
 // flat2d.1, Pair::standing: of what is drawn over the scene, the panel that stands still is the interface, and the
@@ -2568,8 +3187,10 @@ int Run()
     if (!game.gpu.CreateObjects()) result = Fail("queue, list and fence");
     else if (!game.Create()) result = Fail("the game's textures");
     else if (!ScreenLayers(game.gpu)) result = Fail("pre-interface comparison or recomposition");
+    else if (!EnlargedLayers(game.gpu)) result = Fail("the picture before the interface at a smaller size than the screen");
     else if (!StandingLayers(game.gpu)) result = Fail("the interface told from characters by standing still");
     else result = Checks(game);
+    if (!result) result = CameraSolves(game);
     compose::Destroy();
     // Listed whatever the checks said: an error here is often why one of them failed.
     const int errors = DebugErrors(game.gpu.device.Get());

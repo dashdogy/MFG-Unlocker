@@ -72,16 +72,30 @@ target_compile_definitions(DlssgSelectionTests PRIVATE MFG_PROVIDER_SELECTION_TE
 add_executable(DlssgPresetSwitchTests preset_switch_tests.cpp "${NATIVE_SOURCE}/dlssg_provider_policy.cpp"
     "${NATIVE_SOURCE}/third_party/minhook/src/hde/hde64.c")
 target_link_libraries(DlssgPresetSwitchTests PRIVATE bcrypt version)
+# router.1: which pieces of a DLSS network's memory two networks in turns can share (dlss_memory_policy.h).
+add_executable(DlssMemoryTests dlss_memory_tests.cpp)
 # srpreset.1: DLSS SR detection and live SR preset switching (tracker + production dlss_sr.cpp on a fake NGX runtime).
 # Needs the NGX SDK headers of the pinned Streamline SDK.
 set(STREAMLINE_ROOT "" CACHE PATH "Streamline SDK 2.14.1 root (external/ngx-sdk/include)")
 if(EXISTS "${STREAMLINE_ROOT}/external/ngx-sdk/include/nvsdk_ngx.h")
-    add_executable(DlssSrPresetTests sr_preset_tests.cpp "${NATIVE_SOURCE}/third_party/minhook/src/hde/hde64.c")
+    add_executable(DlssSrPresetTests sr_preset_tests.cpp "${NATIVE_SOURCE}/dlss_memory.cpp" "${NATIVE_SOURCE}/third_party/minhook/src/hde/hde64.c")
     target_include_directories(DlssSrPresetTests PRIVATE "${STREAMLINE_ROOT}/external/ngx-sdk/include")
     target_compile_definitions(DlssSrPresetTests PRIVATE MFG_DLSS_SR_TESTING=1)
-    set(MFG_DLSS_SR_TESTS DlssSrPresetTests)
+    # dlssquality.1: the menu's DLSS quality for a game with its own DLSS (rules + production dlss_quality.cpp).
+    # dlssquality.2: unreal_scale.cpp finds a stand-in for Unreal's variable in the test's own executable.
+    # orbitdlss.1: red_scale.cpp against a stand-in for Cyberpunk's renderer.
+    add_executable(DlssQualityTests dlss_quality_tests.cpp "${NATIVE_SOURCE}/unreal_scale.cpp" "${NATIVE_SOURCE}/red_scale.cpp"
+        "${NATIVE_SOURCE}/asked_scale.cpp")
+    target_include_directories(DlssQualityTests PRIVATE "${STREAMLINE_ROOT}/external/ngx-sdk/include")
+    target_compile_definitions(DlssQualityTests PRIVATE MFG_DLSS_QUALITY_TESTING=1)
+    # router.1: dlss_memory.cpp on Windows' software device.
+    add_executable(DlssMemoryDeviceTests dlss_memory_device_tests.cpp "${NATIVE_SOURCE}/dlss_memory.cpp")
+    target_include_directories(DlssMemoryDeviceTests PRIVATE "${STREAMLINE_ROOT}/external/ngx-sdk/include")
+    target_compile_definitions(DlssMemoryDeviceTests PRIVATE MFG_DLSS_MEMORY_TESTING=1)
+    target_link_libraries(DlssMemoryDeviceTests PRIVATE d3d12 dxgi)
+    set(MFG_DLSS_SR_TESTS DlssSrPresetTests DlssQualityTests DlssMemoryDeviceTests)
 else()
-    message(STATUS "DlssSrPresetTests skipped: set STREAMLINE_ROOT to the Streamline SDK with external/ngx-sdk")
+    message(STATUS "DlssSrPresetTests and DlssQualityTests skipped: set STREAMLINE_ROOT to the Streamline SDK with external/ngx-sdk")
     set(MFG_DLSS_SR_TESTS)
 endif()
 configure_file("${NATIVE_SOURCE}/entry_detour.asm" "${CMAKE_CURRENT_BINARY_DIR}/preset_entry_detour.asm" COPYONLY)
@@ -96,7 +110,7 @@ add_executable(EntryOverlayTests entry_overlay_tests.cpp "${NATIVE_SOURCE}/entry
 add_library(EntryOverlayFixture SHARED entry_overlay_fixture.cpp entry_overlay_fixture.asm entry_overlay_fixture.def)
 set_target_properties(EntryOverlayFixture PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_dependencies(EntryOverlayTests EntryOverlayFixture)
-foreach(target AmpereBatchTests AmpereStartupRequirementsTests AmpereOptionsTests AmpereFlipMeteringTests AmpereFlipObserverTests AmpereStatusFieldsTests StreamlineOtaTests AmpereArchitectureTests AmpereWrapperTests DlssgSelectionTests NvapiResolveTests DriverPathTests LoaderLockTests ModuleLoadStateTests ProtectionTwinTests FirstSampleTableTests AdaGateHoldTests GpuNameOverrideTests OptiScalerPrivateStartupTests DlssgPresetSwitchTests ${MFG_DLSS_SR_TESTS} AmpereVulkanRouteTests DlssgPresetHookInstallTests DlssSrOverrideAudit EntryOverlayTests)
+foreach(target AmpereBatchTests AmpereStartupRequirementsTests AmpereOptionsTests AmpereFlipMeteringTests AmpereFlipObserverTests AmpereStatusFieldsTests StreamlineOtaTests AmpereArchitectureTests AmpereWrapperTests DlssgSelectionTests NvapiResolveTests DriverPathTests LoaderLockTests ModuleLoadStateTests ProtectionTwinTests FirstSampleTableTests AdaGateHoldTests GpuNameOverrideTests OptiScalerPrivateStartupTests DlssgPresetSwitchTests DlssMemoryTests ${MFG_DLSS_SR_TESTS} AmpereVulkanRouteTests DlssgPresetHookInstallTests DlssSrOverrideAudit EntryOverlayTests)
     target_compile_features(${target} PRIVATE cxx_std_20)
     target_include_directories(${target} PRIVATE "${NATIVE_SOURCE}" "${MINHOOK}/include")
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -114,7 +128,7 @@ target_compile_definitions(SelectionSibling PRIVATE FIXTURE_MINOR=9 FIXTURE_BUIL
 # No inputs: run with every build. The flip-metering, wrapper, selection and architecture tests take real
 # Streamline wrappers and DLSS-G providers as arguments (see BUILD.md).
 enable_testing()
-foreach(target AmpereBatchTests AmpereStartupRequirementsTests AmpereOptionsTests AmpereFlipObserverTests AmpereStatusFieldsTests StreamlineOtaTests OptiScalerPrivateStartupTests DlssgPresetSwitchTests ${MFG_DLSS_SR_TESTS} AmpereVulkanRouteTests EntryOverlayTests DriverPathTests LoaderLockTests ModuleLoadStateTests ProtectionTwinTests FirstSampleTableTests AdaGateHoldTests)
+foreach(target AmpereBatchTests AmpereStartupRequirementsTests AmpereOptionsTests AmpereFlipObserverTests AmpereStatusFieldsTests StreamlineOtaTests OptiScalerPrivateStartupTests DlssgPresetSwitchTests DlssMemoryTests ${MFG_DLSS_SR_TESTS} AmpereVulkanRouteTests EntryOverlayTests DriverPathTests LoaderLockTests ModuleLoadStateTests ProtectionTwinTests FirstSampleTableTests AdaGateHoldTests)
     add_test(NAME ${target} COMMAND ${target})
 endforeach()
 # Exit code 2 is a setup failure (no NVIDIA driver or no split nvapi64_impl.dll), never a pass.

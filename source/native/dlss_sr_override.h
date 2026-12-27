@@ -4,6 +4,9 @@
 // cached value while a proven Create-time preset selector consumes our hints,
 // then restore it. No device/heap pointer survives that native call; Game/driver
 // retains the provider's original cache and its native validation (including RR F).
+//
+// presetletter.1: the same selector names the preset that DLSS takes for each quality mode, whoever asked for it: the
+// game, the NVIDIA app ("latest" too) or DLSS's own default. Request keeps the answer for the Create under way.
 #include "dlss_sr_policy.h"
 #include "dlssg_preset_config.h"
 #include "entry_detour.h"
@@ -49,54 +52,82 @@ inline image::Function LeafGap(HMODULE module,uintptr_t address) noexcept
     return {base+lower,base+upper};
 }
 
+// The parts of a layout, each found from the code alone. Called inside Discover's and DiscoverSelector's SEH guard.
+// The app/global queries of this feature's own DRS key, in one unwind-owned
+// ReadValuesFromDRS function. No filename/version/RVA gate.
+inline bool FindReader(HMODULE module, Kind kind, Layout& result, unsigned& queries) noexcept
+{
+    const uint32_t key = kind == Kind::eSuperResolution ? dlss_sr::kDrsPresetSetting : dlss_sr::kDrsRrPresetSetting;
+    queries = 0;
+    return image::Sections(module, true, [&](const uint8_t* data, size_t length) {
+        for (size_t i=0; i+10<=length; ++i)
+        {
+            uint32_t id=0; memcpy(&id, data+i+1, 4);
+            if (data[i]!=0xb9 || id!=key) continue;
+            auto f=image::Enclosing(module,reinterpret_cast<uintptr_t>(data+i));
+            if (!f.begin || (result.reader.begin && result.reader.begin!=f.begin)) return false;
+            result.reader=f; ++queries;
+        }
+        return true;
+    });
+}
+// Each selector has a stable, typed integer/pointer ABI and a unique
+// cache load/test after dereferencing its closure's captured device.
+inline bool FindSelector(HMODULE module, Kind kind, Layout& result) noexcept
+{
+    const bool sr=kind==Kind::eSuperResolution;
+    unsigned selectors=0;
+    if (!image::Sections(module, true, [&](const uint8_t* data, size_t length) {
+        for (size_t i=0; i+21<=length; ++i)
+        {
+            const auto* p=data+i;
+            if (sr ? memcmp(p,"\x49\x8b\x46\x08\x48\x8b\x08\x8b\x81",9)
+                   : memcmp(p,"\x48\x8b\x47\x08\x48\x8b\x08\x8b\x91",9)) continue;
+            uint32_t field=0; memcpy(&field,p+9,4);
+            if (field<0x100 || field>0x10000 || (field&3)
+                || memcmp(p+13,sr?"\x85\xc0\x0f\x84":"\x85\xd2\x74",sr?4:3)) continue;
+            if (++selectors!=1) return false;
+            result.selector=image::Enclosing(module,reinterpret_cast<uintptr_t>(p));
+            result.effective=field;
+        }
+        return true;
+    })) return false;
+    gDiscoveryStage=3;
+    if (selectors!=1 || !result.selector.begin) return false;
+    constexpr uint8_t srEntry[]{0x40,0x53,0x55,0x56,0x57,0x41,0x56,0x41,0x57,0x48,0x81,0xec,0x98,0,0,0};
+    constexpr uint8_t rrEntry[]{0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x48,0x83,0xec,0x40};
+    return !memcmp(reinterpret_cast<void*>(result.selector.begin),sr?srEntry:rrEntry,sr?sizeof(srEntry):sizeof(rrEntry));
+}
+// Six quality-mode calls, all from the same FillCreationParams parent;
+// exact return sites bind writes to native caller-owned output storage.
+inline bool FindCalls(HMODULE module, Layout& result) noexcept
+{
+    unsigned calls=0;
+    return image::Sections(module, true, [&](const uint8_t* data, size_t length) {
+        for(size_t i=0;i+5<=length;++i)
+        {
+            const auto* p=data+i;
+            if (p[0]!=0xe8 || image::Relative(p,1,5)!=result.selector.begin) continue;
+            auto f=image::Enclosing(module,reinterpret_cast<uintptr_t>(p));
+            if (!f.begin || calls==6 || (result.parent.begin && result.parent.begin!=f.begin)) return false;
+            result.parent=f; result.returns[calls++]=reinterpret_cast<uintptr_t>(p+5);
+        }
+        return true;
+    }) && calls==6;
+}
+
 inline Layout Discover(HMODULE module, Kind kind) noexcept
 {
     __try
     {
         gDiscoveryStage=1;
         Layout result{}; result.module = module; result.kind = kind;
-        const uint32_t key = kind == Kind::eSuperResolution ? dlss_sr::kDrsPresetSetting : dlss_sr::kDrsRrPresetSetting;
-        // Find both app/global queries of this feature's own DRS key, in one
-        // unwind-owned ReadValuesFromDRS function. No filename/version/RVA gate.
         unsigned queries = 0;
-        if (!image::Sections(module, true, [&](const uint8_t* data, size_t length) {
-            for (size_t i=0; i+10<=length; ++i)
-            {
-                uint32_t id=0; memcpy(&id, data+i+1, 4);
-                if (data[i]!=0xb9 || id!=key) continue;
-                auto f=image::Enclosing(module,reinterpret_cast<uintptr_t>(data+i));
-                if (!f.begin || (result.reader.begin && result.reader.begin!=f.begin)) return false;
-                result.reader=f; ++queries;
-            }
-            return true;
-        })) return {};
+        if (!FindReader(module,kind,result,queries)) return {};
         gDiscoveryStage=2;
         if (queries!=2) return {};
-        // Each selector has a stable, typed integer/pointer ABI and a unique
-        // cache load/test after dereferencing its closure's captured device.
-        unsigned selectors=0;
-        if (!image::Sections(module, true, [&](const uint8_t* data, size_t length) {
-            for (size_t i=0; i+21<=length; ++i)
-            {
-                const auto* p=data+i;
-                const bool sr=kind==Kind::eSuperResolution;
-                if (sr ? memcmp(p,"\x49\x8b\x46\x08\x48\x8b\x08\x8b\x81",9)
-                       : memcmp(p,"\x48\x8b\x47\x08\x48\x8b\x08\x8b\x91",9)) continue;
-                uint32_t field=0; memcpy(&field,p+9,4);
-                if (field<0x100 || field>0x10000 || (field&3)
-                    || memcmp(p+13,sr?"\x85\xc0\x0f\x84":"\x85\xd2\x74",sr?4:3)) continue;
-                if (++selectors!=1) return false;
-                result.selector=image::Enclosing(module,reinterpret_cast<uintptr_t>(p));
-                result.effective=field;
-            }
-            return true;
-        })) return {};
-        gDiscoveryStage=3;
-        if (selectors!=1 || !result.selector.begin) return {};
+        if (!FindSelector(module,kind,result)) return {};
         const bool sr=kind==Kind::eSuperResolution;
-        constexpr uint8_t srEntry[]{0x40,0x53,0x55,0x56,0x57,0x41,0x56,0x41,0x57,0x48,0x81,0xec,0x98,0,0,0};
-        constexpr uint8_t rrEntry[]{0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x48,0x83,0xec,0x40};
-        if (memcmp(reinterpret_cast<void*>(result.selector.begin),sr?srEntry:rrEntry,sr?sizeof(srEntry):sizeof(rrEntry))) return {};
         // Bind effective-field stores to the function that read the DRS key.
         // These audited functions put jump-table data after their final RET,
         // inside the unwind range: decode through that RET only.
@@ -107,21 +138,8 @@ inline Layout Discover(HMODULE module, Kind kind) noexcept
                 && in.modrm_rm==3 && (in.opcode==0x89 || in.opcode==0xc7) && !in.rex_w) ++stores;
             return true;
         },true) || stores!=(sr?4u:2u)) return {};
-        // Six quality-mode calls, all from the same FillCreationParams parent;
-        // exact return sites bind writes to native caller-owned output storage.
         gDiscoveryStage=5;
-        unsigned calls=0;
-        if (!image::Sections(module, true, [&](const uint8_t* data, size_t length) {
-            for(size_t i=0;i+5<=length;++i)
-            {
-                const auto* p=data+i;
-                if (p[0]!=0xe8 || image::Relative(p,1,5)!=result.selector.begin) continue;
-                auto f=image::Enclosing(module,reinterpret_cast<uintptr_t>(p));
-                if (!f.begin || calls==6 || (result.parent.begin && result.parent.begin!=f.begin)) return false;
-                result.parent=f; result.returns[calls++]=reinterpret_cast<uintptr_t>(p+5);
-            }
-            return true;
-        }) || calls!=6) return {};
+        if (!FindCalls(module,result)) return {};
         // Every scalar 32-bit reader of this effective field must be either the
         // selector or the provider's diagnostic FillCreationParams. Serialize
         // both plus ReadValuesFromDRS; a new reader makes the shape unsupported.
@@ -169,15 +187,52 @@ inline Layout Discover(HMODULE module, Kind kind) noexcept
     __except(EXCEPTION_EXECUTE_HANDLER){return {};}
 }
 
+// presetletter.1: a provider whose cache this file cannot replace (310.9.1 reads the driver's key once, not twice) still
+// tells which preset it takes: its selector alone, to read what it answers. Nothing of the provider is changed for it.
+inline Layout DiscoverSelector(HMODULE module, Kind kind) noexcept
+{
+    __try
+    {
+        Layout result{}; result.module = module; result.kind = kind;
+        unsigned queries = 0;
+        if (!FindReader(module,kind,result,queries) || !queries || !FindSelector(module,kind,result)
+            || !FindCalls(module,result)) return {};
+        return result;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER){return {};}
+}
+
+// presetletter.1: the preset the provider's selector gave for one quality mode, named by that mode's hint key, during
+// the Create under way on this thread. preset 0: it was not asked, or its answer is not one of A to O.
+struct Choice {Kind kind{};const char* hint=nullptr;uint32_t preset=0;};
+inline thread_local Choice* gChoice=nullptr;
+inline bool SameHint(const char* a,const char* b) noexcept
+{
+    __try{return provider_image::SameName(a,b);}
+    __except(EXCEPTION_EXECUTE_HANDLER){return false;}
+}
+inline void NoteChoice(Kind kind,const char* hint,const uint32_t* value) noexcept
+{
+    uint32_t preset=0;
+    if(!gChoice||!gChoice->hint||gChoice->kind!=kind||!SameHint(hint,gChoice->hint)
+        ||!provider_image::SafeCopy(&preset,value,4)||preset<1||preset>15)return;
+    gChoice->preset=preset;
+}
+
 struct RequestState {Kind kind{};uint32_t preset=0;uint32_t reads=0;bool failed=false;bool(*eligible)() noexcept=nullptr;};
 inline thread_local RequestState* gRequest=nullptr;
 struct Request
 {
     RequestState state{}; RequestState* previous=nullptr;
-    Request(Kind kind,uint32_t preset,bool enabled,bool(*eligible)() noexcept=nullptr) noexcept
-    {state.kind=kind;state.preset=preset;state.eligible=eligible;previous=gRequest;if(enabled)gRequest=&state;}
-    ~Request(){gRequest=previous;}
-    void Leave() noexcept {gRequest=previous;}
+    Choice choice{}; Choice* previousChoice=nullptr;
+    // `hint`: the key of the quality mode the Create is for; choice.preset is then what the provider took for it.
+    Request(Kind kind,uint32_t preset,bool enabled,bool(*eligible)() noexcept=nullptr,const char* hint=nullptr) noexcept
+    {
+        state.kind=kind;state.preset=preset;state.eligible=eligible;previous=gRequest;if(enabled)gRequest=&state;
+        choice.kind=kind;choice.hint=hint;previousChoice=gChoice;gChoice=&choice;
+    }
+    ~Request(){Leave();}
+    void Leave() noexcept {gRequest=previous;gChoice=previousChoice;}
     bool Confirmed() const noexcept{return state.reads>0&&!state.failed;}
 };
 struct Slot
@@ -268,13 +323,13 @@ using ReportFn=uintptr_t(*)(void*,uint32_t);
 inline void CallSr(SrFn fn,void* a,uint32_t* b,const char* c,uint32_t d,uint32_t e,const char* f,
     CachedValue* value,std::unique_lock<std::recursive_mutex>* lock)
 {
-    __try {fn(a,b,c,d,e,f);value->Observe(b,true);}
+    __try {fn(a,b,c,d,e,f);value->Observe(b,true);NoteChoice(value->owner.layout.kind,c,b);}
     __finally {value->Restore();lock->unlock();}
 }
 inline uint32_t CallRr(RrFn fn,void* a,uint32_t* b,const char* c,uint32_t d,const char* e,
     CachedValue* value,std::unique_lock<std::recursive_mutex>* lock)
 {
-    __try {const auto r=fn(a,b,c,d,e);value->Observe(b,r==1);return r;}
+    __try {const auto r=fn(a,b,c,d,e);value->Observe(b,r==1);if(r==1)NoteChoice(value->owner.layout.kind,c,b);return r;}
     __finally {value->Restore();lock->unlock();}
 }
 inline void CallReader(ReaderFn fn,void* a,std::unique_lock<std::recursive_mutex>* lock)
@@ -333,14 +388,22 @@ inline bool Ensure(HMODULE module,Kind kind) noexcept
         if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
             reinterpret_cast<LPCWSTR>(module),&pin)||pin!=module)return false;
         s.layout=Discover(module,kind);s.layout.kind=kind;s.layout.module=module;
-        s.module.store(module,std::memory_order_release);
-        if(!s.layout.selector.begin)return false;
         entry_detour::InstallOptions options{};options.generation=1;options.allowRelocated=true;
         void* original=nullptr;
+        const auto selects=kind==Kind::eSuperResolution?reinterpret_cast<void*>(srThunks[i]):reinterpret_cast<void*>(rrThunks[i]);
+        if(!s.layout.selector.begin)
+        {
+            // presetletter.1: to read its answers only. The slot never becomes ready, so nothing here replaces its cache.
+            s.layout=DiscoverSelector(module,kind);s.layout.kind=kind;s.layout.module=module;
+            s.module.store(module,std::memory_order_release);
+            if(s.layout.selector.begin)entry_detour::Install(entry_detour::Kind::eSrPresetSelector,module,
+                reinterpret_cast<void*>(s.layout.selector.begin),selects,original,options);
+            return false;
+        }
+        s.module.store(module,std::memory_order_release);
         const bool reader=entry_detour::Install(entry_detour::Kind::eSrPresetReader,module,reinterpret_cast<void*>(s.layout.reader.begin),reinterpret_cast<void*>(readThunks[i]),original,options);
         const bool report=entry_detour::Install(entry_detour::Kind::eSrPresetReport,module,reinterpret_cast<void*>(s.layout.report.begin),reinterpret_cast<void*>(reportThunks[i]),original,options);
-        const bool selector=entry_detour::Install(entry_detour::Kind::eSrPresetSelector,module,reinterpret_cast<void*>(s.layout.selector.begin),
-            kind==Kind::eSuperResolution?reinterpret_cast<void*>(srThunks[i]):reinterpret_cast<void*>(rrThunks[i]),original,options);
+        const bool selector=entry_detour::Install(entry_detour::Kind::eSrPresetSelector,module,reinterpret_cast<void*>(s.layout.selector.begin),selects,original,options);
         s.ready.store(reader&&report&&selector,std::memory_order_release);return Current(s);
     }
     return false;

@@ -186,6 +186,48 @@ private:
     uint32_t held_ = 0;
 };
 
+// mipbias.2 (Direct3D 12): when the descriptors a game wrote before a change are written again where they are. Not at once: a game
+// that copies its samplers into place as it draws has taken the new value by itself within a few frames, and nothing is left to
+// do (Elden Ring, some 1,000 copies a frame). What is left then was set up once, and the GPU has to be waited for, one time:
+// so not again for a while after it, and where the wait fails, a few more times and no more until the next change.
+class Renewal
+{
+public:
+    static constexpr uint32_t kWaitFrames = 30, kRestFrames = 300, kRetryFrames = 60, kTries = 5;
+    void Changed() noexcept
+    {
+        due_ = true;
+        tries_ = 0;
+        wait_ = kWaitFrames;
+    }
+    // Once a frame. True: look for what is left now, and say how it went (Done, Failed).
+    bool Frame() noexcept
+    {
+        if (rest_) --rest_;
+        if (!due_) return false;
+        if (wait_) {
+            --wait_;
+            return false;
+        }
+        return !rest_;
+    }
+    // `waited`: something was left, and the GPU was waited for.
+    void Done(bool waited) noexcept
+    {
+        due_ = false;
+        if (waited) rest_ = kRestFrames;
+    }
+    void Failed() noexcept
+    {
+        if (++tries_ >= kTries) due_ = false;
+        else wait_ = kRetryFrames;
+    }
+    bool Due() const noexcept { return due_; }
+private:
+    bool due_ = false;
+    uint32_t wait_ = 0, rest_ = 0, tries_ = 0;
+};
+
 // ---------------------------------------------------------------- which samplers
 // D3D11_FILTER and D3D12_FILTER share their encoding: the mip, magnification and minification filters linear (bits 0,
 // 2, 4), anisotropic (bit 6, with both of the others linear: 0x55, and Direct3D 12's 0x54 with a point mip filter), and

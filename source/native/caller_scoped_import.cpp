@@ -26,7 +26,8 @@ struct Entry {
     bool installed = false;
     std::array<unsigned char,5> published{};
 };
-std::array<Entry, 15> entries; // Resolver, five input APIs, and three factories each for DXGI, ReShade and Streamline.
+// Resolver, five input APIs, three factories each for DXGI, ReShade and Streamline, and the two D3D11 device entries.
+std::array<Entry, 17> entries;
 std::mutex mutex;
 // Second caller range read by a relay at each call. Empty (begin above end)
 // until published; every partially published state is empty or exact.
@@ -42,6 +43,8 @@ const wchar_t* OwnerName(const char* name) noexcept {
     if (!strcmp(name,"GetProcAddress")) return L"kernel32.dll";
     for (const char* factory : {"CreateDXGIFactory","CreateDXGIFactory1","CreateDXGIFactory2"})
         if (!strcmp(name,factory)) return L"dxgi.dll";
+    for (const char* device : {"D3D11CreateDevice","D3D11CreateDeviceAndSwapChain"})
+        if (!strcmp(name,device)) return L"d3d11.dll";
     for (const char* input : {"GetAsyncKeyState","GetKeyState","GetKeyboardState","SetCursorPos","ClipCursor"})
         if (!strcmp(name,input)) return L"user32.dll";
     return nullptr;
@@ -61,31 +64,17 @@ bool ModuleRange(HMODULE image, uintptr_t& begin, uintptr_t& end) noexcept {
 bool ImageRange(HMODULE image, uintptr_t& begin, uintptr_t& end) noexcept {
     return image && image==GetModuleHandleW(nullptr) && ModuleRange(image,begin,end);
 }
-// Some loaders make an entire .idata page executable after startup. We never
-// write these slots, so that page flag need not veto a public-entry fallback.
-// Require a declared non-code PE data section and the exact named import first;
-// arbitrary executable storage must not become eligible.
-bool DeclaredDataImport(HMODULE image, void** slot, const char* name, size_t size) noexcept {
+// Some loaders make an entire .idata page executable after startup, and a packer keeps the import tables in a section of
+// its own that is code by its header (packeddx11.1: Assassin's Creed Origins, GitHub 269). We never write these slots, so
+// neither need veto a public-entry fallback. The PE import table has to say that this very slot is the exact named
+// import; arbitrary executable storage must not become eligible.
+bool DeclaredImport(HMODULE image, void** slot, const char* name, size_t size) noexcept {
     if (!name) return false;
     const auto* base=reinterpret_cast<const unsigned char*>(image);
     const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
     const auto rva=reinterpret_cast<uintptr_t>(slot)-reinterpret_cast<uintptr_t>(image);
     auto valid=[&](size_t at,size_t bytes){return at<size&&bytes<=size-at;};
-    const size_t sectionOffset=size_t(dos->e_lfanew)+offsetof(IMAGE_NT_HEADERS64,OptionalHeader)+nt->FileHeader.SizeOfOptionalHeader;
-    if (!nt->FileHeader.NumberOfSections || nt->FileHeader.NumberOfSections>96
-        || !valid(sectionOffset,size_t(nt->FileHeader.NumberOfSections)*sizeof(IMAGE_SECTION_HEADER))) return false;
-    bool dataSection=false;
-    const auto* sections=reinterpret_cast<const IMAGE_SECTION_HEADER*>(base+sectionOffset);
-    for(unsigned i=0;i<nt->FileHeader.NumberOfSections;++i) {
-        const auto& section=sections[i];
-        if (rva<section.VirtualAddress || section.Misc.VirtualSize<sizeof(void*)
-            || rva-section.VirtualAddress>section.Misc.VirtualSize-sizeof(void*)) continue;
-        if (section.Characteristics&(IMAGE_SCN_CNT_CODE|IMAGE_SCN_MEM_EXECUTE)) return false;
-        dataSection=(section.Characteristics&(IMAGE_SCN_CNT_INITIALIZED_DATA|IMAGE_SCN_CNT_UNINITIALIZED_DATA))!=0;
-        break;
-    }
-    if (!dataSection) return false;
     const auto dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress || !valid(dir.VirtualAddress,dir.Size)
         || dir.Size>1024*sizeof(IMAGE_IMPORT_DESCRIPTOR)) return false;
@@ -237,28 +226,35 @@ const wchar_t* Install(Entry& entry, void* expected, void* replacement, uintptr_
 }
 
 bool Eligible(HMODULE importer, void** slot, void* expected, const char* name) noexcept {
+    return !Refusal(importer,slot,expected,name);
+}
+const char* Refusal(HMODULE importer, void** slot, void* expected, const char* name) noexcept {
     uintptr_t begin=0,end=0;
     const auto address=reinterpret_cast<uintptr_t>(slot);
-    if (!expected || (address%8 && address%8!=4) || !ImageRange(importer,begin,end)
-        || address<begin || address>end-sizeof(void*)) return false;
+    const auto* ownerName=OwnerName(name);
+    if (!ownerName) return "not_a_relayed_entry";
+    if (!expected) return "empty_slot";
+    if (!ImageRange(importer,begin,end) || address<begin || address>end-sizeof(void*)) return "outside_the_executable";
     MEMORY_BASIC_INFORMATION memory{};
     if (VirtualQuery(slot,&memory,sizeof(memory))!=sizeof(memory) || memory.AllocationBase!=importer
         || memory.Type!=MEM_IMAGE || memory.State!=MEM_COMMIT
         || (memory.Protect&(PAGE_GUARD|PAGE_NOACCESS))
         || memory.RegionSize<sizeof(void*)
-        || address-reinterpret_cast<uintptr_t>(memory.BaseAddress)>memory.RegionSize-sizeof(void*)) return false;
-    const auto* ownerName=OwnerName(name);
-    const bool factory=ownerName && !wcscmp(ownerName,L"dxgi.dll");
+        || address-reinterpret_cast<uintptr_t>(memory.BaseAddress)>memory.RegionSize-sizeof(void*)) return "unreadable_page";
+    const bool graphics=!wcscmp(ownerName,L"dxgi.dll") || !wcscmp(ownerName,L"d3d11.dll");
     const bool executablePage=(memory.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))!=0;
     // Aligned slots in data pages publish through the IAT itself. An aligned
     // slot is eligible only once its page became executable (the Microsoft
     // Store MSFS 2024 input imports turn RWX after startup), never otherwise.
-    if (!(address%8) && !executablePage) return false;
-    if ((factory || executablePage) && !DeclaredDataImport(importer,slot,name,end-begin)) return false;
+    if (!(address%8) && !executablePage) return "aligned_data_slot";
+    // Four bytes off is the shape known from games; any other offset needs the import table's word as well.
+    const bool odd=address%8 && address%8!=4;
+    if ((graphics || executablePage || odd) && !DeclaredImport(importer,slot,name,end-begin)) return "not_in_the_import_table";
     void* current=nullptr;
     memcpy(&current,slot,sizeof(current));
     HMODULE owner=nullptr;
-    return current==expected && PublicTarget(expected,name,owner);
+    if (current!=expected) return "slot_changed";
+    return PublicTarget(expected,name,owner)?nullptr:"target_not_a_known_public_entry";
 }
 
 bool Prepare(HMODULE importer, void** slot, void* expected, void* replacement, const char* name, void*& original) noexcept {

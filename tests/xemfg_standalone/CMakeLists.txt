@@ -146,9 +146,22 @@ target_compile_definitions(XemfgXefgProfileTests PRIVATE UNICODE _UNICODE NOMINM
 add_test(NAME xemfg-xefg-profiles COMMAND XemfgXefgProfileTests all)
 set(XEFG_FG78_IMAGE "" CACHE FILEPATH "libxess_fg.dll 1.3.1.78 (EC5E0C65) for xemfg-xefg-image-fg78")
 set(XEFG_FG95_IMAGE "" CACHE FILEPATH "libxess_fg.dll 1.3.4.95 (752B1491) for xemfg-xefg-image-fg95")
+# xefgcopy.1: the providers' own copy of XeFG (source/native/xess/private_runtime.h) on small files; with the same two
+# paths set, also a real XeFG loaded twice, each image with its own patches (its start-up code runs, no device). The ports
+# share C++ containers with XeFG, a release build on the DLL runtime, in every configuration of this target.
+add_executable(XemfgPrivateRuntimeTests private_runtime_tests.cpp "${NATIVE}/xess/host_unlock.cpp"
+    "${NATIVE}/xess/vulkan/xefg_internal.cpp")
+target_compile_features(XemfgPrivateRuntimeTests PRIVATE cxx_std_20)
+target_include_directories(XemfgPrivateRuntimeTests PRIVATE "${NATIVE}")
+target_compile_definitions(XemfgPrivateRuntimeTests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(XemfgPrivateRuntimeTests PRIVATE bcrypt)
+set_target_properties(XemfgPrivateRuntimeTests PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+add_test(NAME xemfg-private-runtime COMMAND XemfgPrivateRuntimeTests)
 if(XEFG_FG78_IMAGE)
     add_test(NAME xemfg-xefg-image-fg78 COMMAND XemfgXefgProfileTests image "${XEFG_FG78_IMAGE}" fg78)
+    add_test(NAME xemfg-private-runtime-fg78 COMMAND XemfgPrivateRuntimeTests image "${XEFG_FG78_IMAGE}" fg78)
 endif()
 if(XEFG_FG95_IMAGE)
     add_test(NAME xemfg-xefg-image-fg95 COMMAND XemfgXefgProfileTests image "${XEFG_FG95_IMAGE}" fg95)
+    add_test(NAME xemfg-private-runtime-fg95 COMMAND XemfgPrivateRuntimeTests image "${XEFG_FG95_IMAGE}" fg95)
 endif()

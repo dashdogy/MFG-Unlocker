@@ -151,11 +151,15 @@ bool IsSupportedRetainedAmpereProvider(HMODULE module) noexcept
         && IsSupportedAmpereVersion(version);
 }
 
+bool SupportedRetainedProviderVersion(HMODULE module, VersionTriplet& version) noexcept
+{
+    return IsSupportedRetainedProvider(module) && RetainedProviderVersion(module, version);
+}
+
 bool ProviderImplementsPresetC(HMODULE module) noexcept
 {
     VersionTriplet version{};
-    return IsSupportedRetainedProvider(module) && RetainedProviderVersion(module, version)
-        && ImplementsPresetC(version);
+    return SupportedRetainedProviderVersion(module, version) && ImplementsPresetC(version);
 }
 
 }

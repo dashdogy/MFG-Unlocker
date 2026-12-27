@@ -190,21 +190,6 @@ msgstr "Không lưu được preset đã chọn."
 msgid "Original preset"
 msgstr "Preset gốc"
 
-msgid "Performance"
-msgstr "Hiệu năng"
-
-msgid "Balanced"
-msgstr "Cân bằng"
-
-msgid "Quality"
-msgstr "Chất lượng"
-
-msgid "Ultra Performance"
-msgstr "Hiệu năng cực cao"
-
-msgid "Ultra Quality"
-msgstr "Chất lượng cực cao"
-
 msgid "DLSS RR"
 msgstr "DLSS RR"
 
@@ -346,6 +331,15 @@ msgstr "Đầu vào DLSS không khả dụng"
 msgid "Hook method unavailable"
 msgstr "Phương thức hook không khả dụng"
 
+msgid "Blocked by another hook"
+msgstr "Bị một hook khác chặn"
+
+msgid "Could not start in this game"
+msgstr "Không thể khởi động trong trò chơi này"
+
+msgid "The log file says what stopped DLSS 5."
+msgstr "File log cho biết điều gì đã chặn DLSS 5."
+
 msgid "Waiting for DLSS"
 msgstr "Đang chờ DLSS"
 
@@ -401,12 +395,14 @@ msgid ""
 "How the network draws its look. All three cost the same.\n"
 "Neutral changes the game's image the least.\n"
 "Rich keeps skin warm and colourful, and deepens bright areas such as sky.\n"
-"Soft gives a flatter, softer image."
+"Soft gives a flatter, softer image.\n"
+"Some other mods name them differently: Neutral = Default, Rich = Natural, Soft = Cinematic."
 msgstr ""
 "Kiểu diện mạo mà mạng tạo ra. Cả ba có chi phí như nhau.\n"
 "Trung tính thay đổi hình ảnh của game ít nhất.\n"
 "Đậm giữ làn da ấm và tươi màu, đồng thời làm sâu các vùng sáng như bầu trời.\n"
-"Dịu cho hình ảnh phẳng và mềm hơn."
+"Dịu cho hình ảnh phẳng và mềm hơn.\n"
+"Một số mod khác dùng tên khác: Trung tính = Default, Đậm = Natural, Dịu = Cinematic."
 
 msgid ""
 "Which of the provider's two networks runs.\n"
@@ -532,6 +528,9 @@ msgstr ""
 msgid "Subtle"
 msgstr "Nhẹ"
 
+msgid "Balanced"
+msgstr "Cân bằng"
+
 msgid "Strong"
 msgstr "Mạnh"
 
@@ -649,6 +648,9 @@ msgstr "Phong cách"
 msgid "Faces & skin"
 msgstr "Khuôn mặt & da"
 
+msgid "Performance"
+msgstr "Hiệu năng"
+
 msgid "Resolution Scale"
 msgstr "Tỷ lệ độ phân giải"
 
@@ -679,6 +681,9 @@ msgstr "Lỏng"
 
 msgid "Default"
 msgstr "Mặc định"
+
+msgid "Quality"
+msgstr "Chất lượng"
 
 msgid "Fast"
 msgstr "Nhanh"
@@ -1584,11 +1589,20 @@ msgstr "Đặt trong game"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS lấy khung hình mà game giao cho bộ upscale của chính nó, nên game quyết định độ phân giải mà DLSS upscale từ đó: hãy chọn chất lượng (Chất lượng, Cân bằng, Hiệu năng) trong tùy chọn đồ họa của game. Thiết lập này sẽ trở lại khi bộ upscale của game tắt."
 
+msgid "Ultra Performance"
+msgstr "Hiệu năng cực cao"
+
 msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
 msgstr "Độ phân giải mà DLSS nâng cấp từ đó, cho game không có cài đặt DLSS riêng. Game Unity chạy toàn màn hình qua đường DirectX 11 sẽ được mod đặt độ phân giải này và giữ nguyên sau khi gỡ mod: chọn DLAA để trở về kích thước cửa sổ. Các game khác tự chọn độ phân giải: hãy đặt độ phân giải hiển thị ở đây trong tùy chọn của game. Game DirectX 12 ở chế độ toàn màn hình với độ phân giải thấp hơn màn hình sẽ được nâng lên độ phân giải của màn hình."
 
 msgid "Set the game's resolution to %s"
 msgstr "Đặt độ phân giải của game thành %s"
+
+msgid "This game pauses for a moment at every new resolution, so Dynamic changes it seldom and in large steps."
+msgstr "Game này khựng lại một chút mỗi khi đổi độ phân giải, nên Dynamic hiếm khi đổi và đổi theo bước lớn."
+
+msgid "The mod cannot change this game's resolution, so Dynamic has no effect here."
+msgstr "Mod không thể đổi độ phân giải của game này, nên Dynamic không có tác dụng ở đây."
 
 msgid "this game picks its own resolution"
 msgstr "game này tự chọn độ phân giải"
@@ -1653,8 +1667,8 @@ msgstr "Giữ ở 60 FPS"
 msgid "Follows the frame rate"
 msgstr "Theo tốc độ khung hình"
 
-msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
-msgstr "DirectX 12: các texture mà game chuẩn bị trước khi DLSS bắt đầu nâng độ phân giải sẽ giữ độ lệch mip riêng cho đến khi game chuẩn bị lại chúng, ví dụ sau khi tải bản lưu."
+msgid "DirectX 12: this game has some texture settings built into its shaders. Those textures keep their own mip bias while DLSS upscales."
+msgstr "DirectX 12: game này có một số thiết lập texture nằm sẵn trong shader. Các texture đó giữ độ lệch mip riêng khi DLSS nâng độ phân giải."
 
 msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
 msgstr "DLSS đang tắt: hình ảnh này là 2D và không có độ sâu mà DLSS cần. Tạo khung hình vẫn hoạt động. Trong game 3D, DLSS sẽ bắt đầu khi cảnh 3D xuất hiện trên màn hình."
@@ -1670,6 +1684,60 @@ msgstr "Driver NVIDIA đã tải xong các tệp mà DLSS cần. Hãy khởi đ�
 
 msgid "DLSS uses files that NVIDIA's driver downloads, and this PC could not get them. Update the NVIDIA driver, check the internet connection, then restart the game."
 msgstr "DLSS dùng các tệp do driver NVIDIA tải về, và PC này không tải được chúng. Hãy cập nhật driver NVIDIA, kiểm tra kết nối internet, rồi khởi động lại game."
+
+msgid "The frame rate on screen to hold, the same target as Dynamic MFG's. With frame generation the multiplier comes first: the resolution only drops when the highest multiplier cannot reach the target, or when the game itself renders fewer than 24 frames per second. It comes back first as well. With a fixed multiplier only the resolution changes."
+msgstr "Tốc độ khung hình trên màn hình cần giữ, cùng mục tiêu với Dynamic MFG. Khi dùng tạo khung hình, hệ số nhân được điều chỉnh trước: độ phân giải chỉ giảm khi hệ số nhân cao nhất vẫn không đạt mục tiêu, hoặc khi chính game dựng dưới 24 khung hình mỗi giây. Độ phân giải cũng tăng lại trước. Với hệ số nhân cố định, chỉ độ phân giải thay đổi."
+
+msgid "Lowest resolution"
+msgstr "Độ phân giải thấp nhất"
+
+msgid "Highest resolution"
+msgstr "Độ phân giải cao nhất"
+
+msgid "The most the game renders, as a share of the output's width and height. Above two thirds, DLSS presets L and M need much more graphics memory."
+msgstr "Phần nhiều nhất mà game dựng hình, tính theo chiều rộng và chiều cao đầu ra. Trên hai phần ba, các preset DLSS L và M cần nhiều bộ nhớ đồ họa hơn hẳn."
+
+msgid "The least the game renders, as a share of the output's width and height. Sizes below Performance are the last resort: the resolution only goes there when Performance stays too slow for a few seconds."
+msgstr "Phần ít nhất mà game dựng hình, tính theo chiều rộng và chiều cao đầu ra. Các mức dưới Hiệu năng là phương án cuối cùng: độ phân giải chỉ xuống đó khi Hiệu năng vẫn quá chậm trong vài giây."
+
+msgid "The slider catches on the sizes of DLSS's own modes and shows their names. Ctrl+click it to type any other size."
+msgstr "Thanh trượt bám vào kích thước của những chế độ riêng của DLSS và hiện tên của chúng. Nhấn Ctrl rồi bấm vào thanh để nhập kích thước khác."
+
+msgid "The resolution this game renders at for DLSS. The mod answers when the game asks DLSS for its render size, so the game's own menu keeps showing its own choice. Some games take a change at once, others when a graphics setting changes or at the next start. Game leaves the choice to the game."
+msgstr "Độ phân giải mà game này dựng hình cho DLSS. Mod trả lời khi game hỏi DLSS về kích thước dựng hình, nên menu của game vẫn hiện lựa chọn riêng của nó. Có game áp dụng thay đổi ngay, có game chỉ áp dụng khi đổi một thiết lập đồ họa hoặc ở lần khởi động sau. Game để game tự chọn."
+
+msgid "Render resolution"
+msgstr "Độ phân giải dựng hình"
+
+msgid "The share of the output's width and height that the game renders."
+msgstr "Phần chiều rộng và chiều cao đầu ra mà game dựng hình."
+
+msgid "The DLSS quality could not be saved."
+msgstr "Không lưu được chất lượng DLSS."
+
+msgid "The game takes this quality the next time it asks DLSS for its render size. If nothing changes, change the DLSS quality in the game's options once, or restart the game."
+msgstr "Game sẽ dùng chất lượng này vào lần tới khi hỏi DLSS về kích thước dựng hình. Nếu không có gì thay đổi, hãy đổi chất lượng DLSS một lần trong tùy chọn của game hoặc khởi động lại game."
+
+msgid "This game sets its render size by itself, so the DLSS quality here does not change it."
+msgstr "Game này tự đặt kích thước dựng hình, nên chất lượng DLSS ở đây không làm thay đổi nó."
+
+msgid "DLSS does not offer this quality at this resolution. The game keeps its own."
+msgstr "DLSS không có chất lượng này ở độ phân giải này. Game giữ chất lượng riêng của nó."
+
+msgid "Every frame"
+msgstr "Mỗi khung hình"
+
+msgid "Regularly"
+msgstr "Thường xuyên"
+
+msgid "On a settings change"
+msgstr "Khi đổi thiết lập"
+
+msgid "%u of %u frames"
+msgstr "%u trên %u khung hình"
+
+msgid "Size requests"
+msgstr "Lượt hỏi kích thước"
 
 msgid "works with DLSS Frame Generation only"
 msgstr "chỉ hoạt động với DLSS Frame Generation"
@@ -1787,6 +1855,9 @@ msgstr "DLSS Frame Generation thay thế"
 
 msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
 msgstr "Cấp dữ liệu cảnh đang tắt vì một tệp trong thư mục của game: %s. Nếu game này không có sẵn DLSS Frame Generation, hãy chuyển tệp đó ra khỏi thư mục rồi khởi động lại game."
+
+msgid "Another mod changes this game's picture format, as RenoDX does for HDR, so scene feed stays off. Remove that mod to use DLSS and frame generation in this game."
+msgstr "Một mod khác thay đổi định dạng hình ảnh của game này, như RenoDX làm cho HDR, nên cấp dữ liệu cảnh vẫn tắt. Hãy gỡ mod đó để dùng DLSS và tạo khung hình trong game này."
 
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "Driver NVIDIA đang tải các tệp mà DLSS Frame Generation cần. Hãy khởi động lại game sau một hai phút."

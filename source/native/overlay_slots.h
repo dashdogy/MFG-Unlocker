@@ -24,15 +24,17 @@ inline bool Fault(const char* point) noexcept
 // and aligned ones whose declared data page became executable, can use
 // caller-scoped public-entry detours; their IAT and native COM tables remain
 // untouched. All other unsuitable slots continue to fail closed.
-inline bool ImageSlot(HMODULE image, void** slot) noexcept
+// `executable`: a slot on a page that is executable as well is one too (hiddenimports.1, Batch::Add).
+inline bool ImageSlot(HMODULE image, void** slot, bool executable = false) noexcept
 {
+    const DWORD refused = PAGE_GUARD | PAGE_NOACCESS | PAGE_EXECUTE
+        | (executable ? 0u : DWORD(PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
     MEMORY_BASIC_INFORMATION m{};
     const auto address = reinterpret_cast<uintptr_t>(slot);
     return image && slot && !(address % alignof(void*))
         && VirtualQuery(slot, &m, sizeof(m)) == sizeof(m)
         && m.State == MEM_COMMIT && m.Type == MEM_IMAGE && m.AllocationBase == image
-        && !(m.Protect & (PAGE_GUARD | PAGE_NOACCESS | PAGE_EXECUTE
-            | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+        && !(m.Protect & refused)
         && address >= reinterpret_cast<uintptr_t>(m.BaseAddress)
         && m.RegionSize >= sizeof(void*)
         && address - reinterpret_cast<uintptr_t>(m.BaseAddress) <= m.RegionSize - sizeof(void*);
@@ -57,14 +59,17 @@ inline bool ReShadeFactoryExports(HMODULE image) noexcept
 
 // Windows may report WRITECOPY for an image page requested as READWRITE (and
 // READWRITE for its already-private copy). Both are writable data protections;
-// restoring the precise original protection is still mandatory.
+// restoring the precise original protection is still mandatory. A page that
+// is executable stays so meanwhile: another thread may be running code on it.
 inline bool Exchange(void** slot, void* expected, void* replacement, DWORD restore) noexcept
 {
+    const DWORD request = restore & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+        ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
     auto writable = [&]() {
         DWORD ignored = 0, observed = 0;
-        if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &ignored)
+        if (!VirtualProtect(slot, sizeof(void*), request, &ignored)
             || !protected_pointer::QueryProtection(reinterpret_cast<uintptr_t>(slot), observed, sizeof(void*))) return false;
-        return observed == PAGE_READWRITE || observed == PAGE_WRITECOPY;
+        return observed == request || observed == protected_pointer::CopyOnWriteTwin(request);
     };
     auto restored = [&]() {
         return protected_pointer::RestoreProtectionWithRetry(slot, sizeof(void*), restore, &VirtualProtect);
@@ -91,9 +96,10 @@ struct Batch
     size_t failureIndex = 0;
     unsigned disposition = 0;
 
-    bool Add(HMODULE owner, void** slot, void* expected, void* replacement, const char* symbol = nullptr, PublishOriginal publishOriginal = nullptr) noexcept
+    // `proven`: an import table names this slot and it holds that entry, so its page may be executable (hiddenimports.1).
+    bool Add(HMODULE owner, void** slot, void* expected, void* replacement, const char* symbol = nullptr, PublishOriginal publishOriginal = nullptr, bool proven = false) noexcept
     {
-        const bool aligned = ImageSlot(owner, slot);
+        const bool aligned = ImageSlot(owner, slot, proven);
         const bool scoped = !aligned && publishOriginal && caller_scoped_import::Eligible(owner, slot, expected, symbol);
         if (!expected || !replacement || (!aligned && !scoped) || count == items.size()
             || protected_pointer::ReadPointer(reinterpret_cast<uintptr_t>(slot)) != expected) return false;

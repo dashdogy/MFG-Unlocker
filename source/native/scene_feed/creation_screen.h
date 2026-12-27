@@ -6,7 +6,8 @@
 //
 // Two values of the engine's are touched: the override of its resolution ratios, one float it reads each frame, set while
 // DLSS fills the screen from the smaller picture and to the full size otherwise. Nothing is written to a file, and no
-// code is changed.
+// code is changed. skyrim.2: in Skyrim Special Edition the ratios themselves, and the byte that keeps its automatic mode
+// off them, as its console sets both.
 #include <cstdint>
 
 namespace scene_feed::creation_screen
@@ -17,12 +18,19 @@ void Start() noexcept;
 // the mod that sees to its speed at any rate already, "" for none.
 uint32_t SpeedFps() noexcept;
 const char* SpeedMod() noexcept;
+// The engine is this one, whatever was found of it.
+bool Engine() noexcept;
 // The resolution control was found.
 bool Found() noexcept;
+// skyrim.2: and the engine stretches a smaller picture over the screen itself. Where it does not, only DLSS fills it.
+bool FillsScreen() noexcept;
 // The part of the screen's width and height to render, or 0 for all of it. Takes effect with the engine's next frame.
 // Once it was used the engine is held at the full size, not let go: it would keep the last size and grow back in small
 // steps, only while the camera moves.
 void Want(float scale) noexcept;
+// skyrim.3: the engine's depth of field and its like go before its anti-aliasing while `on`, so that DLSS takes the place of the
+// last picture before the interface. Once a frame, between two of them; the player's own setting comes back with false.
+void BlurFirst(bool on) noexcept;
 // The camera offset of the frame being drawn, in clip units, for a screen of this size. False until it was found, and
 // for values that are not of its cycle.
 bool Offset(uint32_t width, uint32_t height, float& x, float& y) noexcept;

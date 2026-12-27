@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace scene_feed::d3d12_bindings
@@ -120,6 +121,66 @@ inline bool StreamShader(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, D3D12_SHA
         shader = ps;
     }
     return true;
+}
+
+// apartlayer.1: how such a pipeline writes its target, in the older description's words. What a stream leaves out is at the
+// default: the depth test is on where there is a depth format, and off without. Only for a stream StreamShader has accepted.
+inline void StreamOutput(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, D3D12_GRAPHICS_PIPELINE_STATE_DESC& out) noexcept
+{
+    out = {};
+    out.SampleMask = UINT_MAX;
+    out.SampleDesc.Count = 1;
+    out.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    bool depths = false;
+    for (auto& target : out.BlendState.RenderTarget) target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    const auto* const bytes = static_cast<const uint8_t*>(desc.pPipelineStateSubobjectStream);
+    for (size_t at = 0; bytes && at + sizeof(UINT) <= desc.SizeInBytes;)
+    {
+        UINT type = 0;
+        std::memcpy(&type, bytes + at, sizeof(type));
+        const size_t size = StreamBytes(type);
+        if (!size || size > desc.SizeInBytes - at) return;
+        const auto take = [&](auto& value) {
+            std::memcpy(&value, bytes + at + offsetof(StreamField<std::remove_reference_t<decltype(value)>>, value), sizeof(value));
+        };
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) take(out.BlendState);
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK) take(out.SampleMask);
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC) take(out.SampleDesc);
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) take(out.PrimitiveTopologyType);
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) take(out.DSVFormat);
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL)
+        {
+            take(out.DepthStencilState);
+            depths = true;
+        }
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
+        {
+            D3D12_DEPTH_STENCIL_DESC1 depth{};
+            take(depth);
+            depths = true;
+            out.DepthStencilState.DepthEnable = depth.DepthEnable;
+            out.DepthStencilState.StencilEnable = depth.StencilEnable;
+        }
+#if D3D12_SDK_VERSION >= 617
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)
+        {
+            D3D12_DEPTH_STENCIL_DESC2 depth{};
+            take(depth);
+            depths = true;
+            out.DepthStencilState.DepthEnable = depth.DepthEnable;
+            out.DepthStencilState.StencilEnable = depth.StencilEnable;
+        }
+#endif
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS)
+        {
+            D3D12_RT_FORMAT_ARRAY formats{};
+            take(formats);
+            out.NumRenderTargets = formats.NumRenderTargets;
+            for (UINT index = 0; index < 8; ++index) out.RTVFormats[index] = formats.RTFormats[index];
+        }
+        at += size;
+    }
+    if (!depths) out.DepthStencilState.DepthEnable = out.DSVFormat != DXGI_FORMAT_UNKNOWN;
 }
 
 // A shader register's class: b, t or u.
@@ -316,6 +377,7 @@ struct RootLayout
     std::vector<RootParameter> parameters;
     std::vector<RootRange> ranges;
     uint32_t values = 0;
+    uint32_t materialSamplers = 0;   // mipbias.2: its static samplers of a material's kind a pixel shader sees (the observer's count)
 };
 
 inline Register RangeKind(D3D12_DESCRIPTOR_RANGE_TYPE type) noexcept

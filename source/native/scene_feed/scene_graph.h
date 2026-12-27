@@ -29,6 +29,7 @@ struct Step
     // read back a picture as large as one it writes at the scene's size: reflections that look at the last frame's reduced
     // picture, an effect that smooths itself at half size (Unreal Engine 4 has both before its anti-aliasing, Grounded).
     bool other = false;
+    uint8_t masks = 0;      // tsaamask.1: writes that are masks beside the pass's picture (live_policy::KeepsMask), a bit each
 
     // Only a picture last written on a previous frame may serve as history.
     uint32_t historical = 0;
@@ -57,8 +58,9 @@ inline uint64_t Mix(uint64_t hash, uint64_t value) noexcept
 
 // Hash roles, view formats and relative scale, never pointers or absolute resolution.
 // Used for fast revalidation only. A new shader, resource or session still needs evidence.
+// `masks`: the caller's judge takes a pass with a mask beside its picture (live_policy::JudgePixelEffect).
 template<class R, class W>
-inline Step Describe(bool compute, Id pipeline, const R* reads, uint32_t rc, const W* writes, uint32_t wc) noexcept
+inline Step Describe(bool compute, Id pipeline, const R* reads, uint32_t rc, const W* writes, uint32_t wc, bool masks = false) noexcept
 {
     Step step;
     step.kind = compute ? Kind::Compute : Kind::Pixel;
@@ -90,8 +92,10 @@ inline Step Describe(bool compute, Id pipeline, const R* reads, uint32_t rc, con
     for (uint32_t i = 0; i < wc; ++i) {
         step.Write(writes[i].id);
         shape = Mix(shape, uint32_t(writes[i].format));
-        // A reduced copy may have any format, as for the judges.
-        if (!live_policy::PictureFormat(writes[i].format) && !(writes[i].width < widest && writes[i].height < tallest)) step.other = true;
+        // A reduced copy may have any format, as for the judges; and so may a mask with a history of its own.
+        if (live_policy::PictureFormat(writes[i].format) || (writes[i].width < widest && writes[i].height < tallest)) continue;
+        if (!masks || !live_policy::KeepsMask(reads, rc, writes[i])) step.other = true;
+        else for (uint32_t w = 0; w < step.writes; ++w) if (step.write[w] == Id(writes[i].id)) step.masks |= uint8_t(1u << w);
     }
     step.temporal = history && current;
     if (step.temporal && !feedsBack) step.other = true;
@@ -128,6 +132,9 @@ struct Outputs
     {
         const bool inherit = origin || ((step.kind == Kind::Copy || step.kind == Kind::Resolve)
             && step.reads == 1 && Has(step.read[0]));
+        // Drawn over, it holds the pass's work still. The pass's own draw is seen as such a one too where it writes a depth:
+        // Titanfall 2's does below the full size, and nothing it wrote was known for its history a frame later.
+        if (!inherit && step.preserves) return;
         for (uint32_t i = 0; i < step.writes; ++i) {
             const auto id = step.write[i];
             for (uint32_t j = 0; j < count; ++j) if (textures[j] == id) {
@@ -160,6 +167,18 @@ struct Result
     bool HasLinks(bool vectors) const noexcept { return (vectors ? motion : depth).score != 0; }
     Id pipeline = 0;
     uint64_t shape = 0, passMotion = 0;
+    // tracedturns.1: the vectors the pass's own were made from this frame. Elden Ring draws its vectors into one texture, a pass
+    // widens them around what is near into one of two others, in turns, and its anti-aliasing reads that one, with the last
+    // frame's beside it. The texture the scene's vectors are taken from is the first, and never the one the pass reads.
+    std::array<uint64_t,8> madeFrom{};
+    uint32_t madeFromCount = 0;
+    bool MotionFrom(uint64_t key) const noexcept
+    {
+        if (!key || !passMotion) return false;
+        if (key == passMotion) return true;
+        for (uint32_t i = 0; i < madeFromCount; ++i) if (madeFrom[i] == key) return true;
+        return false;
+    }
     uint32_t displayedSlot = kWrites;
     uint32_t visited = 0, temporal = 0;
     // V1.8.1: the temporal passes that cannot be the anti-aliasing (Step::other) where one that can was found, and how
@@ -192,18 +211,19 @@ class Feedback
 {
     struct Entry { uint64_t key = 0, until = 0; };
     std::array<Entry, 8> rejected_{};
-    uint64_t proven_ = 0, depth_ = 0, depthUntil_ = 0, motionUntil_ = 0;
+    uint64_t proven_ = 0, depth_ = 0, depthUntil_ = 0, motionUntil_ = 0, standsUntil_ = 0;
     uint32_t next_ = 0;
 public:
     void Observe(uint64_t key, bool accepted, uint64_t frame) noexcept
     {
         if (!key) return;
         if (accepted) {
+            if (key != proven_) standsUntil_ = 0;
             proven_ = key;
             motionUntil_ = frame + 240;
             for (auto& e : rejected_) if (e.key == key) e = {};
         } else {
-            if (key == proven_) proven_ = 0;
+            if (key == proven_) proven_ = standsUntil_ = 0;
             for (auto& e : rejected_) if (e.key == key) { e.until = frame + 120; return; }
             rejected_[next_++ % rejected_.size()] = {key, frame + 120};
         }
@@ -213,6 +233,13 @@ public:
         for (const auto& e : rejected_) if (e.key == key && frame < e.until) return true;
         return false;
     }
+    // choicehold.1: the proof of these vectors still stands (Discovery::Stands). They stay the game's until 240 frames after the
+    // last such word. On the proof alone they were for 240 frames after it, and then a texture in a format that ranks higher
+    // had its turn until the pictures had rejected it: about a second without the game's vectors in every five (motiontests.1).
+    // Verified goes by the proof alone, as before: from then on others are compared with them now and then, and a better one
+    // takes their place.
+    void Stand(uint64_t key, uint64_t frame) noexcept { if (key && key == proven_) standsUntil_ = frame + 240; }
+    uint64_t Standing(uint64_t frame) const noexcept { return frame < motionUntil_ || frame < standsUntil_ ? proven_ : 0; }
 
     void Depth(uint64_t key, uint64_t frame) noexcept { depth_ = key; depthUntil_ = frame + 240; }
     // unrealup.4: the last depth texture the pictures spoke for, however long ago.
@@ -320,13 +347,14 @@ public:
         auto invalid = [] { Result failed; failed.incomplete = true; return failed; };
         for (auto pos = steps_.rbegin(); pos != steps_.rend() && size; ++pos) {
             const Step& s = *pos;
-            uint32_t linkedWrites = 0, slot = kWrites;
+            uint32_t linkedWrites = 0, slot = kWrites, pictures = 0;
             bool through = true;
             for (uint32_t w = 0; w < s.writes; ++w) {
                 if (!((waited[bit(s.write[w]) >> 6] >> (bit(s.write[w]) & 63)) & 1)) continue;
                 for (uint32_t i = 0; i < size; ++i) if (s.write[w] == front[i]) {
                     ++linkedWrites;
-                    slot = w;
+                    // Titanfall 2's later passes read the mask beside the picture too: the picture's place is the one meant.
+                    if (!((s.masks >> w) & 1u)) { ++pictures; slot = w; }
                     through = through && behind[i];
                     if (!s.preserves) {
                         --size;
@@ -351,7 +379,7 @@ public:
                 if (!c.motion && c.resource == s.depth)
                     scores[i] = (std::max)(scores[i], 45u);
                 if (!reads) continue;
-                const uint32_t value = (s.temporal ? 100u : 30u) + (c.motion && feedback.Verified(true,frame) == c.key ? 20u : 0u);
+                const uint32_t value = (s.temporal ? 100u : 30u) + (c.motion && feedback.Standing(frame) == c.key ? 20u : 0u);
                 scores[i] = (std::max)(scores[i], value);
                 if (c.motion) local.Consider(c.key, value);
             }
@@ -360,7 +388,7 @@ public:
                 if (++kind.count == 1) {
                     kind.step = &s;
                     kind.motion = local.Winner();
-                    if (linkedWrites == 1) kind.slot = slot;
+                    if (pictures == 1) kind.slot = slot;
                 }
             }
             const bool deeper = through || &s == found[0].step;
@@ -393,6 +421,7 @@ public:
             out.shape = selected->shape;
             out.passMotion = chosen.motion;
             out.displayedSlot = chosen.slot;
+            FollowMotion(out, *selected, pool, count);
         }
         for (size_t i = 0; i < count; ++i) if (scores[i]) {
             out.linked[out.linkedCount++] = pool[i].key;
@@ -418,6 +447,40 @@ public:
             if (calls != 1) out.pipeline = 0;
         }
         return out;
+    }
+
+private:
+    // Back from the pass found through what wrote the vectors it reads, this frame and before it: every texture of the pool's
+    // that holds vectors and was read on the way (Result::madeFrom). A few steps at most, and only through what was written
+    // for them: the scene's picture and depth are no vectors, and are not followed.
+    void FollowMotion(Result& out, const Step& pass, const Candidate* pool, size_t count) const noexcept
+    {
+        std::array<Id, 9> front{};
+        uint32_t size = 0;
+        const auto vectors = [&](Id id) -> const Candidate* {
+            for (size_t i = 0; i < count; ++i)
+                if (pool[i].motion && pool[i].resource == id && pool[i].draws && pool[i].key) return pool + i;
+            return nullptr;
+        };
+        for (uint32_t r = 0; r < pass.reads && !size; ++r)
+            if (const Candidate* const read = vectors(pass.read[r]); read && read->key == out.passMotion) front[size++] = pass.read[r];
+        for (size_t at = size_t(&pass - steps_.data()); at-- > 0 && size;) {
+            const Step& s = steps_[at];
+            bool wrote = false;
+            for (uint32_t w = 0; w < s.writes; ++w)
+                for (uint32_t i = 0; i < size; ++i)
+                    if (front[i] == s.write[w]) {
+                        wrote = true;
+                        if (!s.preserves) front[i--] = front[--size];
+                    }
+            if (!wrote || s.clipped) continue;
+            for (uint32_t r = 0; r < s.reads; ++r) {
+                const Candidate* const read = vectors(s.read[r]);
+                if (!read || out.MotionFrom(read->key) || out.madeFromCount == out.madeFrom.size() || size == front.size()) continue;
+                out.madeFrom[out.madeFromCount++] = read->key;
+                front[size++] = s.read[r];
+            }
+        }
     }
 };
 
@@ -456,7 +519,7 @@ public:
     }
     uint64_t Preferred(bool motion, uint64_t frame) const noexcept
     {
-        const auto key = feedback.Verified(motion,frame);
+        const auto key = motion ? feedback.Standing(frame) : feedback.Verified(false,frame);
         if (key && (!last.HasLinks(motion) || last.Linked(key))) return key;
         return motion ? motion_.Pick() : last.depth.tied ? Settled() : depth_.Pick();
     }
@@ -469,6 +532,12 @@ public:
     {
         const uint64_t settled = Settled();
         return last.Leads(key) && (!settled || settled == key);
+    }
+    // choicehold.1: told by the feed on every frame that the texture in use was drawn in and its proof stands. Where the pass
+    // found reads other vectors, none of them made from these, the proof runs out as before and the pass gets its own.
+    void Stands(uint64_t key, uint64_t frame) noexcept
+    {
+        if (!Motion() || MotionFits(key)) feedback.Stand(key, frame);
     }
     // A bounded extra camera and velocity image. Rotate through all viable
     // candidates if a pair stays ambiguous. Pause after a confirmed match.
@@ -492,6 +561,9 @@ public:
         }
         return n ? choices[(frame / 64) % n] : 0;
     }
+    // tracedturns.1: whether the pass found reads these vectors, or ones made from them this frame. Which of a game's two
+    // textures in turns it read changes with every frame, and motion_ never has the same one twice.
+    bool MotionFits(uint64_t key) const noexcept { return key && (key == Motion() || last.MotionFrom(key)); }
     uint64_t Depth() const noexcept { return depth_.Pick(); }
     uint64_t Motion() const noexcept { return motion_.Pick(); }
     uint64_t Layout() const noexcept { return pipeline_.Pick() ? shape_ : 0; }
@@ -499,7 +571,7 @@ public:
     {
         return candidate.temporal && !candidate.clipped && candidate.pipeline && pipeline_.Pick() == candidate.pipeline
             && candidate.shape == shape_ && last.outputs.Feeds(candidate)
-            && DepthFits(depth) && motion && motion == Motion();
+            && DepthFits(depth) && MotionFits(motion);
     }
 };
 }

@@ -3,7 +3,9 @@
 #define AUDIT_BLOCK 8u
 #define MAX_HYPOTHESES 32
 #define HYPOTHESIS_WORD 8u
-#define SUM_WORDS (2u * (HYPOTHESIS_WORD + MAX_HYPOTHESES))
+// movers.1: sample points where one reading has a vector, and there the "nothing moved" cost, that reading's and the camera's.
+#define MOVER_WORD (HYPOTHESIS_WORD + MAX_HYPOTHESES)
+#define SUM_WORDS (2u * (MOVER_WORD + 4u))
 #define ORIENT_EDGE 0.150000
 
 // Eight by eight samples per group. Each fit stores the upper triangle,
@@ -16,7 +18,12 @@
 #define FIT_ROUNDS 4u
 #define MODEL_WORDS 16u
 #define COUNTS_WORD (FIT_ROUNDS * MODEL_WORDS)
-#define LAST_WORD 96u
+// camerasolve.1: what the last round's solve came to (SOLVE_WORD; its first 16 words are one more model, the free fit),
+// then the measurement against vectors of the game's that were hidden (TRUTH_WORD). Both go back with the counts.
+#define SOLVE_WORD (COUNTS_WORD + 32u)
+#define TRUTH_WORD (SOLVE_WORD + 32u)
+#define TRUTH_BINS 8u
+#define LAST_WORD (TRUTH_WORD + 32u)
 #define PARTIALS_WORD (LAST_WORD + 32u)
 #define JUDGE_COLUMNS 160u
 #define JUDGE_ROWS 90u

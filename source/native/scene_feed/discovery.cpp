@@ -10,6 +10,8 @@
 #include "scene_feed/engine_fingerprint.h"
 #include "scene_feed/engine_motion.h"
 #include "scene_feed/creation_screen.h"
+#include "scene_feed/dunia_screen.h"
+#include "scene_feed/respawn_screen.h"
 #include "scene_feed/live.h"
 #include "diagnostic_paths.h"
 #include "dxvk_module.h"
@@ -594,6 +596,8 @@ try
     if (verdict.confidence != fp::Confidence::eNone)
         gMotionFamily.store(engine_motion::FamilyOf(verdict.engine, verdict.flavour, verdict.pipeline), std::memory_order_release);
     if (verdict.engine == "creation") creation_screen::Start();   // gameprofile.4
+    if (verdict.engine == "dunia") dunia_screen::Start();   // dunia.1
+    if (verdict.engine == "source" && verdict.flavour == "respawn") respawn_screen::Start();   // respawn.1
     const std::string exeLower = LowerNarrow(exePath);
     const char* store = fp::Store(exeLower, observation);
 

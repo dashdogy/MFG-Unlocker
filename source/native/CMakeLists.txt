@@ -68,6 +68,11 @@ set(MFG_UNLOCK_CORE_SOURCES
     dlssg_provider_policy.cpp
     dlssg_preset.cpp
     dlss_sr.cpp
+    dlss_quality.cpp
+    dlss_memory.cpp
+    unreal_scale.cpp
+    red_scale.cpp
+    asked_scale.cpp
     dlss5.cpp
     dlss5_provider.cpp
     dlss5_vulkan.cpp
@@ -287,9 +292,9 @@ if(MFG_UNLOCK_BUILD_SINGLE_MODULE)
         single_module.cpp session_diagnostics.cpp single_overlay.cpp overlay_application_imports.cpp overlay_platform.cpp caller_scoped_import.cpp
         fromsoft_fps.cpp
         overlay_dx12.cpp overlay_dx11.cpp overlay_dxgi_proxy.cpp scene_feed/census_d3d11.cpp scene_feed/census_d3d12.cpp
-        scene_feed/live.cpp scene_feed/live_d3d12.cpp scene_feed/live_d3d11.cpp scene_feed/live_compose.cpp scene_feed/live_bridge.cpp scene_feed/bridge_back.cpp scene_feed/vulkan_front.cpp scene_feed/vulkan_input_ring.cpp scene_feed/vulkan_observer.cpp scene_feed/vulkan_game_inputs.cpp scene_feed/seat_dlssg.cpp scene_feed/live_opti.cpp
+        scene_feed/live.cpp scene_feed/live_d3d12.cpp scene_feed/live_d3d11.cpp scene_feed/live_compose.cpp scene_feed/live_bridge.cpp scene_feed/output_gamma.cpp scene_feed/bridge_back.cpp scene_feed/vulkan_front.cpp scene_feed/vulkan_input_ring.cpp scene_feed/vulkan_observer.cpp scene_feed/vulkan_camera.cpp scene_feed/vulkan_game_inputs.cpp scene_feed/seat_dlssg.cpp scene_feed/live_opti.cpp
         scene_feed/layer_view.cpp scene_feed/opti_ngx.cpp
-        scene_feed/unity_screen.cpp scene_feed/unreal_cvars.cpp scene_feed/fromsoft_screen.cpp scene_feed/ue3_screen.cpp scene_feed/creation_screen.cpp scene_feed/discovery.cpp
+        scene_feed/unity_screen.cpp scene_feed/unreal_cvars.cpp scene_feed/fromsoft_screen.cpp scene_feed/ue3_screen.cpp scene_feed/creation_screen.cpp scene_feed/dunia_screen.cpp scene_feed/respawn_screen.cpp scene_feed/discovery.cpp
         game_inputs/game_inputs.cpp game_inputs/game_inputs_fg.cpp
         overlay_back_buffers.cpp overlay_adapter_parent.cpp gpu_name_override.cpp overlay_vulkan.cpp overlay_install.cpp reshade_frontend.cpp
         localization.cpp

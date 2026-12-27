@@ -10,7 +10,6 @@
 class ShaderPort {
     using Decode = void (*)(void*,const void*,void*);
     using Resize = void (*)(void*,size_t);
-    inline static ShaderPort* instance{};
     uintptr_t base{};
     unsigned char* site{};
     void* relay{};
@@ -119,9 +118,9 @@ class ShaderPort {
             return;
         }
     }
-    static void dispatch(void* store,const void* keyObject,void* output) {
-        auto self=instance;
-        if (!self) TerminateProcess(GetCurrentProcess(),100);
+    // self: the port this relay belongs to (r9, set by the relay; the provider's call has three arguments). One port per
+    // provider image: OptiScaler's shared XeFG and the providers' own copy can each have one (xefgcopy.1).
+    static void dispatch(void* store,const void* keyObject,void* output,ShaderPort* self) {
         struct Call { std::atomic<unsigned>& count; explicit Call(std::atomic<unsigned>& c):count(c){++count;} ~Call(){--count;} } call(self->callers);
         const auto key=string(reinterpret_cast<uintptr_t>(keyObject));
         for(auto c:key) if(c<'0'||c>'9') throw std::runtime_error("shader_port_key");
@@ -166,7 +165,7 @@ public:
         original=get<LONG>(reinterpret_cast<uintptr_t>(site+1));
         const unsigned char decodeExpected[]{0x48,0x89,0x5c,0x24,0x20,0x55,0x56,0x57,0x48,0x81,0xec,0xb0,0,0,0};
         const unsigned char resizeExpected[]{0x40,0x53,0x48,0x83,0xec,0x20,0x4c,0x8b,0x49,0x08};
-        if (instance || *site!=0xe8 || reinterpret_cast<uintptr_t>(site+5)+original!=base+layout.Rva(0x11230) ||
+        if (*site!=0xe8 || reinterpret_cast<uintptr_t>(site+5)+original!=base+layout.Rva(0x11230) ||
             memcmp(reinterpret_cast<void*>(base+layout.Rva(0x19fda0)),decodeExpected,sizeof(decodeExpected)) ||
             memcmp(reinterpret_cast<void*>(base+layout.Rva(0x1a09c0)),resizeExpected,sizeof(resizeExpected)) ||
             VirtualQuery(site,&m,sizeof(m))!=sizeof(m) || m.AllocationBase!=module || m.Type!=MEM_IMAGE || m.Protect!=PAGE_EXECUTE_READ)
@@ -210,22 +209,24 @@ public:
             p=(end+0xffff)&~uintptr_t(0xffff);
         }
         if (!relay) throw std::runtime_error("shader_port_relay_allocation");
-        unsigned char stub[14]{0xff,0x25,0,0,0,0};
-        const auto destination=reinterpret_cast<uintptr_t>(&dispatch); memcpy(stub+6,&destination,8); memcpy(relay,stub,sizeof(stub));
+        // mov r9,this / jmp qword ptr [rip] / dispatch
+        unsigned char stub[24]{0x49,0xb9,0,0,0,0,0,0,0,0,0xff,0x25,0,0,0,0};
+        const auto owner=reinterpret_cast<uintptr_t>(this),destination=reinterpret_cast<uintptr_t>(&dispatch);
+        memcpy(stub+2,&owner,8); memcpy(stub+16,&destination,8); memcpy(relay,stub,sizeof(stub));
         DWORD prior{};
         if (!VirtualProtect(relay,0x1000,PAGE_EXECUTE_READ,&prior) || !FlushInstructionCache(GetCurrentProcess(),relay,sizeof(stub))) {
             VirtualFree(relay,0,MEM_RELEASE); relay=nullptr; throw std::runtime_error("shader_port_relay_protection");
         }
         const auto distance=reinterpret_cast<intptr_t>(relay)-reinterpret_cast<intptr_t>(site+5);
         if (distance<INT32_MIN || distance>INT32_MAX) {VirtualFree(relay,0,MEM_RELEASE);relay=nullptr;throw std::runtime_error("shader_port_relay_range");}
-        replacement=LONG(distance); instance=this; change(original,replacement); active=true;
+        replacement=LONG(distance); change(original,replacement); active=true;
         logEvent("shader_port_applied","\"programs\":"+std::to_string(programs.size())+",\"replacements\":"+
             std::to_string(replacements.size()));
     }
     ~ShaderPort() {
         if (active) {
             if(callers.load()!=0) TerminateProcess(GetCurrentProcess(),102);
-            change(replacement,original); instance=nullptr;
+            change(replacement,original);
             if(!VirtualFree(relay,0,MEM_RELEASE)) TerminateProcess(GetCurrentProcess(),103);
             logEvent("shader_port_restored");
         }

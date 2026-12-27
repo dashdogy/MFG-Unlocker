@@ -54,6 +54,28 @@ newer). A new preset applies right away. **Game / driver default** leaves the
 choice to the game and the NVIDIA app. SR presets work in DirectX 12 and DirectX
 11 games, RR presets in DirectX 12 games, both without OptiScaler.
 
+## DLSS quality
+
+In a game with its own DLSS, **DLSS quality** sets the resolution the game renders
+at: **DLAA**, **Quality**, **Balanced**, **Performance**, **Ultra Performance**, or
+**Custom** with your own **Render resolution** in percent of the output's width and
+height. **Game** leaves the choice to the game. The game's own menu keeps showing its own setting.
+
+Unreal Engine games, Cyberpunk 2077, The Witcher 3 and God of War (2018) follow a
+pick while you play. Other games take it the next time they ask DLSS for their
+resolution: when a graphics setting changes, or at the next start.
+
+**Dynamic** moves the resolution to hold a frame rate, the same **Dynamic target**
+as Dynamic MFG's. With frame generation the multiplier goes first: the resolution
+only drops when the highest multiplier can't reach the target, or when the game
+itself renders fewer than 24 frames per second, and it comes back first as well.
+**Lowest resolution** and **Highest resolution** set how far it goes; the sliders
+catch on the sizes of DLSS's own modes, and Ctrl+click types any other. Sizes below
+Performance are the last resort. A highest resolution above two thirds needs much
+more graphics memory with presets L and M.
+
+[Games without DLSS](scene-feed.md#dlss-quality) have the same choices.
+
 ## Latency and display
 
 ### V-Sync

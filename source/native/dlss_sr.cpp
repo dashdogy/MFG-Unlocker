@@ -1,4 +1,5 @@
 #include "dlss_sr.h"
+#include "dlss_memory.h"
 #include "dlss_sr_override.h"
 
 #include <atomic>
@@ -6,6 +7,8 @@
 #include <cstring>
 #include <cwchar>
 #include <mutex>
+#include <new>
+#include <shared_mutex>
 
 namespace dlss_sr
 {
@@ -51,6 +54,38 @@ std::atomic<uint64_t> gCreateRetries{0};
 std::atomic<uint32_t> gTracked{0};
 std::atomic<uint32_t> gRetiredPending{0};
 std::atomic<bool> gReplayDenied{false};
+// dlssquality.6: shared by the game's SR and RR calls, held alone by a Create on the mod's thread.
+std::shared_mutex gNgx;
+thread_local uint32_t tGameCalls = 0;   // calls nest; a shared lock must not be taken twice on a thread
+std::atomic<uintptr_t> gHanded{0};   // router.2: took over in this very call and must not start over (HandedOver)
+std::atomic<bool> gPreparing{false};
+// dlssquality.7: the Purge under way, guarded by gMutex.
+struct PurgeState
+{
+    size_t route = 0;
+    uintptr_t handle = 0;   // 0: none
+    Shape shape{};
+    uint64_t sinceMs = 0;
+    uint32_t mark = 0;      // what the GPU writes after the last DLSS call; 0: not recorded yet
+    bool first = false;     // the coming call needs it
+};
+PurgeState gPurge;
+// reactive.1, guarded too: the feature whose every call gets a mark, and the last one's.
+struct MarkState { size_t route = 0; uintptr_t handle = 0; bool wanted = false; uint32_t mark = 0; };
+MarkState gMarks;
+struct TrimState { size_t route = 0; uintptr_t handle = 0; };   // 0: none
+TrimState gTrim;
+std::atomic<bool> gKeeps{true};   // room.1: Keep
+Idle gIdle;              // calm.1
+std::atomic<ReleaseFn> gPurgeRelease{nullptr};
+// presetletter.1: the preset DLSS itself took for each feature made here (dlss_sr_override::Choice); 0: it did not say.
+struct Taken { uintptr_t handle = 0; uint32_t preset = 0; uint64_t order = 0; };
+std::mutex gTakenMutex;   // a leaf: nothing is called or locked under it
+std::array<Taken, 64> gTaken{};
+uint64_t gTakenOrder = 0;
+#if defined(MFG_DLSS_SR_TESTING)
+std::atomic<bool> gTestMarkReached{true};   // the tests' GPU
+#endif
 bool RuntimeOverrideAllowed(Kind kind) noexcept
 {
     const auto probe=gRuntimeEligibility.load(std::memory_order_acquire);
@@ -397,16 +432,65 @@ const wchar_t* ApiName(CreateApi api) noexcept
         : api == CreateApi::eD3D11 ? L"d3d11" : L"d3d12";
 }
 
-void LogCreate(const CreateRecord& record, NVSDK_NGX_Result result, const wchar_t* what) noexcept
+// The time a Create takes on the game's thread: the most a change without one can save.
+double Milliseconds() noexcept
 {
+    LARGE_INTEGER now{}, frequency{};
+    QueryPerformanceCounter(&now);
+    return QueryPerformanceFrequency(&frequency) && frequency.QuadPart
+        ? static_cast<double>(now.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart) : 0.0;
+}
+
+// `preset` 0: forget it, before the handle's address can be given to another feature.
+void NoteTaken(uintptr_t handle, uint32_t preset) noexcept
+{
+    if (!handle) return;
+    std::lock_guard lock(gTakenMutex);
+    Taken* place = nullptr;
+    for (Taken& one : gTaken)
+        if (one.handle == handle) { place = &one; break; }
+    if (!preset)
+    {
+        if (place) *place = {};
+        return;
+    }
+    if (!place)
+    {
+        place = &gTaken[0];
+        for (Taken& one : gTaken)
+            if (one.order < place->order) place = &one;   // a free one has order 0
+    }
+    *place = {handle, preset, ++gTakenOrder};
+}
+
+uint32_t TakenBy(uintptr_t handle) noexcept
+{
+    if (!handle) return 0;
+    std::lock_guard lock(gTakenMutex);
+    for (const Taken& one : gTaken)
+        if (one.handle == handle) return one.preset;
+    return 0;
+}
+
+// The key of the mode a Create is for, as the provider's selector is asked with it; nullptr when the Create names none.
+const char* HintNameOf(const CreateRecord& record) noexcept
+{
+    const HintKey key = HintForQuality(record.keys.perfQuality);
+    return key == HintKey::eCount ? nullptr : HintNamesFor(record.kind)[static_cast<size_t>(key)];
+}
+
+void LogCreate(const CreateRecord& record, NVSDK_NGX_Result result, const wchar_t* what, double took = 0.0) noexcept
+{
+    const uint32_t taken = TakenBy(record.handle);
     wchar_t text[400]{};
     swprintf_s(text, L"DLSS %ls %ls: result=0x%08X handle=%p render=%ux%u output=%ux%u quality=%d "
-        L"gameHint=%ls selection=%ls fixedByDriver=%d api=%ls",
+        L"gameHint=%ls selection=%ls inUse=%ls fixedByDriver=%d api=%ls took=%.1f ms",
         KindName(record.kind), what, static_cast<uint32_t>(result),
         reinterpret_cast<void*>(record.handle), record.keys.width, record.keys.height,
         record.keys.outWidth, record.keys.outHeight, record.keys.perfQuality,
         PresetName(record.gameHint), record.preset ? PresetName(record.preset) : L"game/driver",
-        gFixedByDriver[Index(record.kind)].load(std::memory_order_acquire), ApiName(record.api));
+        taken ? PresetName(taken) : L"unknown",
+        gFixedByDriver[Index(record.kind)].load(std::memory_order_acquire), ApiName(record.api), took);
     Log(text);
 }
 
@@ -470,14 +554,22 @@ NVSDK_NGX_Result InvokeCreate(const CreateCall& call,NVSDK_NGX_Feature feature,
     }
 }
 
+// The game's own Create with nothing of ours in it, which still tells the preset DLSS takes.
+NVSDK_NGX_Result InvokePlain(const CreateCall& call, NVSDK_NGX_Feature feature, const NVSDK_NGX_Parameter* parameters,
+    NVSDK_NGX_Handle** output, dlss_sr_override::Request* request) noexcept
+{
+    __try { return Invoke(call, feature, parameters, output); }
+    __finally { request->Leave(); }
+}
+
 NVSDK_NGX_Result CreateWithSelection(const CreateCall& create,
     const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** output, const CreateRecord& record,
-    bool* confirmed = nullptr,const CreateRecord* replay = nullptr) noexcept
+    bool* confirmed = nullptr,const CreateRecord* replay = nullptr,uintptr_t owner = 0) noexcept
 {
     if(replay&&gReplayDenied.load(std::memory_order_acquire))return NVSDK_NGX_Result_FAIL_NotInitialized;
     const bool intercepted = IsOverrideFor(record.kind, record.preset) && RuntimeOverrideAllowed(record.kind);
     dlss_sr_override::Request request(record.kind, record.preset, intercepted,
-        gRuntimeEligibility.load(std::memory_order_acquire));
+        gRuntimeEligibility.load(std::memory_order_acquire), HintNameOf(record));
     const SavedCreateKeys keys = replay?ApplyCreateKeys(parameters,*replay):SavedCreateKeys{};
     if(!keys.valid){if(!RestoreCreateKeys(parameters,keys))gReplayDenied.store(true);return NVSDK_NGX_Result_FAIL_InvalidParameter;}
     const SavedHints saved = replay&&!IsOverrideFor(record.kind,record.preset)
@@ -488,8 +580,22 @@ NVSDK_NGX_Result CreateWithSelection(const CreateCall& create,
         if(!hintsOk||!keysOk)gReplayDenied.store(true);
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
     }
+    // dlssquality.7: a feature of ours lets DLSS give its memory back when it is the last one.
+    uint32_t freeMemory = 0;
+    const Stored freeStored = replay ? GetValue(parameters, NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, freeMemory) : Stored::eAbsent;
+    if (replay) SetValue(parameters, NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1, Stored::eSigned);
     bool restored=true;
+    // router.2: one of ours in place of the game's `owner` can take over from another one. Ray Reconstruction only: with DLSS L and M a feature
+    // that rested breaks (ServesAgain), and those keep what they know at another size.
+    // first.1: the game's own as well, which comes first: NVIDIA's runtime asks nobody else afterwards.
+    const bool routed = (replay ? owner != 0 : create.known) && create.api == CreateApi::eD3D12 && record.kind == Kind::eRayReconstruction;
+    dlss_memory::Scope memory(parameters, routed ? static_cast<ID3D12GraphicsCommandList*>(create.command) : nullptr,
+        record.kind == Kind::eRayReconstruction, record.keys.outWidth);
     const NVSDK_NGX_Result result = InvokeCreate(create, FeatureOf(record.kind), parameters, output, &saved, &request,&keys,&restored);
+    memory.Made(CreatedHandle(result, output));
+    NoteTaken(CreatedHandle(result, output), request.choice.preset);
+    if (replay) SetValue(parameters, NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, freeMemory,
+        freeStored == Stored::eAbsent ? Stored::eSigned : freeStored);
     if(!restored)Log(L"DLSS live creation parameter restoration failed; further recreation disabled until restart");
     if (confirmed) *confirmed = restored&&(!intercepted || request.Confirmed());
     return result;
@@ -498,7 +604,9 @@ NVSDK_NGX_Result CreateWithSelection(const CreateCall& create,
 void ReleaseOurs(ReleaseFn release, uintptr_t handle, const wchar_t* why) noexcept
 {
     if (!release || !handle) return;
+    NoteTaken(handle, 0);
     const NVSDK_NGX_Result result = release(reinterpret_cast<NVSDK_NGX_Handle*>(handle));
+    dlss_memory::Released(handle);
     wchar_t text[160]{};
     swprintf_s(text, L"DLSS replaced handle released (%ls): handle=%p result=0x%08X", why,
         reinterpret_cast<void*>(handle), static_cast<uint32_t>(result));
@@ -576,7 +684,9 @@ NVSDK_NGX_Result Create(size_t route, const CreateCall& original, NVSDK_NGX_Feat
         }
     }
     bool confirmed = false;
+    const double began = Milliseconds();
     NVSDK_NGX_Result result = CreateWithSelection(original, parameters, output, record, &confirmed);
+    const double took = Milliseconds() - began;
     if (result == NVSDK_NGX_Result_Success && !confirmed)
     {
         // Preserve the game's successful native handle, but never report that
@@ -591,9 +701,27 @@ NVSDK_NGX_Result Create(size_t route, const CreateCall& original, NVSDK_NGX_Feat
         LogCreate(record, result, L"Create refused with the selection; retried with the game's hints");
         gCreateRetries.fetch_add(1, std::memory_order_relaxed);
         record.preset = kGameOrDriver;
-        result = Invoke(original, feature, parameters, output);
+        dlss_memory::Scope memory(parameters, original.known && record.kind == Kind::eRayReconstruction ? static_cast<ID3D12GraphicsCommandList*>(original.command)
+            : nullptr, true, record.keys.outWidth);
+        dlss_sr_override::Request request(record.kind, kGameOrDriver, false, nullptr, HintNameOf(record));
+        result = InvokePlain(original, feature, parameters, output, &request);
+        memory.Made(CreatedHandle(result, output));
+        NoteTaken(CreatedHandle(result, output), request.choice.preset);
     }
     record.handle = CreatedHandle(result, output);
+    // dlssquality.7: NVIDIA may hand out the address of a feature Purge released while the game still holds it as a name.
+    if (const ReleaseFn release = gPurgeRelease.load(std::memory_order_acquire); release && record.handle
+        && NativeGone(route, reinterpret_cast<const NVSDK_NGX_Handle*>(record.handle)))
+    {
+        NVSDK_NGX_Handle* second = nullptr;
+        const uintptr_t other = CreatedHandle(CreateWithSelection(original, parameters, &second, record, &confirmed), &second);
+        if (other)
+        {
+            ReleaseOurs(release, record.handle, L"its address is still in use");
+            *output = second;
+            record.handle = other;
+        }
+    }
     if (record.handle)
     {
         std::lock_guard lock(gMutex);
@@ -601,12 +729,293 @@ NVSDK_NGX_Result Create(size_t route, const CreateCall& original, NVSDK_NGX_Feat
         Publish();
     }
     const uint64_t count = gCreates.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count <= 32 || IsOverrideFor(record.kind, record.preset)) LogCreate(record, result, L"Create");
+    if (count <= 32 || IsOverrideFor(record.kind, record.preset)) LogCreate(record, result, L"Create", took);
     return result;
 }
 
+namespace
+{
+// A few bytes the GPU writes when it has passed a point of the game's command list. Only the evaluating thread uses it.
+struct Marker
+{
+    ID3D12Device* device = nullptr;
+    ID3D12Resource* buffer = nullptr;
+    const volatile uint32_t* value = nullptr;
+    uint32_t last = 0;
+
+    bool Open(ID3D12Device* wanted) noexcept
+    {
+        if (buffer && device == wanted) return true;
+        if (buffer) buffer->Release();
+        if (device) device->Release();
+        device = nullptr;
+        buffer = nullptr;
+        value = nullptr;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 256;
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(wanted->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                IID_PPV_ARGS(&buffer)))) return false;
+        void* mapped = nullptr;
+        if (FAILED(buffer->Map(0, nullptr, &mapped)) || !mapped)
+        {
+            buffer->Release();
+            buffer = nullptr;
+            return false;
+        }
+        value = static_cast<const volatile uint32_t*>(mapped);
+        last = *value;
+        device = wanted;
+        device->AddRef();
+        return true;
+    }
+    bool Reached(uint32_t mark) const noexcept { return value && static_cast<int32_t>(*value - mark) >= 0; }
+};
+Marker gMarker;
+
+bool WriteMark(ID3D12GraphicsCommandList* command, uint64_t address, uint32_t mark) noexcept
+{
+    __try
+    {
+        ID3D12GraphicsCommandList2* list = nullptr;
+        if (FAILED(command->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), reinterpret_cast<void**>(&list))) || !list)
+            return false;
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER parameter{};
+        parameter.Dest = address;
+        parameter.Value = mark;
+        const D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        list->WriteBufferImmediate(1, &parameter, &mode);
+        list->Release();
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool MarkReached(uint32_t mark) noexcept
+{
+#if defined(MFG_DLSS_SR_TESTING)
+    if (!gMarker.buffer) return gTestMarkReached.load(std::memory_order_acquire);
+#endif
+    return gMarker.Reached(mark);
+}
+
+// Before the frame's DLSS call: once the GPU is done with every feature, all of them go. The wait is a frame of the GPU's
+// work at most; without an answer the size is changed as any other one, and the memory stays.
+void FinishPurge(size_t route, uintptr_t game, ReleaseFn release, const NVSDK_NGX_Parameter* parameters) noexcept
+{
+    constexpr uint64_t kGiveUpMs = 2000;
+    PurgeState purge{};
+    {
+        std::lock_guard lock(gMutex);
+        if (gPurge.handle != game || gPurge.route != route || !gPurge.mark) return;
+        // A feature under way on the mod's thread would keep the memory: the next frame looks again.
+        if (gPreparing.load(std::memory_order_acquire) && !gPurge.first && NowMs() - gPurge.sinceMs < kGiveUpMs) { gPurge.mark = 0; return; }
+        purge = gPurge;
+        gPurge = {};
+    }
+    // Another feature beside those there are costs far more than the wait: with the memory full The Witcher 3 took up to two seconds a frame.
+    const double waitMs = purge.first ? 1000.0 : 250.0, began = Milliseconds();
+    while (!MarkReached(purge.mark) && Milliseconds() - began < waitMs) Sleep(1);
+    const double waited = Milliseconds() - began;
+    const bool reached = MarkReached(purge.mark);
+    const CreateKeys keys = ReadKeys(parameters);
+    std::array<uintptr_t, 16> all{};
+    size_t count = 0;
+    {
+        std::lock_guard lock(gMutex);
+        if (reached && !gPreparing.load(std::memory_order_acquire))
+            count = gTracker.Purge(route, game, reinterpret_cast<uintptr_t>(parameters), keys, purge.shape, all);
+        if (!count) gTracker.Reshape(route, game, purge.shape);
+        Publish();
+    }
+    if (count) gPurgeRelease.store(release, std::memory_order_release);
+    for (size_t i = 0; i != count; ++i) ReleaseOurs(release, all[i], L"all of them, for their memory");
+    if (count) dlss_memory::Collect(true);   // the GPU is done with them, and the one that is made now needs the memory
+    wchar_t text[200]{};
+    swprintf_s(text, L"DLSS features released for their graphics memory: %zu, after %.1f ms of waiting for the GPU (reached=%d)",
+        count, waited, reached);
+    Log(text);
+}
+}
+
+void Purge(size_t route, const NVSDK_NGX_Handle* handle, uint32_t width, uint32_t height, int32_t quality, bool first) noexcept
+{
+    const uintptr_t game = reinterpret_cast<uintptr_t>(handle);
+    std::lock_guard lock(gMutex);
+    const uint32_t mark = first && gMarks.route == route && gMarks.handle == game ? gMarks.mark : 0;
+    if (first && !mark)
+    {
+        gPurge = {};
+        gTracker.Reshape(route, game, {width, height, quality});
+        return;
+    }
+    gPurge = {route, game, {width, height, quality}, NowMs(), mark, first};
+}
+
+bool HandedOver(const NVSDK_NGX_Handle* target) noexcept
+{
+    uintptr_t handed = reinterpret_cast<uintptr_t>(target);
+    return handed && gHanded.compare_exchange_strong(handed, 0, std::memory_order_acq_rel);
+}
+
+bool StartsOver(size_t route, const NVSDK_NGX_Handle* target) noexcept
+{
+    bool idle = false;
+    {
+        std::lock_guard lock(gMutex);
+        idle = gIdle.StartsOver(route, reinterpret_cast<uintptr_t>(target), NowMs());
+    }
+    static std::atomic<uint32_t> lines{0};
+    if (idle && lines.fetch_add(1, std::memory_order_relaxed) < 20)
+        Log(L"DLSS starts over: its feature was not in use for a while, and has an old picture");
+    return idle;
+}
+
+Restart::Restart(const NVSDK_NGX_Parameter* parameters, bool wanted) noexcept
+{
+    if (!wanted || !parameters) return;
+    const Stored type = GetValue(parameters, NVSDK_NGX_Parameter_Reset, value_);
+    if (type == Stored::eAbsent) value_ = 0;
+    else if (value_) return;   // the game says so itself
+    unsigned_ = type == Stored::eUnsigned;
+    if (SetValue(parameters, NVSDK_NGX_Parameter_Reset, 1, unsigned_ ? Stored::eUnsigned : Stored::eSigned)) parameters_ = parameters;
+}
+Restart::~Restart()
+{
+    if (parameters_) SetValue(parameters_, NVSDK_NGX_Parameter_Reset, value_, unsigned_ ? Stored::eUnsigned : Stored::eSigned);
+}
+
+const NVSDK_NGX_Handle* Unseen(size_t route, const NVSDK_NGX_Handle* handle) noexcept
+{
+    std::lock_guard lock(gMutex);
+    const uintptr_t unseen = gTracker.Unseen(route, reinterpret_cast<uintptr_t>(handle));
+    // It is in use from now on, whatever had its address before: what it learns here stays.
+    gIdle.StartsOver(route, unseen, NowMs());
+    return reinterpret_cast<const NVSDK_NGX_Handle*>(unseen);
+}
+
+void Trim(size_t route, const NVSDK_NGX_Handle* handle) noexcept
+{
+    std::lock_guard lock(gMutex);
+    gTrim = {route, reinterpret_cast<uintptr_t>(handle)};
+}
+
+void Marks(size_t route, const NVSDK_NGX_Handle* handle) noexcept
+{
+    const uintptr_t game = reinterpret_cast<uintptr_t>(handle);
+    std::lock_guard lock(gMutex);
+    if (gMarks.route != route || gMarks.handle != game) gMarks = {route, game, false, 0};
+    gMarks.wanted = true;
+}
+
+void AfterEvaluate(size_t route, const NVSDK_NGX_Handle* handle, ID3D12GraphicsCommandList* command) noexcept
+{
+    const uintptr_t game = reinterpret_cast<uintptr_t>(handle);
+    {
+        std::lock_guard lock(gMutex);
+        const bool mine = gMarks.handle == game && gMarks.route == route, marks = mine && gMarks.wanted;
+        if (mine) { gMarks.wanted = false; gMarks.mark = 0; }   // an earlier call's says nothing of this one
+        if (!game || (!marks && (gPurge.handle != game || gPurge.route != route || gPurge.mark))) return;
+    }
+    uint32_t mark = 0;
+    if (ID3D12Device* const device = CommandDevice(command))
+    {
+        if (gMarker.Open(device))
+        {
+            mark = ++gMarker.last ? gMarker.last : ++gMarker.last;   // 0 stands for none
+            if (!WriteMark(command, gMarker.buffer->GetGPUVirtualAddress(), mark)) mark = 0;
+        }
+        device->Release();
+    }
+#if defined(MFG_DLSS_SR_TESTING)
+    if (!gMarker.buffer) mark = 1;
+#endif
+    std::lock_guard lock(gMutex);
+    if (gMarks.handle == game && gMarks.route == route) gMarks.mark = mark;
+    if (gPurge.handle != game || gPurge.route != route || gPurge.mark) return;
+    if (mark) gPurge.mark = mark;
+    else
+    {
+        gTracker.Reshape(route, game, gPurge.shape);
+        gPurge = {};
+    }
+}
+
+bool NativeGone(size_t route, const NVSDK_NGX_Handle* handle) noexcept
+{
+    if (!gPurgeRelease.load(std::memory_order_acquire)) return false;   // nothing was ever given back
+    std::lock_guard lock(gMutex);
+    return gTracker.NativeGone(route, reinterpret_cast<uintptr_t>(handle));
+}
+
+bool TakePreset(size_t route, const NVSDK_NGX_Handle* handle, uint32_t& width, uint32_t& height, int32_t& quality) noexcept
+{
+    Shape shape{};
+    std::lock_guard lock(gMutex);
+    if (!gTracker.TakePreset(route, reinterpret_cast<uintptr_t>(handle), shape)) return false;
+    width = shape.width;
+    height = shape.height;
+    quality = shape.quality;
+    return true;
+}
+
+namespace
+{
+// The picked preset of the feature's own kind.
+uint32_t PickedFor(size_t route, const NVSDK_NGX_Handle* handle) noexcept
+{
+    Kind kind = Kind::eSuperResolution;
+    {
+        std::lock_guard lock(gMutex);
+        gTracker.Tracked(route, reinterpret_cast<uintptr_t>(handle), &kind);
+    }
+    return RequestedFor(kind);
+}
+}
+
+void NotAhead(size_t route, const NVSDK_NGX_Handle* handle) noexcept
+{
+    const uint32_t selection = PickedFor(route, handle);
+    std::lock_guard lock(gMutex);
+    gTracker.NotAhead(route, reinterpret_cast<uintptr_t>(handle), selection);
+}
+
+bool Preparing() noexcept { return gPreparing.load(std::memory_order_acquire); }
+
+bool PresetPending(size_t route, const NVSDK_NGX_Handle* handle) noexcept
+{
+    const uint32_t selection = PickedFor(route, handle);
+    std::lock_guard lock(gMutex);
+    return gTracker.OtherPreset(route, reinterpret_cast<uintptr_t>(handle), selection);
+}
+
+void Keep(bool room) noexcept
+{
+    if (gKeeps.exchange(room, std::memory_order_acq_rel) == room) return;
+    Log(room ? L"DLSS RR keeps the networks of other sizes for later: there is graphics memory for them"
+        : L"DLSS RR keeps no network of another size: there is no graphics memory for one that is not in use");
+}
+
+namespace
+{
+// One that another one has just taken over from.
+void RestsOrGoes(uintptr_t handle, uint64_t now) noexcept
+{
+    if (!handle) return;
+    if (dlss_memory::Known(handle)) { dlss_memory::Rests(handle); return; }
+    std::lock_guard lock(gMutex);
+    gTracker.Unfit(handle, now);
+    Publish();
+}
+}
+
 const NVSDK_NGX_Handle* Evaluate(size_t route, const CreateCall& create, ReleaseFn release,
-    const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters) noexcept
+    const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, bool ahead) noexcept
 {
     if (!handle || !Active()) return handle;
     const uintptr_t game = reinterpret_cast<uintptr_t>(handle);
@@ -615,17 +1024,37 @@ const NVSDK_NGX_Handle* Evaluate(size_t route, const CreateCall& create, Release
     bool tracked = false;
     std::array<uintptr_t, 8> due{};
     size_t dueCount = 0;
+    uintptr_t idle = 0, aside = 0;
+    const bool handsOver = dlss_memory::HandsOver();
     {
         std::lock_guard lock(gMutex);
         tracked = gTracker.Tracked(route, game, &kind);
+        gTracker.TakeTurns(handsOver, gKeeps.load(std::memory_order_acquire));
         if (tracked)
         {
             dueCount = gTracker.DueRetired(now, due, create.api == CreateApi::eD3D11);
+            aside = gTracker.LaidAside();
+            if (gTrim.handle == game && gTrim.route == route)
+            {
+                // Windows has its memory already, and the next one that is made would get its pieces.
+                // room.1: nor can it take turns when it was made without the dynamic mode, or when there is no memory for one that rests.
+                if (release && !(handsOver && gKeeps.load(std::memory_order_acquire) && dlss_memory::Known(game))) idle = gTracker.DropNative(route, game, now);
+                // memory.1: asked for once, it goes as soon as it can. With frames of a second the only try came one frame after the change, which is too soon,
+                // and 550 MB stayed for 34 s with the memory full (Cyberpunk 2077, 27 Dec 2026).
+                if (idle || !gTracker.DropsNative(route, game)) gTrim = {};
+            }
             Publish();
         }
     }
     if (!tracked) return handle;
+    if (aside) dlss_memory::Rests(aside);
     for (size_t i = 0; i != dueCount; ++i) ReleaseOurs(release, due[i], L"retired");
+    if (idle)
+    {
+        gPurgeRelease.store(release, std::memory_order_release);
+        ReleaseOurs(release, idle, L"the game's own, not in use, for its memory");
+    }
+    if (release) FinishPurge(route, game, release, parameters);
     const uint32_t selection = RequestedFor(kind);
     const bool fixed = gFixedByDriver[Index(kind)].load(std::memory_order_acquire)
         && !RuntimeOverrideAllowed(kind);
@@ -639,11 +1068,27 @@ const NVSDK_NGX_Handle* Evaluate(size_t route, const CreateCall& create, Release
     {
         std::lock_guard lock(gMutex);
         plan = gTracker.Evaluate(route, game, reinterpret_cast<uintptr_t>(parameters),
-            needKeys ? &keys : nullptr, selection, now, fixed);
+            needKeys ? &keys : nullptr, selection, now, fixed, ahead);
         Publish();
     }
+    // One that rested, the game's own for one. Without its memory the GPU must not come near it: this frame goes without DLSS.
+    if (plan.action == Action::eForward && create.api == CreateApi::eD3D12 && !dlss_memory::Ready(plan.handle)) return nullptr;
+    if (plan.from && create.api == CreateApi::eD3D12)
+    {
+        const bool handed = dlss_memory::HandOver(static_cast<ID3D12GraphicsCommandList*>(create.command), plan.from, plan.handle);
+        RestsOrGoes(plan.from, now);
+        gHanded.store(handed ? plan.handle : 0, std::memory_order_release);
+        static std::atomic<uint32_t> lines{0};
+        if (lines.fetch_add(1, std::memory_order_relaxed) < 40)
+        {
+            wchar_t text[200]{};
+            swprintf_s(text, handed ? L"DLSS RR goes on at another size with what it knows of the frames before: from handle=%p to %p"
+                : L"DLSS RR starts over at another size: handle=%p could not hand on to %p", reinterpret_cast<void*>(plan.from), reinterpret_cast<void*>(plan.handle));
+            Log(text);
+        }
+    }
     if (plan.action == Action::eForward)
-        return plan.handle ? reinterpret_cast<const NVSDK_NGX_Handle*>(plan.handle) : handle;
+        return plan.handle || NativeGone(route, handle) ? reinterpret_cast<const NVSDK_NGX_Handle*>(plan.handle) : handle;
 
     CreateRecord evidence = plan.creation;
     evidence.parameters = reinterpret_cast<uintptr_t>(parameters);
@@ -653,8 +1098,10 @@ const NVSDK_NGX_Handle* Evaluate(size_t route, const CreateCall& create, Release
     NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_NotInitialized;
     bool confirmed = false;
     const CreateCall recreate = RecreateCall(create, plan.creation);
+    const double began = Milliseconds();
     if (Callable(recreate) && release && recreate.command && parameters)
-        result = CreateWithSelection(recreate, parameters, &created, evidence, &confirmed,&plan.creation);
+        result = CreateWithSelection(recreate, parameters, &created, evidence, &confirmed,&plan.creation,game);
+    const double took = Milliseconds() - began;
     if (result == NVSDK_NGX_Result_Success && !confirmed)
     {
         ReleaseOurs(release, reinterpret_cast<uintptr_t>(created), L"cached override not confirmed");
@@ -671,14 +1118,354 @@ const NVSDK_NGX_Handle* Evaluate(size_t route, const CreateCall& create, Release
         Publish();
     }
     if (createdHandle && !adopted) ReleaseOurs(release, createdHandle, L"not adopted");
-    LogCreate(evidence, result, adopted ? L"live preset switch" : L"live preset switch failed");
-    return use ? reinterpret_cast<const NVSDK_NGX_Handle*>(use) : handle;
+    else if (adopted) RestsOrGoes(plan.handle, NowMs());   // if it is one of those that stay
+    LogCreate(evidence, result, plan.reshape ? (adopted ? L"made again for a new render size" : L"not made for the new render size")
+        : adopted ? L"live preset switch" : L"live preset switch failed", took);
+    return use || NativeGone(route, handle) ? reinterpret_cast<const NVSDK_NGX_Handle*>(use) : handle;
+}
+
+void Reshape(size_t route, const NVSDK_NGX_Handle* handle, uint32_t width, uint32_t height, int32_t quality) noexcept
+{
+    std::lock_guard lock(gMutex);
+    gTracker.Reshape(route, reinterpret_cast<uintptr_t>(handle), {width, height, quality});
+}
+
+void Shared(size_t route, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters) noexcept
+{
+    std::lock_guard lock(gMutex);
+    gTracker.Shared(route, reinterpret_cast<uintptr_t>(handle), reinterpret_cast<uintptr_t>(parameters));
+}
+
+bool Tracked(size_t route, const NVSDK_NGX_Handle* handle) noexcept
+{
+    if (!handle || !gTracked.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(gMutex);
+    return gTracker.Tracked(route, reinterpret_cast<uintptr_t>(handle));
+}
+
+GameCall::GameCall(bool dlss) noexcept : counted_(dlss || tGameCalls != 0)
+{
+    if (counted_ && tGameCalls++ == 0) gNgx.lock_shared();
+}
+GameCall::~GameCall()
+{
+    if (counted_ && --tGameCalls == 0) gNgx.unlock_shared();
+}
+
+namespace
+{
+template <class T> void Drop(T*& object) noexcept
+{
+    if (object) object->Release();
+    object = nullptr;
+}
+
+// A command list of the mod's own on the game's device. The commands of a Create (the network's data) run on it, and are
+// finished before any frame uses the feature.
+struct Recorder
+{
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12CommandAllocator* allocator = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+    uint64_t runs = 0;
+
+    Recorder() = default;
+    Recorder(const Recorder&) = delete;
+    Recorder& operator=(const Recorder&) = delete;
+    ~Recorder()
+    {
+        Drop(list);
+        Drop(allocator);
+        Drop(fence);
+        Drop(queue);
+        Drop(device);
+        if (event) CloseHandle(event);
+    }
+    bool Open(ID3D12Device* wanted, bool ahead) noexcept
+    {
+        device = wanted;
+        device->AddRef();
+        // A Create goes ahead of the game's own work: a tenth of a millisecond that a frame would otherwise hold up for its length.
+        D3D12_COMMAND_QUEUE_DESC desc{};
+        desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        desc.Priority = ahead ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        return event && SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)))
+            && SUCCEEDED(device->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(&allocator)))
+            && SUCCEEDED(device->CreateCommandList(0, desc.Type, allocator, nullptr, IID_PPV_ARGS(&list)))
+            && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    }
+    // False: not known to be finished. The feature must not be used, and neither it nor this may be released.
+    bool Run() noexcept
+    {
+        if (FAILED(list->Close())) return false;
+        ID3D12CommandList* const lists[]{list};
+        queue->ExecuteCommandLists(1, lists);
+        ++runs;
+        if (FAILED(queue->Signal(fence, runs)) || FAILED(fence->SetEventOnCompletion(runs, event))) return false;
+        return WaitForSingleObject(event, 10000) == WAIT_OBJECT_0 && fence->GetCompletedValue() == runs
+            && SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator, nullptr));
+    }
+};
+
+struct PrepareJob
+{
+    uintptr_t again = 0;      // router.2: the feature that gets this size in place of a Create
+    uint64_t againMs = 0;
+    size_t route = 0;
+    PrepareCall call{};
+    uintptr_t handle = 0;
+    uint32_t width = 0, height = 0;
+    int32_t quality = -1;
+    PreparedFn done = nullptr;
+    CreateRecord record{};
+    uint64_t number = 0;
+    ID3D12Device* device = nullptr;
+};
+
+// The mod's own parameter object, kept for the next Create: only the mod's thread uses it, one Create at a time.
+NVSDK_NGX_Parameter* gOwnParameters = nullptr;
+
+bool WriteCreate(const PrepareJob& job) noexcept
+{
+    if (!gOwnParameters && (NVSDK_NGX_FAILED(job.call.allocate(&gOwnParameters)) || !gOwnParameters)) return false;
+    const auto values = CreateValues(job.record.keys);
+    bool written = true;
+    for (size_t i = 0; i != kCreateNames.size(); ++i)
+        if (job.record.keys.present & (1u << i))
+            written = SetValue(gOwnParameters, kCreateNames[i], values[i],
+                job.record.keys.signedValues & (1u << i) ? Stored::eSigned : Stored::eUnsigned) && written;
+    // DLSS gives its memory back with the last feature.
+    return SetValue(gOwnParameters, NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1, Stored::eSigned) && written;
+}
+
+void RunPrepare(PrepareJob& job) noexcept
+{
+    const double began = Milliseconds();
+    double took = 0.0;
+    NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_NotInitialized;
+    uintptr_t created = 0;
+    // Kept for the next one: opening it took as long as many a Create.
+    static Recorder *recorder = nullptr, *calm = nullptr;   // calm: for evaluations, some milliseconds of the GPU, which wait for the game's
+    const auto openOne = [&](Recorder*& one, bool ahead) noexcept
+    {
+        if (one && one->device != job.device)
+        {
+            delete one;
+            one = nullptr;
+        }
+        if (one || !job.device) return;
+        one = new (std::nothrow) Recorder;
+        if (one && !one->Open(job.device, ahead))
+        {
+            delete one;
+            one = nullptr;
+        }
+    };
+    openOne(recorder, true);
+    const bool open = recorder != nullptr;
+    const double opened = Milliseconds();
+    double entered = opened;
+#if defined(MFG_DLSS_SR_TESTING)
+    const bool record = open || !job.device;   // the fake runtime needs no device
+#else
+    const bool record = open;
+#endif
+    ++tGameCalls;   // what NVIDIA's Create calls in here is inside this lock already
+    bool lost = false;
+    // Not before the GPU is done with it, some frames after the last one that was shown.
+    while (job.again && NowMs() < job.againMs) Sleep(5);
+    // router.2: those that are not used stay until there is one that is: NVIDIA's runtime would give it their pieces.
+    std::array<uintptr_t, 5> others{};
+    size_t otherCount = 0;
+    const auto makeOne = [&]() noexcept
+    {
+        uintptr_t made = 0;
+        while (record)
+        {
+            std::unique_lock alone(gNgx);
+            entered = Milliseconds();
+            if (WriteCreate(job))
+            {
+                CreateCall call{};
+                call.d3d12 = job.call.create;
+                call.command = open ? recorder->list : job.call.command;
+                NVSDK_NGX_Handle* handle = nullptr;
+                bool confirmed = false;
+                const double start = Milliseconds();
+                result = CreateWithSelection(call, gOwnParameters, &handle, job.record, &confirmed, &job.record, job.handle);
+                took = Milliseconds() - start;
+                made = CreatedHandle(result, &handle);
+                if (made && !confirmed)
+                {
+                    ReleaseOurs(job.call.release, made, L"cached override not confirmed");
+                    made = 0;
+                    result = NVSDK_NGX_Result_FAIL_NotInitialized;
+                }
+            }
+            // One that got pieces of a feature released before: another one that is made beside it has to ask for its own.
+            if (!made || !job.call.evaluate || otherCount >= 3 || !dlss_memory::GotOthers(made)) break;
+            others[otherCount++] = made;
+            made = 0;
+        }
+        return made;
+    };
+    // It is to take over from the one there is: it needs some evaluations at its size first, of nothing. The game's own calls come in between.
+    const auto warmUp = [&](uintptr_t network) noexcept
+    {
+        bool warm = network && job.call.evaluate && gOwnParameters && dlss_memory::Known(network);
+        if (warm) openOne(calm, false);
+        warm = warm && calm;
+        for (uint32_t n = 0; warm && n != dlss_memory::kWarmUps; ++n)
+        {
+            {
+                std::unique_lock alone(gNgx);
+                warm = dlss_memory::WarmUp(calm->list, job.call.evaluate, network, gOwnParameters, job.width, job.height, job.record.keys.outWidth,
+                    job.record.keys.outHeight, n);
+            }
+            if (calm->Run()) continue;
+            calm = nullptr;   // the GPU may still have it, and the feature: neither is released
+            lost = true;
+            return false;
+        }
+        return warm;
+    };
+    if (job.again)
+    {
+        if (record && dlss_memory::Wake(job.again) && warmUp(job.again)) created = job.again;
+        else
+        {
+            // It does not take this size, or its memory did not come back: another one is made, here and not in the game's frame.
+            if (!lost) others[otherCount++] = job.again;
+            job.again = 0;
+        }
+    }
+    if (!created && !lost) created = makeOne();
+    // first.1: it cannot take over, and neither would the next ones.
+    if (created && !job.again && job.call.evaluate && job.record.kind == Kind::eRayReconstruction && !dlss_memory::Known(created)) dlss_memory::GiveUp();
+    const double recorded = Milliseconds();
+    if (open && !recorder->Run())
+    {
+        Log(L"DLSS made ahead: its commands did not finish, not used");
+        created = 0;
+        recorder = nullptr;   // the GPU may still have it
+        lost = true;
+    }
+    if (created && !job.again) warmUp(created);   // without them it starts over
+    if (lost) created = 0;
+    else if (otherCount)
+    {
+        std::unique_lock alone(gNgx);
+        for (size_t i = 0; i != otherCount; ++i) ReleaseOurs(job.call.release, others[i], L"another one was made in its place");
+    }
+    if (created) result = NVSDK_NGX_Result_Success;
+    const double ran = Milliseconds();
+    bool kept = false;
+    {
+        std::lock_guard lock(gMutex);
+        kept = gTracker.Prepared(job.route, job.handle, job.number, job.record, created, NowMs());
+        Publish();
+    }
+    if (created && !kept)
+    {
+        std::unique_lock alone(gNgx);
+        ReleaseOurs(job.call.release, created, L"made ahead, not wanted any more");
+    }
+    --tGameCalls;
+    job.record.handle = created;
+    LogCreate(job.record, result, kept ? job.again ? L"got the next size on the mod's thread" : L"made ahead on the mod's thread" : L"not made ahead", took);
+    if (kept)
+    {
+        wchar_t text[200]{};
+        swprintf_s(text, L"DLSS made ahead: ready %.1f ms after the frame that asked for it (queue %.1f, DLSS free %.1f, made "
+            L"%.1f, GPU %.1f)", ran - began, opened - began, entered - opened, recorded - entered, ran - recorded);
+        Log(text);
+    }
+    gPreparing.store(false, std::memory_order_release);
+    if (job.done)
+        job.done(job.route, reinterpret_cast<const NVSDK_NGX_Handle*>(job.handle), job.width, job.height, job.quality, kept);
+}
+
+DWORD WINAPI PrepareThread(void* argument)
+{
+    auto* const job = static_cast<PrepareJob*>(argument);
+    RunPrepare(*job);
+    Drop(job->device);
+    delete job;
+    return 0;
+}
+}
+
+bool Prepare(size_t route, const PrepareCall& call, const NVSDK_NGX_Handle* handle, uint32_t width, uint32_t height,
+    int32_t quality, const NVSDK_NGX_Parameter* parameters, PreparedFn done) noexcept
+{
+    if (!call.create || !call.release || !call.allocate || !call.command || !handle || !parameters || !width || !height
+        || gReplayDenied.load(std::memory_order_acquire) || gPreparing.exchange(true, std::memory_order_acq_rel)) return false;
+    auto* const job = new (std::nothrow) PrepareJob{};
+    const auto fail = [&]() noexcept
+    {
+        if (job) Drop(job->device);
+        delete job;
+        gPreparing.store(false, std::memory_order_release);
+        return false;
+    };
+    if (!job) return fail();
+    job->route = route;
+    job->call = call;
+    job->handle = reinterpret_cast<uintptr_t>(handle);
+    job->width = width;
+    job->height = height;
+    job->quality = quality;
+    job->done = done;
+    job->device = CommandDevice(call.command);
+#if !defined(MFG_DLSS_SR_TESTING)
+    if (!job->device) return fail();
+#endif
+    Kind kind = Kind::eSuperResolution;
+    {
+        std::lock_guard lock(gMutex);
+        if (!gTracker.Tracked(route, job->handle, &kind)) return fail();
+    }
+    const uint32_t selection = RequestedFor(kind);
+    const bool fixed = gFixedByDriver[Index(kind)].load(std::memory_order_acquire) && !RuntimeOverrideAllowed(kind);
+    {
+        const bool handsOver = dlss_memory::HandsOver();
+        std::lock_guard lock(gMutex);
+        gTracker.TakeTurns(handsOver, gKeeps.load(std::memory_order_acquire));
+        const bool named = gTracker.Preparing(route, job->handle, {width, height, quality}, selection, fixed, NowMs(),
+            job->record, job->number, call.evaluate ? &job->again : nullptr, &job->againMs);
+        Publish();
+        if (!named) return fail();
+    }
+    const HANDLE thread = CreateThread(nullptr, 0, &PrepareThread, job, 0, nullptr);
+    if (!thread)
+    {
+        {
+            std::lock_guard lock(gMutex);
+            gTracker.Prepared(route, job->handle, job->number, job->record, 0, NowMs());
+        }
+        if (job->again) ReleaseOurs(call.release, job->again, L"nothing could get it the next size");
+        return fail();
+    }
+    CloseHandle(thread);
+    return true;
+}
+
+bool KeysOf(size_t route, const NVSDK_NGX_Handle* handle, CreateKeys& keys) noexcept
+{
+    if (!handle || !Active()) return false;
+    std::lock_guard lock(gMutex);
+    return gTracker.KeysOf(route, reinterpret_cast<uintptr_t>(handle), keys);
 }
 
 void BeforeRelease(size_t route, ReleaseFn release, NVSDK_NGX_Handle* handle) noexcept
 {
     if (!handle || !gTracked.load(std::memory_order_acquire)) return;
-    std::array<uintptr_t, 9> ours{};
+    NoteTaken(reinterpret_cast<uintptr_t>(handle), 0);
+    std::array<uintptr_t, 16> ours{};
     size_t count = 0;
     {
         std::lock_guard lock(gMutex);
@@ -692,6 +1479,7 @@ void AfterRelease(size_t route, NVSDK_NGX_Handle* handle, NVSDK_NGX_Result resul
 {
     if (!handle || !gTracked.load(std::memory_order_acquire)) return;
     std::lock_guard lock(gMutex);
+    if (result == NVSDK_NGX_Result_Success && !gTracker.NativeGone(route, reinterpret_cast<uintptr_t>(handle))) dlss_memory::Released(reinterpret_cast<uintptr_t>(handle));
     gTracker.Released(route, reinterpret_cast<uintptr_t>(handle), result == NVSDK_NGX_Result_Success);
     Publish();
 }
@@ -792,6 +1580,8 @@ Snapshot Read() noexcept
             view.suppressedReads = state.suppressedReads;
         }
     }
+    snapshot.presetInUse = TakenBy(snapshot.primary.handle);
+    snapshot.rrPresetInUse = TakenBy(snapshot.rrPrimary.handle);
     snapshot.detected = snapshot.counters.srCreates != 0;
     snapshot.rrDetected = snapshot.counters.rrCreates != 0;
     snapshot.drsNotProvider = gDrsNotProvider.load(std::memory_order_relaxed);
@@ -808,6 +1598,14 @@ void SetProviderCheck(ProviderCheck check) noexcept { gProviderCheck.store(check
 void Reset() noexcept
 {
     gReplayDenied.store(false,std::memory_order_release);
+    gOwnParameters = nullptr;
+    gPurge = {};
+    gMarks = {};
+    gTrim = {};
+    gKeeps.store(true);
+    gIdle = {};
+    gPurgeRelease.store(nullptr);
+    gTestMarkReached.store(true);
     gDrsHookReady.store(false,std::memory_order_release);
     {
         std::lock_guard lock(gMutex);

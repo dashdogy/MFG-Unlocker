@@ -2,6 +2,8 @@
 // game's, it links no D3D12 creation (a D3D12-linked executable is a D3D12 game to the menu). run.py lists the modes.
 // earlyparent.1: D3D11LinkedPresentHarness is this source with D3D11CreateDevice linked (MFG_HARNESS_LINKS_D3D11).
 #include "common.h"
+#include "engine_hidden_fixture.h"
+#include "unaligned_import_fixture.h"
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <array>
@@ -554,11 +556,17 @@ bool FactoryProxy(IUnknown* factory)
 // is gone; a Present without UI is the control for the state check. It also runs a legacy blt-model sRGB chain.
 // d3d11-mt-menu adds the game's ID3D11Multithread protection; d3d11-adapter-menu takes the factory from the device's
 // adapter (GetParent); d3d11-chain-menu uses D3D11CreateDeviceAndSwapChain, its parent factory and a call without a
-// device. d3d11-engine-menu and d3d11-engine-adapter-menu take the first two from an engine DLL's own lookups.
+// device. d3d11-engine-menu and d3d11-engine-adapter-menu take the first two from an engine DLL's own lookups, and
+// d3d11-hidden-engine-menu the first from the hidden import table of a protected one (Far Cry 5, `engineDll`).
+// d3d11-linked-engine-menu takes the second from an engine DLL that links D3D11CreateDevice (Titanfall 2).
 // d3d11-early-parent-menu takes the factory from the enumerated adapter before there is a device (God of War). Every
 // proxy retires with the application's references; D3D11 debug-layer errors fail.
-int RunD3D11Menu(const wchar_t* dll, D3D11Route route, bool multithread)
+// d3d11-unaligned-menu (`packed`) is the adapter route with the executable's d3d11.dll and dxgi.dll import tables where a
+// packer keeps them (GitHub 269): only a relay on D3D11CreateDevice itself sees the device being made.
+int RunD3D11Menu(const wchar_t* dll, D3D11Route route, bool multithread, bool packed = false,
+    const wchar_t* engineDll = L"EngineLookupFixture.dll")
 {
+    if (packed && !Check(unaligned_fixture::RelocatePacked(), "packed import tables prepared")) return 1;
     const char* const mode = multithread ? "d3d11-mt-menu" : route == D3D11Route::eFactory ? "d3d11-menu"
         : route == D3D11Route::eAdapter ? "d3d11-adapter-menu" : route == D3D11Route::eChain ? "d3d11-chain-menu"
         : route == D3D11Route::eEngine ? "d3d11-engine-menu" : route == D3D11Route::eEarly ? "d3d11-early-parent-menu"
@@ -575,11 +583,13 @@ int RunD3D11Menu(const wchar_t* dll, D3D11Route route, bool multithread)
     window.Show();
     HMODULE module = LoadCandidate(dll);
     if (!Check(module != nullptr, "candidate loads")) return 1;
+    // The executable's own lookup is the first boundary outside the loader: it returns with the deferred imports armed.
+    if (packed && !Check(Status(module).factoryWrappersCreated == 0, "arming the packed imports creates nothing")) return 1;
     using ParentFactory = HRESULT (WINAPI*)(IUnknown*, REFIID, void**);
     ParentFactory engineParent = nullptr;
     if (route == D3D11Route::eEngine || route == D3D11Route::eEngineAdapter)
     {
-        const HMODULE engine = LoadLibraryW(L"EngineLookupFixture.dll");
+        const HMODULE engine = LoadLibraryW(engineDll);
         const auto start = engine ? reinterpret_cast<int (WINAPI*)()>(GetProcAddress(engine, "EngineStart")) : nullptr;
         if (!Check(start && start() == 251, "the executable loads and starts its engine DLL")) return 1;
         D3D11Game::engineEntry = reinterpret_cast<FARPROC (WINAPI*)(unsigned)>(GetProcAddress(engine, "EngineEntry"));
@@ -712,6 +722,7 @@ int RunD3D11Menu(const wchar_t* dll, D3D11Route route, bool multithread)
                     && FactoryProxy(factory.Get()) && Status(module).factoryWrappersCreated == factories + 1,
                     "the factory the device's adapter gives the game is the menu's proxy")) return 1;
             Check(Status(module).overlayInstallState == kStateActive, "the adapter's factory activated the menu");
+            if (packed) Check(unaligned_fixture::Unchanged(), "the packed import tables are as they were");
         }
         if (!game.debugLayer) std::printf("NOTE D3D11 debug layer unavailable on this machine; validation reduced\n");
         ComPtr<ID3D11Multithread> lock;
@@ -970,9 +981,15 @@ int wmain(int argc, wchar_t** argv)
     if (mode == L"d3d11-menu") return RunD3D11Menu(dll, D3D11Route::eFactory, false);
     if (mode == L"d3d11-mt-menu") return RunD3D11Menu(dll, D3D11Route::eFactory, true);
     if (mode == L"d3d11-adapter-menu") return RunD3D11Menu(dll, D3D11Route::eAdapter, false);
+    if (mode == L"d3d11-unaligned-menu") return RunD3D11Menu(dll, D3D11Route::eAdapter, false, true);
     if (mode == L"d3d11-chain-menu") return RunD3D11Menu(dll, D3D11Route::eChain, false);
     if (mode == L"d3d11-engine-menu") return RunD3D11Menu(dll, D3D11Route::eEngine, false);
+    if (mode == L"d3d11-hidden-engine-menu")
+        return ProtectEngine(L"EngineHiddenFixture.dll", L"ProtectedEngine.dll", Protection::eFilled)
+            ? RunD3D11Menu(dll, D3D11Route::eEngine, false, false, L"ProtectedEngine.dll") : 1;
     if (mode == L"d3d11-engine-adapter-menu") return RunD3D11Menu(dll, D3D11Route::eEngineAdapter, false);
+    if (mode == L"d3d11-linked-engine-menu")
+        return RunD3D11Menu(dll, D3D11Route::eEngineAdapter, false, false, L"EngineLinkedFixture.dll");
     if (mode == L"d3d11-early-parent-menu") return RunD3D11Menu(dll, D3D11Route::eEarly, false);
     if (mode == L"d3d11-after-d3d12") return RunD3D11AfterD3D12(dll);
     if (mode == L"d3d11-with-d3d12-menu") return RunD3D11WithD3D12(dll);

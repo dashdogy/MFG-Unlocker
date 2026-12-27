@@ -1,5 +1,5 @@
 #pragma once
-// What the Vulkan observer reads of Vulkan 1.3 and VK_EXT_multi_draw. The menu and the scene feed are built with the pinned
+// What the Vulkan observer and the camera's reader (vulkan_camera.h) read of Vulkan 1.3, 1.4 and VK_EXT_multi_draw. The menu and the scene feed are built with the pinned
 // Vulkan SDK 1.2.176.1, whose headers end before them, while a game (DXVK 2 among them) draws with both. The values and
 // layouts are vulkan_core.h's of SDK 1.4.363.0; a header that has them is left to say so itself.
 #ifndef VK_NO_PROTOTYPES
@@ -61,4 +61,73 @@ typedef void (VKAPI_PTR* PFN_vkCmdDrawMultiEXT)(VkCommandBuffer commandBuffer, u
     uint32_t instanceCount, uint32_t firstInstance, uint32_t stride);
 typedef void (VKAPI_PTR* PFN_vkCmdDrawMultiIndexedEXT)(VkCommandBuffer commandBuffer, uint32_t drawCount, const VkMultiDrawIndexedInfoEXT* pIndexInfo,
     uint32_t instanceCount, uint32_t firstInstance, uint32_t stride, const int32_t* pVertexOffset);
+#endif
+
+#ifndef VK_VERSION_1_4
+struct VkMemoryMapInfo
+{
+    VkStructureType sType;
+    const void* pNext;
+    VkMemoryMapFlags flags;
+    VkDeviceMemory memory;
+    VkDeviceSize offset;
+    VkDeviceSize size;
+};
+struct VkMemoryUnmapInfo
+{
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    VkDeviceMemory memory;
+};
+struct VkBindDescriptorSetsInfo
+{
+    VkStructureType sType;
+    const void* pNext;
+    VkShaderStageFlags stageFlags;
+    VkPipelineLayout layout;
+    uint32_t firstSet;
+    uint32_t descriptorSetCount;
+    const VkDescriptorSet* pDescriptorSets;
+    uint32_t dynamicOffsetCount;
+    const uint32_t* pDynamicOffsets;
+};
+struct VkPushConstantsInfo
+{
+    VkStructureType sType;
+    const void* pNext;
+    VkPipelineLayout layout;
+    VkShaderStageFlags stageFlags;
+    uint32_t offset;
+    uint32_t size;
+    const void* pValues;
+};
+struct VkPushDescriptorSetInfo
+{
+    VkStructureType sType;
+    const void* pNext;
+    VkShaderStageFlags stageFlags;
+    VkPipelineLayout layout;
+    uint32_t set;
+    uint32_t descriptorWriteCount;
+    const VkWriteDescriptorSet* pDescriptorWrites;
+};
+struct VkPushDescriptorSetWithTemplateInfo
+{
+    VkStructureType sType;
+    const void* pNext;
+    VkDescriptorUpdateTemplate descriptorUpdateTemplate;
+    VkPipelineLayout layout;
+    uint32_t set;
+    const void* pData;
+};
+static_assert(sizeof(VkMemoryMapInfo) == 48 && sizeof(VkMemoryUnmapInfo) == 32 && sizeof(VkBindDescriptorSetsInfo) == 64 && sizeof(VkPushConstantsInfo) == 48
+    && sizeof(VkPushDescriptorSetInfo) == 48 && sizeof(VkPushDescriptorSetWithTemplateInfo) == 48, "64-bit layouts of vulkan_core.h");
+typedef VkResult (VKAPI_PTR* PFN_vkMapMemory2)(VkDevice device, const VkMemoryMapInfo* pMemoryMapInfo, void** ppData);
+typedef VkResult (VKAPI_PTR* PFN_vkUnmapMemory2)(VkDevice device, const VkMemoryUnmapInfo* pMemoryUnmapInfo);
+typedef void (VKAPI_PTR* PFN_vkCmdBindDescriptorSets2)(VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo* pBindDescriptorSetsInfo);
+typedef void (VKAPI_PTR* PFN_vkCmdPushConstants2)(VkCommandBuffer commandBuffer, const VkPushConstantsInfo* pPushConstantsInfo);
+typedef void (VKAPI_PTR* PFN_vkCmdPushDescriptorSet2)(VkCommandBuffer commandBuffer, const VkPushDescriptorSetInfo* pPushDescriptorSetInfo);
+typedef void (VKAPI_PTR* PFN_vkCmdPushDescriptorSetWithTemplate2)(VkCommandBuffer commandBuffer,
+    const VkPushDescriptorSetWithTemplateInfo* pPushDescriptorSetWithTemplateInfo);
 #endif

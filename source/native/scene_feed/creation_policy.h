@@ -58,6 +58,41 @@ inline uint32_t FindRatioCode(const uint8_t* code, size_t size, RatioCode& out) 
     return found;
 }
 
+// skyrim.2: Skyrim Special Edition (1.7.104) has no override. The two ratios stand in the engine's state, its console writes
+// them there, and its automatic mode moves them only while they are not held. How the engine starts a frame:
+//     cmp dword [rcx+lock],0; mov rdx,rcx; jne ..; cmp byte [rcx+held],0; movss xmm3,[rcx+width]; movss xmm0,[rcx+height];
+//     movss [rcx+width+8],xmm3; movss [rcx+height+8],xmm0; jne ..
+// The last two keep the ratios of the frame before. While `lock` is above 0 (its menus) everything is drawn at full size.
+// Below that size its anti-aliasing leaves the smaller picture in the corner of a target of the screen's size, and a draw
+// of the engine's stretches that over the screen.
+struct FrameStartCode
+{
+    size_t at = 0;                                // the function's first byte in the code handed in
+    uint32_t lock = 0, held = 0, width = 0;       // offsets in the engine's state; the height is right behind the width
+};
+// How many places have it; `out` is the first. Anything but one is no answer.
+inline uint32_t FindFrameStart(const uint8_t* code, size_t size, FrameStartCode& out) noexcept
+{
+    static constexpr uint8_t kCopyState[] = {0x48, 0x8B, 0xD1, 0x0F, 0x85}, kLoadWidth[] = {0xF3, 0x0F, 0x10, 0x99},
+        kLoadHeight[] = {0xF3, 0x0F, 0x10, 0x81}, kKeepWidth[] = {0xF3, 0x0F, 0x11, 0x99}, kKeepHeight[] = {0xF3, 0x0F, 0x11, 0x81};
+    constexpr size_t kLength = 57;
+    uint32_t found = 0;
+    if (!code || size < kLength) return 0;
+    for (size_t at = 0; at + kLength <= size; ++at) {
+        const uint8_t* const p = code + at;
+        if (p[0] != 0x83 || p[1] != 0xB9 || p[6] || std::memcmp(p + 7, kCopyState, sizeof(kCopyState)) || p[16] != 0x80 || p[17] != 0xB9
+            || p[22] || std::memcmp(p + 23, kLoadWidth, sizeof(kLoadWidth)) || std::memcmp(p + 31, kLoadHeight, sizeof(kLoadHeight))
+            || std::memcmp(p + 39, kKeepWidth, sizeof(kKeepWidth)) || std::memcmp(p + 47, kKeepHeight, sizeof(kKeepHeight))
+            || p[55] != 0x0F || p[56] != 0x85) continue;
+        const int32_t lock = Word(p + 2), held = Word(p + 18), width = Word(p + 27);
+        // Fields of one object, close together, the ratios of the frame before right behind this one's.
+        if (width <= 0 || Word(p + 35) != width + 4 || Word(p + 43) != width + 8 || Word(p + 51) != width + 12
+            || lock < width + 16 || lock > width + 0x40 || held < width + 16 || held > width + 0x40) continue;
+        if (++found == 1) out = FrameStartCode{at, uint32_t(lock), uint32_t(held), uint32_t(width)};
+    }
+    return found;
+}
+
 // The calls (E8) of the code at `target`: how many, and where the first one is.
 inline uint32_t FindCalls(const uint8_t* code, size_t size, size_t target, size_t& first) noexcept
 {
@@ -78,6 +113,43 @@ inline bool ObjectOfCall(const uint8_t* code, size_t call, int64_t& object) noex
         return true;
     }
     return false;
+}
+
+// skyrim.3: Skyrim Special Edition draws its depth of field and four more effects after its anti-aliasing, while a byte of its
+// image space manager says so (its console: "Postpone blurry effect is now ON"). They read the depth and the smaller picture in
+// their corners, and the draw that stretches the picture over the screen reads theirs. Without it they come before the
+// anti-aliasing, whose picture is the last one then: on the screen at the full size, and what is stretched below it.
+//     cmp [rbx+flag],r12b; je ..; lea eax,[rdi-3]; cmp eax,4; ja ..; mov sil,1
+// is where the engine asks, and "mov rcx,[rip+..]; mov r9b,1" before that last draw names the manager.
+struct BlurOrderCode
+{
+    size_t at = 0;            // where it asks, in the code handed in
+    uint32_t flag = 0;        // the byte's offset in the manager
+    int64_t manager = 0;      // the pointer to it, as an offset from the code's start
+};
+// How many places have it; `out` is the first. Anything but one is no answer.
+inline uint32_t FindBlurOrder(const uint8_t* code, size_t size, BlurOrderCode& out) noexcept
+{
+    static constexpr uint8_t kAsks[] = {0x44, 0x38, 0xA3}, kLater[] = {0x8D, 0x47, 0xFD, 0x83, 0xF8, 0x04, 0x77, 0x05, 0x40, 0xB6, 0x01},
+        kNames[] = {0x48, 0x8B, 0x0D}, kWhole[] = {0x41, 0xB1, 0x01};
+    constexpr size_t kLength = 20, kReach = 0x400;
+    uint32_t found = 0;
+    for (size_t at = 0; code && at + kLength <= size; ++at) {
+        const uint8_t* const p = code + at;
+        if (p[0] != kAsks[0] || std::memcmp(p, kAsks, sizeof(kAsks)) || p[7] != 0x74 || std::memcmp(p + 9, kLater, sizeof(kLater))) continue;
+        const int32_t flag = Word(p + 3);
+        if (flag < 8 || flag > 0x1000) continue;
+        uint32_t names = 0;
+        int64_t manager = 0;
+        for (size_t next = at + kLength; next + 10 <= size && next < at + kReach; ++next) {
+            const uint8_t* const q = code + next;
+            if (std::memcmp(q, kNames, sizeof(kNames)) || std::memcmp(q + 7, kWhole, sizeof(kWhole))) continue;
+            if (++names == 1) manager = int64_t(next) + 7 + Word(q + 3);
+        }
+        if (names != 1) continue;
+        if (++found == 1) out = BlurOrderCode{at, uint32_t(flag), manager};
+    }
+    return found;
 }
 
 // The engine's ratios as they stand: what a found object has to hold before anything is written to it.
@@ -151,10 +223,12 @@ inline uint32_t OffsetIndex(float x, float y, uint32_t width, uint32_t height) n
 
 // Looks for the pair in a block of floats over several looks, each at another frame. A place counts while every look
 // finds a frame of the cycle there (or 0, 0: the engine's anti-aliasing is off for a menu); the one that showed three
-// different frames in four looks or more is it, when it is the only one.
+// different frames in four looks or more is it, when it is the only one. Skyrim keeps a copy right behind it, which stays
+// as it was while the anti-aliasing is off: of places that close together the first is it.
 struct OffsetHunt
 {
     static constexpr uint32_t kPlaces = 256, kLooks = 4, kDifferent = 3, kMost = 400;
+    static constexpr size_t kCopy = 4;   // floats from the pair to its copy, at most
     size_t place[kPlaces]{};
     uint32_t seen[kPlaces]{}, hits[kPlaces]{};   // `seen`: a bit per frame of the cycle
     uint32_t count = 0, looks = 0;
@@ -193,11 +267,112 @@ struct OffsetHunt
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t different = 0;
             for (uint32_t bits = seen[i]; bits; bits &= bits - 1) ++different;
-            if (hits[i] >= kLooks && different >= kDifferent && ++good == 1) found = place[i];
+            if (hits[i] < kLooks || different < kDifferent) continue;
+            if (good && place[i] - found <= kCopy) continue;
+            if (++good == 1) found = place[i];
         }
+        // The copy alone so far: the pair it was made from has the same frames, but for those it was off in.
+        for (uint32_t i = 0; good == 1 && i < count; ++i)
+            if (place[i] < found && found - place[i] <= kCopy) found = place[i];
         if (good == 1) return true;
         if (looks >= kMost) Restart();
         return false;
     }
+};
+
+// ---- where the scene's eye is (creationplace.1) ----
+// The engine draws its scene around the camera: the product its vertex shaders multiply by turns and does not move, and the
+// eye's place is taken off every object's own matrix before. It is in the same constants of a frame, and so is the place of
+// the frame before. Read out of the games' own shaders (26 Dec 2026), which keep no names:
+//   Skyrim Special Edition 1.7.104, "Skyrim - Shaders.bsa", 720 bytes: the position on the screen is the product of registers
+//   8 to 11; motion vectors are made of 12 to 15 now and 16 to 19 before, the same without the jitter; 467 shaders take
+//   register 40 off a place of now, and 180 take 41 off one of the frame before.
+//   Fallout 4 1.11.240, "Fallout4 - Shaders.ba2", 752 bytes: 8 to 11 as well, but 31 to 34 now and 37 to 40 before; register
+//   35 comes off a place of now and 36 off one of the frame before.
+struct PlaceLayout
+{
+    uint32_t floats;                      // the whole block's
+    uint32_t product, plain;              // the frame's product, and the same without the jitter, each a row after a row
+    uint32_t place, before;               // the eye's place now, and in the frame before
+};
+inline constexpr PlaceLayout kPlaceLayouts[] = {{180, 32, 48, 160, 164}, {188, 32, 124, 140, 144}};
+// 64 of the engine's units are a yard (Bethesda's own measure): neither metres nor centimetres, which is all the near
+// plane tells apart. The camera handed on is one in metres.
+inline constexpr double kUnitsPerMetre = 64.0 / 0.9144;
+struct Eye { float now[3]{}, before[3]{}; };
+
+// `camera`, found in this block and only turning, as one that says where it is. The motion between two such cameras is that
+// of the picture whatever the unit is, as it comes off both. False, and `camera` as it was: another block, another camera of
+// it, one whose twin without the jitter is not beside it, or places that are no numbers.
+inline bool PlaceCamera(const float* values, uint32_t floats, uint32_t width, uint32_t height, live_policy::SceneCamera& camera,
+    Eye& eye) noexcept
+{
+    const PlaceLayout* layout = nullptr;
+    for (const PlaceLayout& known : kPlaceLayouts) if (known.floats == floats) layout = &known;
+    if (!values || !layout || !camera.found || !camera.turnOnly || camera.columns || camera.offset != layout->product
+        || camera.form != live_policy::CameraForm::eProduct) return false;
+    const live_policy::SceneCamera plain = live_policy::SceneCameraAt(values, floats, layout->plain, false, width, height);
+    float turn[3]{};
+    if (!plain.found || !plain.turnOnly || !live_policy::CameraTurn(plain, camera, turn)
+        || !(std::fabs(turn[0]) + std::fabs(turn[1]) + std::fabs(turn[2]) < 1e-4f)
+        || !(std::fabs(plain.focalX - camera.focalX) <= 1e-4 * camera.focalX)
+        || !(std::fabs(plain.focalY - camera.focalY) <= 1e-4 * camera.focalY)) return false;
+    Eye read;
+    std::memcpy(read.now, values + layout->place, sizeof(read.now));
+    std::memcpy(read.before, values + layout->before, sizeof(read.before));
+    for (int k = 0; k < 3; ++k)
+        if (!(std::fabs(read.now[k]) < 1e7f) || !(std::fabs(read.before[k]) < 1e7f)) return false;
+    for (int row = 0; row < 4; ++row)
+    {
+        double* const m = camera.viewProjection + row * 4;
+        for (int k = 0; k < 3; ++k) m[3] -= m[k] * double(read.now[k]);
+        m[3] /= kUnitsPerMetre;
+    }
+    camera.turnOnly = false;
+    eye = read;
+    return true;
+}
+
+// Whether the places are what they are taken for: the one a frame gives for the frame before is the one that was read in it,
+// to the bit. A frame where it is not has another view's block or another meaning, and its place does not count. When that
+// goes on, none counts any more, and the camera is one that only turns, as before.
+class PlaceCheck
+{
+public:
+    static constexpr uint32_t kWrong = 30, kRight = 8;
+    // A block with a place, read in `frame`; any number a frame. True: its place counts.
+    bool Counts(uint64_t frame, const Eye& eye) noexcept
+    {
+        if (frame != judged_) Settle(frame);
+        const bool follows = picked_ && picked_ + 1 == frame;
+        const bool same = !follows || !std::memcmp(eye.before, last_, sizeof(last_));
+        asked_ = asked_ || follows;
+        matched_ = matched_ || (follows && same);
+        return same && !off_;
+    }
+    // The place of the frame's camera, once that is chosen.
+    void Picked(uint64_t frame, const Eye& eye) noexcept
+    {
+        picked_ = frame;
+        std::memcpy(last_, eye.now, sizeof(last_));
+    }
+    bool Off() const noexcept { return off_; }
+
+private:
+    void Settle(uint64_t frame) noexcept
+    {
+        if (asked_ && matched_) {
+            if (++right_ >= kRight) wrong_ = 0;
+        } else if (asked_) {
+            right_ = 0;
+            off_ = off_ || ++wrong_ >= kWrong;
+        }
+        judged_ = frame;
+        asked_ = matched_ = false;
+    }
+    float last_[3]{};
+    uint64_t picked_ = 0, judged_ = 0;
+    uint32_t wrong_ = 0, right_ = 0;
+    bool asked_ = false, matched_ = false, off_ = false;
 };
 }

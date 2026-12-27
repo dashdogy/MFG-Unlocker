@@ -305,10 +305,31 @@ bool D3D11ProxyWanted() noexcept {
 struct D3D11Gateways {
     inline static std::array<std::atomic<PFN_D3D11_CREATE_DEVICE>,8> devices{};
     inline static std::array<std::atomic<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>,8> chains{};
+    // packeddx11.1: where a relay on the public entry itself leads on to (as Gateways::trampolines).
+    inline static std::array<std::atomic<PFN_D3D11_CREATE_DEVICE>,8> deviceTrampolines{};
+    inline static std::array<std::atomic<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>,8> chainTrampolines{};
+    template<class Fn> static Fn Original(const std::atomic<Fn>& entry,const std::atomic<Fn>& trampoline) noexcept {
+        const Fn relayed=trampoline.load(std::memory_order_acquire);
+        return relayed?relayed:entry.load(std::memory_order_acquire);
+    }
+    template<class Fn,size_t N> static bool Publish(const std::array<std::atomic<Fn>,N>& entries,
+        std::array<std::atomic<Fn>,N>& trampolines,void* target,void* trampoline) noexcept {
+        if(!target||!trampoline)return false;
+        for(size_t i=0;i<N;++i)if(entries[i].load(std::memory_order_acquire)==reinterpret_cast<Fn>(target)) {
+            Fn expected=nullptr;
+            return trampolines[i].compare_exchange_strong(expected,reinterpret_cast<Fn>(trampoline),std::memory_order_acq_rel)
+                ||expected==reinterpret_cast<Fn>(trampoline);
+        }
+        return false;
+    }
+    static bool PublishOriginal(const char* name,void* target,void* trampoline) noexcept {
+        return !strcmp(name,"D3D11CreateDevice")?Publish(devices,deviceTrampolines,target,trampoline)
+            :Publish(chains,chainTrampolines,target,trampoline);
+    }
     template<size_t I> static HRESULT WINAPI CreateDevice(IDXGIAdapter* adapter,D3D_DRIVER_TYPE type,HMODULE software,
         UINT flags,const D3D_FEATURE_LEVEL* levels,UINT count,UINT sdk,ID3D11Device** device,D3D_FEATURE_LEVEL* level,
         ID3D11DeviceContext** context) {
-        const auto result=devices[I].load(std::memory_order_acquire)(adapter,type,software,flags,levels,count,sdk,
+        const auto result=Original(devices[I],deviceTrampolines[I])(adapter,type,software,flags,levels,count,sdk,
             device,level,context);
         const DWORD error=GetLastError();
         if(SUCCEEDED(result)&&device&&*device) {
@@ -321,7 +342,7 @@ struct D3D11Gateways {
     template<size_t I> static HRESULT WINAPI CreateDeviceAndSwapChain(IDXGIAdapter* adapter,D3D_DRIVER_TYPE type,
         HMODULE software,UINT flags,const D3D_FEATURE_LEVEL* levels,UINT count,UINT sdk,const DXGI_SWAP_CHAIN_DESC* desc,
         IDXGISwapChain** chain,ID3D11Device** device,D3D_FEATURE_LEVEL* level,ID3D11DeviceContext** context) {
-        const auto original=chains[I].load(std::memory_order_acquire);
+        const auto original=Original(chains[I],chainTrampolines[I]);
         if(!D3D11ProxyWanted())return original(adapter,type,software,flags,levels,count,sdk,desc,chain,device,level,context);
         const auto result=proxy::D3D11ChainCall(original,_ReturnAddress(),adapter,type,software,flags,levels,count,sdk,
             desc,chain,device,level,context);
@@ -355,6 +376,7 @@ struct D3D11Gateways {
     }
 };
 bool PublishFactoryOriginal(const char* name,void* target,void* trampoline) noexcept {
+    if (D3D11DeviceName(name)) return D3D11Gateways::PublishOriginal(name,target,trampoline);
     if (!strcmp(name,"CreateDXGIFactory")) return Gateways<Factory0,proxy::FactoryFn>::PublishOriginal(target,trampoline);
     if (!strcmp(name,"CreateDXGIFactory1")) return Gateways<Factory1,proxy::FactoryFn>::PublishOriginal(target,trampoline);
     if (!strcmp(name,"CreateDXGIFactory2")) return Gateways<Factory2,proxy::Factory2Fn>::PublishOriginal(target,trampoline);
@@ -615,6 +637,9 @@ void CheckWitcherImport(const void* caller) noexcept {
 void PublishFactoryGateway() noexcept {
     HMODULE executable=GetModuleHandleW(nullptr);
     slots::Batch batch;
+    // packeddx11.1: relays on the D3D11 device entries. On their own, so that one that can't be placed takes no factory
+    // route back with it, and off the stack: this may run in a small-stack worker of the game's.
+    std::unique_ptr<slots::Batch> devices;
     const bool loaderCallout=native::InsideLoader();
     const bool dotsDevice=witcher_dots::GameProcess();
     size_t deferred=0;
@@ -650,19 +675,33 @@ void PublishFactoryGateway() noexcept {
         if (original==replacement) return true;
         const bool factory=strcmp(name,"D3D12CreateDevice") && !D3D11DeviceName(name)
             && !(name[0]=='v' && name[1]=='k');
+        // packeddx11.1 (GitHub 269): only where the executable links D3D11 and neither D3D12, Vulkan nor Streamline.
+        const bool device11=D3D11DeviceName(name) && gLinksD3D11Only.load(std::memory_order_acquire);
+        const bool dataSlot=slots::ImageSlot(executable,slot);
         // DllMain retains only aligned data publication. Public-entry fallback
         // is retried synchronously at slInit, before application graphics calls,
         // or in a game without Streamline at ArmDeferredFactoryImports' boundary.
-        if (!slots::ImageSlot(executable,slot) && (loaderCallout || !factory)) {
-            if (factory) ++deferred;
+        if (!dataSlot && (loaderCallout || !(factory || device11))) {
+            if (factory || device11) ++deferred;
             return true;
         }
-        if (!batch.Add(executable,slot,value,reinterpret_cast<void*>(replacement),
-                name,factory?&PublishFactoryOriginal:nullptr)) {
+        const bool relayedDevice=device11 && !dataSlot;
+        if (relayedDevice && !devices) devices.reset(new(std::nothrow) slots::Batch);
+        slots::Batch* const into=relayedDevice?devices.get():&batch;
+        if (!into || !into->Add(executable,slot,value,reinterpret_cast<void*>(replacement),
+                name,factory||device11?&PublishFactoryOriginal:nullptr)) {
             static std::atomic<unsigned> refused{0};
             if (!loaderCallout && refused.fetch_add(1,std::memory_order_relaxed)<8) {
-                wchar_t line[160]{};
-                swprintf_s(line,L"MFG_PROXY_UI graphics import refused symbol=%hs; other imports retained",name);
+                const char* const reason=dataSlot?"data_slot_not_published"
+                    :caller_scoped_import::Refusal(executable,slot,value,name);
+                MEMORY_BASIC_INFORMATION page{};
+                VirtualQuery(slot,&page,sizeof(page));
+                const auto address=reinterpret_cast<uintptr_t>(slot);
+                wchar_t line[320]{};
+                swprintf_s(line,L"MFG_PROXY_UI graphics import refused symbol=%hs reason=%hs slotRva=0x%llX offset=%u"
+                    L" protection=0x%lX; other imports retained",name,reason?reason:"no_room",
+                    static_cast<unsigned long long>(address-reinterpret_cast<uintptr_t>(executable)),
+                    static_cast<unsigned>(address%8),page.Protect);
                 single_module::Log(line);
             }
         } else if (factory && factoryCount<factories.size()) {
@@ -672,6 +711,8 @@ void PublishFactoryGateway() noexcept {
     });
     const bool published=inspected&&batch.Publish();
     if (!published) single_module::Log(L"MFG_PROXY_UI application graphics import publication unavailable; dynamic gateways remain available");
+    if (inspected && devices && devices->count && !devices->Publish())
+        single_module::Log(L"MFG_PROXY_UI D3D11 device relays unavailable; other graphics routes retained");
     // noslfactory.2: a public-entry factory relay also takes the game's calls that reach it through a detour stacked
     // on it later (when the game starts Steam, the Steam overlay follows dxgi's factory entries into these relays and
     // detours them). Aligned slots publish no trampoline and get no handler.
@@ -688,7 +729,8 @@ void PublishFactoryGateway() noexcept {
         single_module::Log(line);
     }
     wchar_t line[160]{};
-    swprintf_s(line,L"MFG_PROXY_UI armed mainGraphicsImports=%zu graphicsProbes=0 nativeTableWrites=0",batch.published);
+    swprintf_s(line,L"MFG_PROXY_UI armed mainGraphicsImports=%zu graphicsProbes=0 nativeTableWrites=0",
+        batch.published+(devices?devices->published:0));
     single_module::Log(line);
     if (deferred) {
         single_module::Log(L"MFG_PROXY_UI unaligned graphics imports deferred to the first boundary outside the loader"

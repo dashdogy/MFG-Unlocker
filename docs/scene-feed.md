@@ -41,7 +41,8 @@ Move the camera for a few seconds after loading in. The **Scene feed** rows
 under **Status** show what was found: the engine, the depth, and the motion
 vectors, which read **Learning** until they have been checked against the
 picture. Where a game has no usable vectors, the camera's motion is worked out
-from the picture instead, and things that move on their own may smear.
+from the picture instead. The motion of things that move on their own is measured in
+the picture wherever the vectors leave it out.
 
 ## DLSS quality
 
@@ -51,8 +52,14 @@ is left out (`GameMotionBlur=1` under `[SceneFeed]` in
 size. **Quality**, **Balanced**, **Performance** and **Ultra
 Performance** upscale from a lower resolution, which the game has to render at.
 The mod sets that resolution itself where it knows how: in Unity games running
-full screen, Unreal Engine games, Elden Ring and Fallout 4. Otherwise the menu shows the resolution or screen
-percentage to pick in the game's options.
+full screen, Unreal Engine games, Elden Ring, Sekiro, Fallout 4, Skyrim Special
+Edition, Far Cry 5 and Titanfall 2. Otherwise the menu shows the resolution or
+screen percentage to pick in the game's options.
+
+**Dynamic** moves that resolution to hold a frame rate, as described under
+[DLSS quality](menu.md#dlss-quality). Elden Ring, Sekiro and some Unity games pause
+for a moment at every new resolution, so Dynamic changes it seldom there and in
+large steps.
 
 Some games keep the lower resolution after the mod is removed. Pick **DLAA**
 before uninstalling to go back to the full size.
@@ -115,15 +122,18 @@ a few examples, with the name each one uses:
 | Elden Ring | `dinput8.dll` | Offline, with Easy Anti-Cheat not running |
 | Enshrouded | `winmm.dll` or `dinput8.dll` | Vulkan; keeps its own DLSS upscaling |
 | Fallout 4 | `winhttp.dll` | |
+| Far Cry 5 | `winmm.dll` | In the `bin` folder |
 | God of War (2018) | `version.dll` | Has its own DLSS upscaling |
 | Kerbal Space Program 2 | `winmm.dll` | |
 | Mirror's Edge Catalyst | `dxgi.dll` | |
 | Red Dead Redemption 2 | `d3d12.dll` | DirectX 12; has its own DLSS upscaling |
 | Sekiro: Shadows Die Twice | `dinput8.dll` | |
+| Skyrim Special Edition | `winhttp.dll` | Turn TAA on in the launcher |
 | Star Wars Jedi: Fallen Order | `winhttp.dll` | |
 | Subnautica | `winmm.dll` | |
 | SWORN | Unknown | Only tested [through OptiScaler](optiscaler.md#scene-feed) |
 | The Forest | `winmm.dll` | |
+| Titanfall 2 | `winmm.dll` | In `bin\x64_retail`; single player |
 | Vampire Survivors | `winmm.dll` | A 2D game: frame generation only |
 | XCOM 2 and War of the Chosen | `dinput8.dll` | Beside each game's own executable |
 
@@ -145,8 +155,9 @@ given over the game: the depth, the motion vectors, or a check of the vectors
 against how the picture really moved. A screenshot of it and the **Save report
 to the log** button help a bug report more than anything else.
 
-The game's interface can pick up artifacts in generated frames, because most of
-these games give the mod no separate copy of it.
+The mod looks for the picture as it was before the game drew its interface, so that
+the interface holds still in generated frames. Where a game has no such picture,
+its interface can pick up artifacts.
 
 To turn the scene feed off in one game, set `Enabled=0` under `[SceneFeed]` in
 `MFG-Unlocker\RTX40MFG-UI.ini` and restart.

@@ -184,7 +184,16 @@ std::array<void*, std::size(kKernels)> gKernels{};
 std::atomic<bool> gActive{};
 IUnknown* gDeviceIdentity{};     // held reference; the route's kernels belong to this device
 ID3D12Device* gDevice{};
-uintptr_t gProviderBegin{}, gProviderEnd{};
+// The XeFG images whose calls the route recognizes (Install). xefgcopy.1: two under OptiScaler, the shared libxess_fg its
+// own XeFG output runs on and the Nvngx providers' private copy. Written under gMutex, `begin` last; read lock-free by
+// the hooks, and never removed (both images are pinned).
+struct ProviderImage
+{
+    std::atomic<uintptr_t> begin{}, end{};
+    std::atomic<bool> lists{};      // Install asked for this image's own command lists (XeFG's output, not a provider)
+    std::atomic<bool> provider{};   // an Nvngx provider runs its contexts on it
+};
+std::array<ProviderImage, 2> gProviders;
 wrapped::DeviceWrappers gWrappers;          // pinned during the successful walk to the installed device
 uintptr_t gRuntimeBegin{}, gRuntimeEnd{};   // the image of the runtime's device table (its D3D12Core.dll)
 UINT gIncrement{};
@@ -866,10 +875,22 @@ void AdoptCreated(ID3D12GraphicsCommandList* list, D3D12_COMMAND_LIST_TYPE type,
     catch (...) {}
 }
 
-bool FromProvider(const void* address) noexcept
+const ProviderImage* ProviderImageOf(const void* address) noexcept
 {
     const auto at = reinterpret_cast<uintptr_t>(address);
-    return at >= gProviderBegin && at < gProviderEnd;
+    for (const auto& image : gProviders)
+    {
+        const auto begin = image.begin.load(std::memory_order_acquire);
+        if (begin && at >= begin && at < image.end.load(std::memory_order_relaxed)) return &image;
+    }
+    return nullptr;
+}
+bool FromProvider(const void* address) noexcept { return ProviderImageOf(address) != nullptr; }
+// Only XeFG's own output has its command lists adopted; a provider records into the host's list through a proxy.
+bool FromListProvider(const void* address) noexcept
+{
+    const auto* image = ProviderImageOf(address);
+    return image && image->lists.load(std::memory_order_relaxed);
 }
 bool FromWrapper(const void* address) noexcept
 {
@@ -880,13 +901,13 @@ bool FromWrapper(const void* address) noexcept
 // holds: the wrapper's image calls the runtime, and the first frame outside that image is the provider's. Anything
 // else the wrapper forwards (the game's calls, the wrapper's own objects) is passed through. The provider's lists are
 // adopted only on this rule; pipeline states also on the provider's frame further up (OriginOf).
-bool ProviderCall(const void* caller) noexcept
+bool ProviderCall(const void* caller, bool (*from)(const void*) noexcept = FromProvider) noexcept
 {
-    if (FromProvider(caller)) return true;
+    if (from(caller)) return true;
     if (!FromWrapper(caller)) return false;
     std::array<void*, 16> frames{};
     const USHORT count = RtlCaptureStackBackTrace(0, USHORT(frames.size()), frames.data(), nullptr);
-    return gWrappers.ProviderCaller(caller, std::span<void* const>(frames.data(), count), FromProvider);
+    return gWrappers.ProviderCaller(caller, std::span<void* const>(frames.data(), count), from);
 }
 
 // Where a pipeline state call came from. A module that hooks pipeline creation between the provider and the wrapper
@@ -900,13 +921,14 @@ struct Origin
     const void* first{};  // the first frame after the wrapper's frames (the hook's caller when that is not the wrapper's)
     bool strict{};        // ProviderCall's rule: the caller, or after the wrapper's frames the first frame, is the provider's
     int provider{-1};     // frames from first up to the provider's first frame; -1: none within the walk
+    const ProviderImage* image{}; // the image that frame is in
     USHORT frames{};      // frames walked
 };
 std::atomic<bool> gStackRecognition{true};
 Origin OriginOf(const void* caller) noexcept
 {
     Origin origin{caller};
-    if (FromProvider(caller)) { origin.strict = true; origin.provider = 0; return origin; }
+    if ((origin.image = ProviderImageOf(caller)) != nullptr) { origin.strict = true; origin.provider = 0; return origin; }
     std::array<void*, 32> frames{};
     origin.frames = RtlCaptureStackBackTrace(0, USHORT(frames.size()), frames.data(), nullptr);
     size_t i = 0;
@@ -916,7 +938,7 @@ Origin OriginOf(const void* caller) noexcept
     origin.first = frames[i];
     origin.strict = FromWrapper(caller) && FromProvider(frames[i]);
     for (size_t j = i; j < origin.frames; ++j)
-        if (FromProvider(frames[j])) { origin.provider = int(j - i); break; }
+        if ((origin.image = ProviderImageOf(frames[j])) != nullptr) { origin.provider = int(j - i); break; }
     return origin;
 }
 bool Accepted(const Origin& origin) noexcept
@@ -954,7 +976,7 @@ HRESULT STDMETHODCALLTYPE HookCreateCommandList(ID3D12Device* self, UINT mask, D
     ID3D12CommandAllocator* allocator, ID3D12PipelineState* initial, REFIID iid, void** out)
 {
     void* caller = _ReturnAddress();
-    if (gAdoptProviderLists.load(std::memory_order_relaxed) && out && allocator && ProviderCall(caller) && Routable(self, type))
+    if (gAdoptProviderLists.load(std::memory_order_relaxed) && out && allocator && ProviderCall(caller, FromListProvider) && Routable(self, type))
     {
         ComPtr<ID3D12Device4> device4;
         ComPtr<ID3D12GraphicsCommandList> list;
@@ -990,7 +1012,7 @@ HRESULT STDMETHODCALLTYPE HookCreateCommandList1(ID3D12Device4* self, UINT mask,
 {
     void* caller = _ReturnAddress();
     const HRESULT result = DeviceOriginal<CreateList1Fn>(self, kCreateCommandList1)(self, mask, type, flags, iid, out);
-    if (gAdoptProviderLists.load(std::memory_order_relaxed) && SUCCEEDED(result) && out && *out && ProviderCall(caller) && Routable(self, type))
+    if (gAdoptProviderLists.load(std::memory_order_relaxed) && SUCCEEDED(result) && out && *out && ProviderCall(caller, FromListProvider) && Routable(self, type))
     {
         ComPtr<ID3D12GraphicsCommandList> list;
         ComPtr<ID3D12CommandAllocator> temporary;
@@ -1050,7 +1072,11 @@ void Recognize(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& de
                     std::to_string(gHeld.size()));
             }
             if (!Insert(state.Get(), uint8_t(i + 1))) return;
-            const uint64_t token = tPipelineToken ? tPipelineToken : gLatestPipelineToken.load(std::memory_order_acquire);
+            // xefgcopy.1: a pipeline from an image no provider runs on is XeFG's own output's, whatever context the
+            // providers opened last.
+            const uint64_t token = tPipelineToken ? tPipelineToken
+                : origin.image && !origin.image->provider.load(std::memory_order_relaxed) ? 0
+                : gLatestPipelineToken.load(std::memory_order_acquire);
             gHeld.push_back({state.Detach(), token, uint8_t(i + 1)});
             gAnyLayer.store(true, std::memory_order_release);
             gLayerCount.store(uint32_t(gHeld.size()), std::memory_order_relaxed);
@@ -1236,6 +1262,25 @@ bool ProviderRange(HMODULE module, uintptr_t& begin, uintptr_t& end)
     return true;
 }
 
+// Under gMutex. Records the image (idempotent) and what its caller runs on it; false when both places are taken.
+bool AddProviderImage(uintptr_t begin, uintptr_t end, bool lists) noexcept
+{
+    for (auto& image : gProviders)
+    {
+        const auto known = image.begin.load(std::memory_order_relaxed);
+        if (known && known != begin) continue;
+        (lists ? image.lists : image.provider).store(true, std::memory_order_relaxed);
+        if (!known)
+        {
+            image.end.store(end, std::memory_order_relaxed);
+            image.begin.store(begin, std::memory_order_release);
+        }
+        if (lists) gAdoptProviderLists.store(true, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
 bool Contains(std::span<const unsigned char> bytes, const char* name)
 {
     const size_t n = std::strlen(name) + 1; // with the terminator: exactly this symbol
@@ -1272,11 +1317,7 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
                 && identity.Get() == gDeviceIdentity)
             {
                 uintptr_t begin{}, end{};
-                if (ProviderRange(providerModule, begin, end) && begin == gProviderBegin)
-                {
-                    if (adoptProviderLists) gAdoptProviderLists.store(true, std::memory_order_relaxed);
-                    return true;
-                }
+                if (ProviderRange(providerModule, begin, end) && AddProviderImage(begin, end, adoptProviderLists)) return true;
                 reason = "other_provider_image";
                 return false;
             }
@@ -1334,7 +1375,8 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
             if (!Contains(fatbin, name)) { MarkUnavailable("kernel_missing"); reason = gReason; return false; }
         std::string failure;
         if (!LoadNvapi(gNvapi, failure)) { MarkUnavailable(failure); reason = gReason; return false; }
-        if (!ProviderRange(providerModule, gProviderBegin, gProviderEnd)) { MarkUnavailable("provider_image"); reason = gReason; return false; }
+        uintptr_t providerBegin{}, providerEnd{};
+        if (!ProviderRange(providerModule, providerBegin, providerEnd)) { MarkUnavailable("provider_image"); reason = gReason; return false; }
         for (size_t i = 0; i < std::size(kKernels); ++i)
         {
             void* handle{};
@@ -1360,7 +1402,7 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
         gDeviceIdentity = identity.Detach();
         gDevice = device;
         gDevice->AddRef();
-        gAdoptProviderLists.store(adoptProviderLists, std::memory_order_relaxed);
+        AddProviderImage(providerBegin, providerEnd, adoptProviderLists);
         if (!PatchDevice(device, failure)) { MarkUnavailable(failure); reason = gReason; return false; }
         gReason.clear();
         gActive.store(true, std::memory_order_release);
@@ -1390,13 +1432,8 @@ void Disable(const char* reason) noexcept
 void ForgetLayers() noexcept
 {
     std::lock_guard lock(gMutex);
-    gPipelineGeneration.fetch_add(1, std::memory_order_acq_rel);
-    gAnyLayer.store(false, std::memory_order_release);
-    for (auto& key : gKeys) key.store(nullptr, std::memory_order_release);
-    for (const auto& held : gHeld) held.state->Release();
-    gHeld.clear();
-    gPipelineGeneration.fetch_add(1, std::memory_order_release);
-    gLayerCount.store(0, std::memory_order_relaxed);
+    // xefgcopy.1: a live provider context's pipelines (they carry its token) stay until that context is forgotten.
+    DropHeld([](const HeldLayer& held) { return held.token == 0; });
     // The provider's lists' own tables get their originals back and the lists are released.
     for (auto& table : gTables) Retire(table);
     gPipelineBlobs.ContextRetired();

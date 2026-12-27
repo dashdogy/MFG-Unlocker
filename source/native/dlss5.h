@@ -10,6 +10,12 @@ void SetLogCallback(LogCallback) noexcept;
 // any other slot. DLSS 5 then hooks that method instead of refusing our code.
 using QueueForwardFn = void* (*)(ID3D12CommandQueue*) noexcept;
 void SetQueueForward(QueueForwardFn) noexcept;
+// queueshare.1: `target`, a queue's ExecuteCommandLists in the runtime, already carries another hook of this module's (the
+// scene feed's, scene_feed/live_d3d12.h ShareSubmit): that one calls `inner` where it would call the runtime, and `original` is
+// the runtime's. False where it is not that hook's method. DLSS 5 then follows the submissions through it.
+using QueueSubmitFn = void (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+using QueueShareFn = bool (*)(void* target, QueueSubmitFn inner, QueueSubmitFn* original) noexcept;
+void SetQueueShare(QueueShareFn) noexcept;
 dlss_sr::CreateKeys ReadCreate(const NVSDK_NGX_Parameter*) noexcept;
 // The route key of the game's calls into OptiScaler's own D3D12 NGX exports
 // (nrouter.1); the NGX runtime routes are 0..7.

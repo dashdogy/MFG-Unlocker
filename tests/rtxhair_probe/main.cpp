@@ -1494,6 +1494,280 @@ int wmain(int argc, wchar_t** argv)
     }
     const rtx_hair::BuilderStats builderStats = builder.Stats();
 
+    // hairshare.1: six hair models with strands of their own, moved and refitted in every frame without waiting for the card, as a game does it. With a
+    // buffer for each and with one for all, twice in turn. At the end every model has to be its own last frame, and nothing of another one.
+    constexpr uint32_t kModels = 6, kFrames = 96, kInFlight = 3, kLateModel = 0, kLateFrame = 50, kModelRays = 256;
+    struct ShareMode
+    {
+        const char* name;
+        bool shares{}, ran{};
+        uint32_t rays{}, hits{}, wrong{}, failedBuilds{};
+        double worst{}, ms{};
+        rtx_hair::BuilderStats stats{}, after{}; // after: with a build on a second queue
+        std::string error;
+    };
+    ShareMode shareModes[4] = {{"separate"}, {"shared", true}, {"separateAgain"}, {"sharedAgain", true}};
+    if (builderReady && !lssPasses[0].dxil.empty())
+    {
+        struct Model
+        {
+            uint32_t segments;
+            std::vector<F4> vertices[2]; // two poses, drawn in turn
+            ComPtr<ID3D12Resource> poses[2], as, scratch;
+            rtxnv::GeometryDescEx geometry{};
+        };
+        Model models[kModels] = {{240000}, {120000}, {120000}, {60000}, {60000}, {30000}};
+        const auto direction = [&] { return Normalize({range(-1, 1), range(-1, 1), range(-1, 1)}); };
+        std::vector<uint32_t> starts;
+        for (uint32_t strand = 0; strand * kSegmentsPerStrand < models[0].segments; ++strand)
+            for (uint32_t j = 0; j < kSegmentsPerStrand; ++j) starts.push_back(strand * (kSegmentsPerStrand + 1) + j);
+        const auto indexBuffer = gpu.Upload(starts.data(), starts.size() * sizeof(uint32_t));
+        for (auto& model : models)
+        {
+            for (uint32_t strand = 0; strand * kSegmentsPerStrand < model.segments; ++strand)
+            {
+                F3 at{range(-1.5f, 1.5f), range(-1.5f, 1.5f), range(-1.5f, 1.5f)};
+                const F3 moved = direction() * 0.05f;
+                for (uint32_t j = 0; j <= kSegmentsPerStrand; ++j)
+                {
+                    const float radius = range(0.002f, 0.01f);
+                    model.vertices[0].push_back({at, radius});
+                    model.vertices[1].push_back({at + moved, radius});
+                    at = at + direction() * 0.05f;
+                }
+            }
+            for (int pose = 0; pose < 2; ++pose) model.poses[pose] = gpu.Upload(model.vertices[pose].data(), model.vertices[pose].size() * sizeof(F4));
+            model.geometry.type = rtxnv::kGeometryLss;
+            model.geometry.flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+            auto& g = model.geometry.lss;
+            g.vertexCount = static_cast<uint32_t>(model.vertices[0].size());
+            g.indexCount = g.primitiveCount = model.segments;
+            g.vertexPositionFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+            g.vertexRadiusFormat = DXGI_FORMAT_R32_FLOAT;
+            g.indexBuffer = {indexBuffer->GetGPUVirtualAddress(), 4};
+            g.indexFormat = DXGI_FORMAT_R32_UINT;
+            g.primitiveFormat = rtxnv::kLssSuccessiveImplicit;
+        }
+        const auto pose = [&](Model& model, uint32_t which) {
+            const auto address = model.poses[which]->GetGPUVirtualAddress();
+            model.geometry.lss.vertexPositionBuffer = {address, sizeof(F4)};
+            model.geometry.lss.vertexRadiusBuffer = {address + 12, sizeof(F4)};
+        };
+        UINT64 frequency = 1;
+        CHECK_HR(gpu.queue->GetTimestampFrequency(&frequency));
+        D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kFrames * 2, 0};
+        ComPtr<ID3D12QueryHeap> queries;
+        CHECK_HR(gpu.device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)));
+        const auto times = gpu.Buffer(kFrames * 2 * sizeof(UINT64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        const auto completedValue = [](void* fence) noexcept { return static_cast<ID3D12Fence*>(fence)->GetCompletedValue(); };
+        for (auto& mode : shareModes)
+        {
+            rtx_hair::DotsBuilder hair;
+            std::vector<std::byte> converter;
+            if (!rtx_hair::CompileHlsl(tools, compiler.converterSource, L"cs_6_0", converter, mode.error)
+                || !hair.Initialize(gpu.device.Get(), reinterpret_cast<rtxnv::PrebuildFn>(nv.prebuild), reinterpret_cast<rtxnv::BuildFn>(nv.build), converter,
+                    mode.error)) continue;
+            mode.error.clear();
+            hair.SetSharing(mode.shares);
+            const auto restore = [&](ID3D12GraphicsCommandList4* list) { list->SetComputeRootSignature(root.Get()); };
+            const auto inputsOf = [](const Model& model, bool update) {
+                rtxnv::BuildInputsEx inputs{};
+                inputs.type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+                inputs.flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+                if (update) inputs.flags |= rtxnv::kBuildPerformUpdate;
+                inputs.numDescs = 1;
+                inputs.descsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                inputs.geometryDescStrideInBytes = sizeof(NVAPI_D3D12_RAYTRACING_GEOMETRY_DESC_EX);
+                inputs.pGeometryDescs = &model.geometry;
+                return inputs;
+            };
+            for (auto& model : models)
+            {
+                pose(model, 0);
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+                if (hair.Prebuild(inputsOf(model, false), info) != rtxnv::kOk) mode.error = "prebuild failed";
+                model.as = gpu.Buffer(info.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                model.scratch = gpu.Buffer(std::max(info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes), D3D12_HEAP_TYPE_DEFAULT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            }
+            if (!mode.error.empty()) continue;
+            const auto build = [&](ID3D12GraphicsCommandList4* list, Model& model, bool update, const rtx_hair::VertexUse& recording) {
+                const auto address = model.as->GetGPUVirtualAddress();
+                const rtxnv::BuildDescEx desc{address, inputsOf(model, update), update ? address : 0, model.scratch->GetGPUVirtualAddress()};
+                const rtxnv::BuildParams params{rtxnv::kBuildParamsVersion, &desc, 0, nullptr};
+                if (hair.Build(list, params, restore, nullptr, recording) != rtxnv::kOk) ++mode.failedBuilds;
+            };
+            // What the module's command-list tracking does for a game.
+            struct Frame
+            {
+                ComPtr<ID3D12CommandAllocator> allocator;
+                ComPtr<ID3D12GraphicsCommandList4> list;
+                rtx_hair::VertexUse recording;
+                UINT64 value{};
+            };
+            Frame frames[kInFlight];
+            ComPtr<ID3D12Fence> fence, otherFence;
+            CHECK_HR(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+            CHECK_HR(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&otherFence)));
+            for (auto& frame : frames)
+            {
+                CHECK_HR(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frame.allocator)));
+                CHECK_HR(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frame.allocator.Get(), nullptr, IID_PPV_ARGS(&frame.list)));
+                CHECK_HR(frame.list->Close());
+            }
+            UINT64 value = 0;
+            const auto wait = [&](ID3D12Fence* on, UINT64 until) {
+                CHECK_HR(on->SetEventOnCompletion(until, gpu.event));
+                WaitForSingleObject(gpu.event, INFINITE);
+                CHECK_HR(gpu.device->GetDeviceRemovedReason());
+            };
+            const auto begin = [&](Frame& frame) {
+                if (frame.value) wait(fence.Get(), frame.value);
+                CHECK_HR(frame.allocator->Reset());
+                CHECK_HR(frame.list->Reset(frame.allocator.Get(), nullptr));
+                if (frame.recording) frame.recording->Detach();
+                frame.recording = std::make_shared<rtx_hair::VertexRecording>();
+                frame.list->SetComputeRootSignature(root.Get());
+            };
+            const auto submit = [&](Frame& frame, ID3D12CommandQueue* queue, ID3D12Fence* on) {
+                CHECK_HR(frame.list->Close());
+                frame.recording->Submit(on, completedValue);
+                ID3D12CommandList* lists[] = {frame.list.Get()};
+                queue->ExecuteCommandLists(1, lists);
+                const bool signaled = SUCCEEDED(queue->Signal(on, ++value));
+                frame.recording->Finish(value, signaled);
+                frame.value = value;
+            };
+            bool there[kModels]{};
+            for (uint32_t f = 0; f < kFrames; ++f)
+            {
+                Frame& frame = frames[f % kInFlight];
+                begin(frame);
+                frame.list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, f * 2);
+                for (uint32_t m = 0; m < kModels; ++m)
+                {
+                    // The largest one comes later: the buffer has to grow while the card works with it.
+                    if (m == kLateModel && f < kLateFrame) continue;
+                    pose(models[m], (f + m) & 1);
+                    build(frame.list.Get(), models[m], there[m], frame.recording);
+                    there[m] = true;
+                }
+                frame.list->ResourceBarrier(1, &uav);
+                frame.list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, f * 2 + 1);
+                frame.list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, f * 2, 2, times.Get(), f * 2 * sizeof(UINT64));
+                submit(frame, gpu.queue.Get(), fence.Get());
+                if (f % 8 == 7) hair.Collect(GetTickCount64()); // the module's worker
+            }
+            wait(fence.Get(), value);
+            hair.Collect(GetTickCount64());
+            mode.stats = hair.Stats();
+            {
+                const UINT64* stamps = nullptr;
+                const D3D12_RANGE read{0, kFrames * 2 * sizeof(UINT64)};
+                CHECK_HR(times->Map(0, &read, const_cast<void**>(reinterpret_cast<const void**>(&stamps))));
+                std::vector<double> took;
+                for (uint32_t f = kLateFrame + 8; f < kFrames; ++f) took.push_back(double(stamps[f * 2 + 1] - stamps[f * 2]) * 1000.0 / double(frequency));
+                times->Unmap(0, nullptr);
+                std::sort(took.begin(), took.end());
+                mode.ms = took[took.size() / 2];
+            }
+            // Every model for itself, against the pose of its last frame.
+            std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
+            std::vector<RayIn> rays;
+            for (uint32_t m = 0; m < kModels; ++m)
+            {
+                const float offset = 40.0f + 8.0f * m;
+                D3D12_RAYTRACING_INSTANCE_DESC instance{};
+                instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1.0f;
+                instance.Transform[0][3] = offset;
+                instance.InstanceID = 100 + m;
+                instance.InstanceMask = 0x10;
+                instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+                instance.AccelerationStructure = models[m].as->GetGPUVirtualAddress();
+                instances.push_back(instance);
+                const auto& last = models[m].vertices[(kFrames - 1 + m) & 1];
+                for (uint32_t i = 0; i < kModelRays; ++i)
+                {
+                    const uint32_t segment = random() % models[m].segments, first = starts[segment];
+                    const F3 p = last[first].xyz, q = last[first + 1].xyz;
+                    const F3 n = Normalize(Cross(Normalize(q - p), direction()));
+                    RayIn ray{};
+                    ray.origin = p + (q - p) * range(0.25f, 0.75f) + n * 0.05f;
+                    ray.origin.x += offset;
+                    ray.direction = n * -1.0f;
+                    ray.tmax = 0.1f;
+                    ray.mask = 0x10;
+                    rays.push_back(ray);
+                }
+            }
+            const auto instanceBuffer = gpu.Upload(instances.data(), instances.size() * sizeof(instances[0]));
+            const auto rayUpload = gpu.Upload(rays.data(), rays.size() * sizeof(RayIn));
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC top{};
+            top.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            top.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            top.Inputs.NumDescs = kModels;
+            top.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            top.Inputs.InstanceDescs = instanceBuffer->GetGPUVirtualAddress();
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO topInfo{};
+            gpu.device->GetRaytracingAccelerationStructurePrebuildInfo(&top.Inputs, &topInfo);
+            const auto scene = gpu.Buffer(topInfo.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            const auto sceneScratch = gpu.Buffer(topInfo.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            top.DestAccelerationStructureData = scene->GetGPUVirtualAddress();
+            top.ScratchAccelerationStructureData = sceneScratch->GetGPUVirtualAddress();
+            gpu.list->BuildRaytracingAccelerationStructure(&top, 0, nullptr);
+            gpu.list->ResourceBarrier(1, &uav);
+            traceTlas = scene->GetGPUVirtualAddress();
+            traceRays = rayUpload->GetGPUVirtualAddress();
+            traceCount = static_cast<UINT>(rays.size());
+            constants[0] = traceCount;
+            std::vector<uint8_t> raw;
+            if (!runCompute(lssPasses[0].dxil.data(), lssPasses[0].dxil.size(), sizeof(LssOut), raw, mode.error)) continue;
+            std::vector<LssOut> results;
+            unpack(raw, results);
+            for (uint32_t i = 0; i < traceCount; ++i)
+            {
+                const uint32_t m = i / kModelRays;
+                const LssOut& hit = results[i];
+                ++mode.rays;
+                if (hit.status != 1) continue;
+                ++mode.hits;
+                if (hit.instanceId != 100 + m || !hit.isLss || hit.primitive >= models[m].segments) { ++mode.wrong; continue; }
+                const auto& last = models[m].vertices[(kFrames - 1 + m) & 1];
+                const F4 p = last[starts[hit.primitive]], q = last[starts[hit.primitive] + 1];
+                const double off = std::max({std::fabs(hit.p[0] - p.xyz.x), std::fabs(hit.p[1] - p.xyz.y), std::fabs(hit.p[2] - p.xyz.z),
+                    std::fabs(hit.q[0] - q.xyz.x), std::fabs(hit.q[1] - q.xyz.y), std::fabs(hit.q[2] - q.xyz.z), std::fabs(hit.p[3] - p.w), std::fabs(hit.q[3] - q.w)});
+                mode.worst = std::max(mode.worst, off);
+                if (off > 1e-3) ++mode.wrong;
+            }
+            // A build on a second queue, after the first is idle: from then on a buffer for each again.
+            D3D12_COMMAND_QUEUE_DESC otherDesc{};
+            otherDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            ComPtr<ID3D12CommandQueue> other;
+            CHECK_HR(gpu.device->CreateCommandQueue(&otherDesc, IID_PPV_ARGS(&other)));
+            begin(frames[0]);
+            pose(models[5], 0);
+            build(frames[0].list.Get(), models[5], true, frames[0].recording);
+            submit(frames[0], other.Get(), otherFence.Get());
+            wait(otherFence.Get(), value);
+            frames[0].value = 0;
+            begin(frames[1]);
+            for (auto& model : models)
+            {
+                pose(model, 0);
+                build(frames[1].list.Get(), model, true, frames[1].recording);
+            }
+            submit(frames[1], gpu.queue.Get(), fence.Get());
+            wait(fence.Get(), value);
+            for (auto& frame : frames) if (frame.recording) frame.recording->Detach();
+            hair.Collect(GetTickCount64());
+            mode.after = hair.Stats();
+            mode.ran = true;
+        }
+    }
+
     auto expected = [&](uint32_t b, uint32_t primitive, F3 out[3]) {
         const auto& blas = blases[b];
         if (blas.dots)
@@ -1762,6 +2036,23 @@ int wmain(int argc, wchar_t** argv)
                 if (g.uError > 2e-3) failures.push_back(at + "u / barycentrics off");
             }
         }
+        for (const auto& mode : shareModes)
+        {
+            const std::string where = std::string("share/") + mode.name + ": ";
+            if (!mode.ran) { failures.push_back(where + "did not run: " + mode.error); continue; }
+            if (mode.failedBuilds) failures.push_back(where + std::to_string(mode.failedBuilds) + " builds failed");
+            if (mode.hits * 10 < mode.rays * 9) failures.push_back(where + "fewer than 90% of rays hit");
+            if (mode.wrong) failures.push_back(where + std::to_string(mode.wrong) + " hits are not the model's own last frame");
+            const auto& s = mode.stats;
+            if (s.models != kModels || (mode.shares ? s.poolBuffers != 1 || s.sharedBytes != s.poolBytes || s.sharedBytes < s.largestBytes || s.sharedBytes * 2 > s.neededBytes
+                                                    : s.poolBuffers != kModels || s.sharedBytes))
+                failures.push_back(where + "not the buffers it should have");
+            if (s.retiredBytes) failures.push_back(where + "a buffer was kept although the card was done with it");
+            if (mode.after.poolBuffers != kModels || mode.after.sharedBytes || mode.after.shareRefused != mode.shares)
+                failures.push_back(where + "a second queue did not end the sharing");
+        }
+        const double apart = std::min(shareModes[0].ms, shareModes[2].ms), together = std::min(shareModes[1].ms, shareModes[3].ms);
+        if (shareModes[0].ran && shareModes[1].ran && together > apart * 1.25 + 0.2) failures.push_back("share: one buffer for all is much slower");
         if (builderStats.invalidGeometries != 1) failures.push_back("build: expected exactly one rejected (inactive) geometry");
         if (inactiveBuild != rtxnv::kOk || builderStats.inactiveBuilds != 1)
             failures.push_back("build: the inactive fallback build failed (" + std::to_string(inactiveBuild) + ")");
@@ -1865,7 +2156,18 @@ int wmain(int argc, wchar_t** argv)
         }
         json << "]}";
     }
-    json << "\n  ]},\n  \"coverage\": {\"threeRibbons\": " << CoverageJson(coverage) << ", \"twoRibbons\": " << CoverageJson(twoRibbons)
+    json << "\n  ]},\n  \"share\": [";
+    for (size_t i = 0; i < std::size(shareModes); ++i)
+    {
+        const auto& mode = shareModes[i];
+        json << (i ? ",\n" : "\n") << "    {\"name\": \"" << mode.name << "\", \"ran\": " << (mode.ran ? "true" : "false") << ", \"error\": \"" << Json(mode.error)
+             << "\", \"rays\": " << mode.rays << ", \"hits\": " << mode.hits << ", \"wrong\": " << mode.wrong << ", \"worst\": " << mode.worst
+             << ", \"medianMs\": " << mode.ms << ", \"failedBuilds\": " << mode.failedBuilds << ", \"buffers\": " << mode.stats.poolBuffers << ", \"bytes\": "
+             << mode.stats.poolBytes << ", \"neededBytes\": " << mode.stats.neededBytes << ", \"peakBytes\": " << mode.stats.peakBytes << ", \"merged\": "
+             << mode.stats.merged << ", \"growths\": " << mode.stats.growths << ", \"retiredBytes\": " << mode.stats.retiredBytes << ", \"afterSecondQueue\": "
+             << mode.after.poolBuffers << "}";
+    }
+    json << "\n  ],\n  \"coverage\": {\"threeRibbons\": " << CoverageJson(coverage) << ", \"twoRibbons\": " << CoverageJson(twoRibbons)
          << "},\n  \"failures\": [";
     for (size_t i = 0; i < failures.size(); ++i) json << (i ? ", " : "") << "\"" << Json(failures[i]) << "\"";
     json << "],\n  \"exitCode\": " << exitCode << "\n}\n";

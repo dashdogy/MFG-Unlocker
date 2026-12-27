@@ -191,21 +191,6 @@ msgstr "无法保存预设选择。"
 msgid "Original preset"
 msgstr "默认预设"
 
-msgid "Performance"
-msgstr "性能"
-
-msgid "Balanced"
-msgstr "平衡"
-
-msgid "Quality"
-msgstr "质量"
-
-msgid "Ultra Performance"
-msgstr "超级性能"
-
-msgid "Ultra Quality"
-msgstr "超高质量"
-
 msgid "DLSS RR"
 msgstr "DLSS RR"
 
@@ -347,6 +332,15 @@ msgstr "DLSS 输入不可用"
 msgid "Hook method unavailable"
 msgstr "挂接方式不可用"
 
+msgid "Blocked by another hook"
+msgstr "被其他挂接阻止"
+
+msgid "Could not start in this game"
+msgstr "无法在此游戏中启动"
+
+msgid "The log file says what stopped DLSS 5."
+msgstr "日志文件中记录了 DLSS 5 被阻止的原因。"
+
 msgid "Waiting for DLSS"
 msgstr "等待 DLSS"
 
@@ -402,12 +396,14 @@ msgid ""
 "How the network draws its look. All three cost the same.\n"
 "Neutral changes the game's image the least.\n"
 "Rich keeps skin warm and colourful, and deepens bright areas such as sky.\n"
-"Soft gives a flatter, softer image."
+"Soft gives a flatter, softer image.\n"
+"Some other mods name them differently: Neutral = Default, Rich = Natural, Soft = Cinematic."
 msgstr ""
 "网络呈现外观的方式。三者开销相同。\n"
 "中性对游戏画面的改变最小。\n"
 "浓郁让肤色保持温暖饱满，并加深天空等明亮区域。\n"
-"淡雅使画面更平、更柔和。"
+"淡雅使画面更平、更柔和。\n"
+"其他一些模组使用不同的名称：中性 = Default，浓郁 = Natural，淡雅 = Cinematic。"
 
 msgid ""
 "Which of the provider's two networks runs.\n"
@@ -533,6 +529,9 @@ msgstr ""
 msgid "Subtle"
 msgstr "柔和"
 
+msgid "Balanced"
+msgstr "平衡"
+
 msgid "Strong"
 msgstr "强烈"
 
@@ -650,6 +649,9 @@ msgstr "风格"
 msgid "Faces & skin"
 msgstr "面部与皮肤"
 
+msgid "Performance"
+msgstr "性能"
+
 msgid "Resolution Scale"
 msgstr "分辨率比例"
 
@@ -680,6 +682,9 @@ msgstr "宽松"
 
 msgid "Default"
 msgstr "默认"
+
+msgid "Quality"
+msgstr "质量"
 
 msgid "Fast"
 msgstr "快速"
@@ -1585,11 +1590,20 @@ msgstr "在游戏中设置"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS 接收游戏交给其自身超分辨率工具的画面，因此 DLSS 放大所依据的分辨率由游戏决定：请在游戏的图形选项中选择其质量（质量、平衡、性能）。游戏的超分辨率工具关闭后，此设置会恢复。"
 
+msgid "Ultra Performance"
+msgstr "超级性能"
+
 msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
 msgstr "DLSS 放大所用的分辨率，适用于自身没有 DLSS 设置的游戏。通过 DirectX 11 路径全屏运行的 Unity 游戏由本模组直接设置为该分辨率，移除模组后游戏仍会保留：选择 DLAA 可恢复到窗口尺寸。其他游戏自行选择分辨率：请在游戏选项中设置此处显示的分辨率。全屏运行且分辨率低于显示器的 DirectX 12 游戏会被放大到显示器的分辨率。"
 
 msgid "Set the game's resolution to %s"
 msgstr "请将游戏分辨率设为 %s"
+
+msgid "This game pauses for a moment at every new resolution, so Dynamic changes it seldom and in large steps."
+msgstr "此游戏每次更改分辨率都会短暂停顿，因此“动态”很少更改分辨率，并且每次变化较大。"
+
+msgid "The mod cannot change this game's resolution, so Dynamic has no effect here."
+msgstr "模组无法更改此游戏的分辨率，因此“动态”在此无效。"
 
 msgid "this game picks its own resolution"
 msgstr "此游戏自行选择分辨率"
@@ -1654,8 +1668,8 @@ msgstr "保持在 60 FPS"
 msgid "Follows the frame rate"
 msgstr "随帧率变化"
 
-msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
-msgstr "DirectX 12：在 DLSS 开始放大之前游戏已设置好的纹理会保留自己的 Mip 偏移，直到游戏重新设置它们，例如读取存档后。"
+msgid "DirectX 12: this game has some texture settings built into its shaders. Those textures keep their own mip bias while DLSS upscales."
+msgstr "DirectX 12：此游戏的部分纹理设置内置于着色器中。DLSS 放大时，这些纹理会保留自己的 Mip 偏移。"
 
 msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
 msgstr "DLSS 已关闭：当前画面是 2D，没有 DLSS 所需的深度。帧生成仍可使用。在 3D 游戏中，3D 场景出现在屏幕上后 DLSS 会自动启动。"
@@ -1671,6 +1685,60 @@ msgstr "NVIDIA 驱动已下载 DLSS 所需的文件。请重启游戏以使用�
 
 msgid "DLSS uses files that NVIDIA's driver downloads, and this PC could not get them. Update the NVIDIA driver, check the internet connection, then restart the game."
 msgstr "DLSS 使用 NVIDIA 驱动下载的文件，但这台电脑未能获取这些文件。请更新 NVIDIA 驱动并检查网络连接，然后重启游戏。"
+
+msgid "The frame rate on screen to hold, the same target as Dynamic MFG's. With frame generation the multiplier comes first: the resolution only drops when the highest multiplier cannot reach the target, or when the game itself renders fewer than 24 frames per second. It comes back first as well. With a fixed multiplier only the resolution changes."
+msgstr "要保持的屏幕帧率，与动态多帧生成使用同一个目标。启用帧生成时先调整倍数：只有当最高倍数仍达不到目标，或游戏自身每秒渲染少于 24 帧时，才会降低分辨率。有余量时也会先恢复分辨率。使用固定倍数时，只有分辨率会变化。"
+
+msgid "Lowest resolution"
+msgstr "最低分辨率"
+
+msgid "Highest resolution"
+msgstr "最高分辨率"
+
+msgid "The most the game renders, as a share of the output's width and height. Above two thirds, DLSS presets L and M need much more graphics memory."
+msgstr "游戏渲染的最高比例，按输出的宽度和高度计算。超过三分之二时，DLSS 预设 L 和 M 需要多得多的显存。"
+
+msgid "The least the game renders, as a share of the output's width and height. Sizes below Performance are the last resort: the resolution only goes there when Performance stays too slow for a few seconds."
+msgstr "游戏渲染的最低比例，按输出的宽度和高度计算。低于“性能”的尺寸是最后手段：只有当“性能”连续几秒仍然太慢时，分辨率才会降到那里。"
+
+msgid "The slider catches on the sizes of DLSS's own modes and shows their names. Ctrl+click it to type any other size."
+msgstr "滑块会吸附到 DLSS 自带模式的尺寸并显示其名称。按住 Ctrl 单击可输入其他尺寸。"
+
+msgid "The resolution this game renders at for DLSS. The mod answers when the game asks DLSS for its render size, so the game's own menu keeps showing its own choice. Some games take a change at once, others when a graphics setting changes or at the next start. Game leaves the choice to the game."
+msgstr "此游戏为 DLSS 渲染时使用的分辨率。游戏向 DLSS 询问渲染尺寸时由模组作答，因此游戏自己的菜单仍显示它自己的选择。有些游戏会立即应用更改，有些则在更改图形设置或下次启动时应用。选择“游戏”则由游戏自行决定。"
+
+msgid "Render resolution"
+msgstr "渲染分辨率"
+
+msgid "The share of the output's width and height that the game renders."
+msgstr "游戏渲染的宽度和高度占输出的比例。"
+
+msgid "The DLSS quality could not be saved."
+msgstr "无法保存 DLSS 质量。"
+
+msgid "The game takes this quality the next time it asks DLSS for its render size. If nothing changes, change the DLSS quality in the game's options once, or restart the game."
+msgstr "游戏下次向 DLSS 询问渲染尺寸时会采用此质量。如果没有变化，请在游戏选项中更改一次 DLSS 质量，或重新启动游戏。"
+
+msgid "This game sets its render size by itself, so the DLSS quality here does not change it."
+msgstr "此游戏自行决定渲染尺寸，因此这里的 DLSS 质量不会改变它。"
+
+msgid "DLSS does not offer this quality at this resolution. The game keeps its own."
+msgstr "在此分辨率下 DLSS 不提供此质量。游戏保留自己的质量。"
+
+msgid "Every frame"
+msgstr "每帧"
+
+msgid "Regularly"
+msgstr "定期"
+
+msgid "On a settings change"
+msgstr "更改设置时"
+
+msgid "%u of %u frames"
+msgstr "%u / %u 帧"
+
+msgid "Size requests"
+msgstr "尺寸询问"
 
 msgid "works with DLSS Frame Generation only"
 msgstr "仅在使用 DLSS Frame Generation 时可用"
@@ -1788,6 +1856,9 @@ msgstr "由 DLSS Frame Generation 代替"
 
 msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
 msgstr "游戏文件夹中的一个文件导致场景馈送关闭：%s。如果此游戏本身没有 DLSS Frame Generation，请将该文件移出文件夹，然后重启游戏。"
+
+msgid "Another mod changes this game's picture format, as RenoDX does for HDR, so scene feed stays off. Remove that mod to use DLSS and frame generation in this game."
+msgstr "另一个模组更改了此游戏的画面格式（例如 RenoDX 为实现 HDR 所做的更改），因此场景馈送保持关闭。如需在此游戏中使用 DLSS 和帧生成，请移除该模组。"
 
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "NVIDIA 驱动正在下载 DLSS Frame Generation 所需的文件。请在一两分钟后重启游戏。"

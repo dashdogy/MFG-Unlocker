@@ -22,8 +22,11 @@ target_compile_definitions(SceneFeedMinHook PRIVATE WIN32_LEAN_AND_MEAN)
 # ue3_policy: ue3res.1, Unreal Engine 3's SETRES route read out of the code of the two XCOM 2 executables (ue3_policy.h).
 # mip_bias_policy: mipbias.1, the texture mip bias while the feed's DLSS upscales and which samplers take it
 # (mip_bias_policy.h).
+# vulkan_camera: vkcamera.1, how a Vulkan game's camera is found and proven (vulkan_camera_policy.h).
+# bridge_queue: bridgequeue.1, how many frames of a bridged DirectX 11 game may wait (bridge_queue.h).
+# constant_copies: camerawrites.1, what a DirectX 11 game wrote into its constant buffers, kept by buffer (constant_copies.h).
 foreach(test census_policy camera_only scene_graph live_policy fromsoft_fps d3d12_bindings driver_cache engine_fingerprint game_inputs vulkan_observer ue3_policy
-        mip_bias_policy unity_urp unreal_cvars)
+        mip_bias_policy unity_urp unreal_cvars bridge_queue constant_copies vulkan_camera)
     add_executable(SceneFeed_${test}_tests ${test}_tests.cpp)
     target_compile_features(SceneFeed_${test}_tests PRIVATE cxx_std_20)
     target_include_directories(SceneFeed_${test}_tests PRIVATE "${NATIVE}")
@@ -44,6 +47,12 @@ target_compile_features(SceneFeedFromSoftScreen PRIVATE cxx_std_20)
 target_include_directories(SceneFeedFromSoftScreen PRIVATE "${NATIVE}")
 target_compile_definitions(SceneFeedFromSoftScreen PRIVATE ${SCENEFEED_DEFINITIONS})
 target_compile_options(SceneFeedFromSoftScreen PRIVATE /W4 /utf-8)
+# sekirores.1: the generation before Elden Ring's (Sekiro).
+add_executable(SceneFeedFromSoftOlder fromsoft_older_tests.cpp "${NATIVE}/scene_feed/fromsoft_screen.cpp")
+target_compile_features(SceneFeedFromSoftOlder PRIVATE cxx_std_20)
+target_include_directories(SceneFeedFromSoftOlder PRIVATE "${NATIVE}")
+target_compile_definitions(SceneFeedFromSoftOlder PRIVATE ${SCENEFEED_DEFINITIONS})
+target_compile_options(SceneFeedFromSoftOlder PRIVATE /W4 /utf-8)
 
 add_executable(SceneFeedCensusD3D11Warp census_warp_test.cpp "${NATIVE}/scene_feed/census_d3d11.cpp")
 target_compile_features(SceneFeedCensusD3D11Warp PRIVATE cxx_std_20)
@@ -73,11 +82,16 @@ function(scenefeed_live_warp name test module)
 endfunction()
 scenefeed_live_warp(SceneFeedLiveD3D11Warp live_d3d11_warp_test.cpp live_d3d11.cpp SceneFeedMinHook d3d11 dxgi d3dcompiler)
 scenefeed_live_warp(SceneFeedLiveD3D12Warp live_d3d12_warp_test.cpp live_d3d12.cpp SceneFeedMinHook d3d12 dxgi d3dcompiler)
-scenefeed_live_warp(SceneFeedLiveBridgeWarp live_bridge_warp_test.cpp live_bridge.cpp d3d11 d3d12 dxgi)
+scenefeed_live_warp(SceneFeedLiveBridgeWarp live_bridge_warp_test.cpp live_bridge.cpp SceneFeedMinHook d3d11 d3d12 dxgi)
+target_sources(SceneFeedLiveBridgeWarp PRIVATE "${NATIVE}/scene_feed/output_gamma.cpp")  # gammaramp.1
 target_sources(SceneFeedLiveBridgeWarp PRIVATE "${NATIVE}/scene_feed/bridge_back.cpp")   # V1.8.1: its DirectX 12 half
 scenefeed_live_warp(SceneFeedLiveComposeWarp live_compose_warp_test.cpp live_compose.cpp d3d12 dxgi)
 # layerview.1: the layer view drawn over a frame on WARP, every view read back (layer_view_warp_test.cpp).
 scenefeed_live_warp(SceneFeedLayerViewWarp layer_view_warp_test.cpp layer_view.cpp d3d12 dxgi)
+# motiontests.1: which texture is taken for a game's vectors, and how far off the motion of what moves of itself is, against a
+# made scene whose motion is known (motion_truth_warp_test.cpp, truth_scene.h). By hand with --targets: also fails on what is
+# still to come.
+scenefeed_live_warp(SceneFeedMotionTruthWarp motion_truth_warp_test.cpp live_compose.cpp d3d12 dxgi)
 # Exercise the host's widget and completion API with scripted CPU callbacks.
 add_executable(SceneFeedOptiControls opti_controls_tests.cpp)
 target_compile_features(SceneFeedOptiControls PRIVATE cxx_std_20)
@@ -134,14 +148,18 @@ add_test(NAME scenefeed-unity-urp COMMAND SceneFeed_unity_urp_tests)
 add_test(NAME scenefeed-render-graph COMMAND SceneFeed_scene_graph_tests)
 add_test(NAME scenefeed-fromsoft-fps COMMAND SceneFeed_fromsoft_fps_tests)
 add_test(NAME scenefeed-fromsoft-screen COMMAND SceneFeedFromSoftScreen)
+add_test(NAME scenefeed-fromsoft-older COMMAND SceneFeedFromSoftOlder)
 add_test(NAME scenefeed-d3d12-bindings COMMAND SceneFeed_d3d12_bindings_tests)
 add_test(NAME scenefeed-driver-cache COMMAND SceneFeed_driver_cache_tests)
 add_test(NAME scenefeed-engine-fingerprint COMMAND SceneFeed_engine_fingerprint_tests)
 add_test(NAME scenefeed-game-files COMMAND SceneFeedGameFiles)
 add_test(NAME scenefeed-game-inputs COMMAND SceneFeed_game_inputs_tests)
 add_test(NAME scenefeed-vulkan-observer COMMAND SceneFeed_vulkan_observer_tests)
+add_test(NAME scenefeed-vulkan-camera COMMAND SceneFeed_vulkan_camera_tests)
 add_test(NAME scenefeed-ue3-policy COMMAND SceneFeed_ue3_policy_tests)
 add_test(NAME scenefeed-mip-bias-policy COMMAND SceneFeed_mip_bias_policy_tests)
+add_test(NAME scenefeed-bridge-queue COMMAND SceneFeed_bridge_queue_tests)
+add_test(NAME scenefeed-constant-copies COMMAND SceneFeed_constant_copies_tests)
 add_test(NAME scenefeed-unreal-cvars COMMAND SceneFeed_unreal_cvars_tests)
 add_test(NAME scenefeed-live-d3d11-warp COMMAND SceneFeedLiveD3D11Warp)
 # Unity creates its Direct3D 11 device single-threaded: no deferred context, the depth pass runs on the immediate one.
@@ -155,7 +173,8 @@ add_test(NAME scenefeed-live-bridge-warp COMMAND SceneFeedLiveBridgeWarp)
 set(VULKAN_INCLUDE_DIR "" CACHE PATH "Optional Vulkan SDK headers for the Vulkan front's test")
 if(EXISTS "${VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
     scenefeed_live_warp(SceneFeedVulkanFrontGpu vulkan_front_gpu_test.cpp vulkan_front.cpp d3d12 dxgi)
-    target_sources(SceneFeedVulkanFrontGpu PRIVATE "${NATIVE}/scene_feed/bridge_back.cpp" "${NATIVE}/scene_feed/vulkan_input_ring.cpp" "${NATIVE}/scene_feed/vulkan_observer.cpp")
+    target_sources(SceneFeedVulkanFrontGpu PRIVATE "${NATIVE}/scene_feed/bridge_back.cpp" "${NATIVE}/scene_feed/vulkan_input_ring.cpp" "${NATIVE}/scene_feed/vulkan_observer.cpp"
+        "${NATIVE}/scene_feed/vulkan_camera.cpp")
     # The input copy's shader, as the product compiles it: the same SDK's glslangValidator, its output pinned.
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     execute_process(COMMAND "${Python3_EXECUTABLE}" "${NATIVE}/xess/vulkan/generate_vk_input_shaders.py"
@@ -169,17 +188,32 @@ if(EXISTS "${VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
         target_include_directories(SceneFeedVulkanDlssParameters PRIVATE "${NATIVE}" "${VULKAN_INCLUDE_DIR}" "${STREAMLINE_ROOT}/external/ngx-sdk/include")
         add_test(NAME scenefeed-vulkan-dlss-parameters COMMAND SceneFeedVulkanDlssParameters)
     endif()
+    # vkcamera.1: every way a Vulkan game can hand its camera over, by a made-up game. No device and no graphics card.
+    add_executable(SceneFeedVulkanCameraRoutes vulkan_camera_routes_tests.cpp "${NATIVE}/scene_feed/vulkan_camera.cpp")
+    target_compile_features(SceneFeedVulkanCameraRoutes PRIVATE cxx_std_20)
+    target_compile_definitions(SceneFeedVulkanCameraRoutes PRIVATE ${SCENEFEED_DEFINITIONS})
+    target_include_directories(SceneFeedVulkanCameraRoutes PRIVATE "${NATIVE}" "${VULKAN_INCLUDE_DIR}")
+    target_compile_options(SceneFeedVulkanCameraRoutes PRIVATE /W4 /WX /utf-8)
+    add_test(NAME scenefeed-vulkan-camera-routes COMMAND SceneFeedVulkanCameraRoutes)
     add_test(NAME scenefeed-vulkan-front-gpu COMMAND SceneFeedVulkanFrontGpu)
     set_tests_properties(scenefeed-vulkan-front-gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 endif()
 add_test(NAME scenefeed-live-compose-warp COMMAND SceneFeedLiveComposeWarp)
+add_test(NAME scenefeed-vector-choice-warp COMMAND SceneFeedMotionTruthWarp --choice)
+add_test(NAME scenefeed-moving-things-warp COMMAND SceneFeedMotionTruthWarp --moving)
+# movers.2: with the motion measured where the composed one does not explain the picture.
+add_test(NAME scenefeed-measured-motion-warp COMMAND SceneFeedMotionTruthWarp --measured)
+# What it costs, on the graphics card: only by its name, on an idle machine.
+add_test(NAME scenefeed-measured-motion-cost COMMAND SceneFeedMotionTruthWarp --cost)
+set_tests_properties(scenefeed-measured-motion-cost PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 # With the debug layer where it is installed: every barrier the view records is checked.
 add_test(NAME scenefeed-layer-view-warp COMMAND SceneFeedLayerViewWarp)
 add_test(NAME scenefeed-opti-controls COMMAND SceneFeedOptiControls)
 add_test(NAME scenefeed-live-opti-warp COMMAND SceneFeedLiveOptiWarp)
 set_tests_properties(scenefeed-live-d3d11-warp scenefeed-live-d3d11-warp-single-threaded scenefeed-live-d3d12-warp
     scenefeed-live-d3d12-warp-debug-layer scenefeed-live-bridge-warp scenefeed-live-compose-warp scenefeed-layer-view-warp
-    scenefeed-live-opti-warp PROPERTIES SKIP_RETURN_CODE 77)
+    scenefeed-live-opti-warp scenefeed-vector-choice-warp scenefeed-moving-things-warp
+    scenefeed-measured-motion-warp PROPERTIES SKIP_RETURN_CODE 77)
 
 # A normal source-only configure still needs no product. Deployment checks
 # stage the exact unified binary away from any live game or user settings.

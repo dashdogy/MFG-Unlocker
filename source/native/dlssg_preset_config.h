@@ -22,6 +22,7 @@ struct Layout
     uintptr_t controlVtable = 0;
     Function create, evaluate, apply, report;
     uintptr_t configurationReturn = 0;
+    uintptr_t effective = 0;   // presetletter.1: FindEffective; 0: this build has none
 };
 
 inline bool Region(HMODULE module, uintptr_t address, size_t bytes, bool executable, bool writable = false) noexcept
@@ -137,6 +138,99 @@ inline bool Sections(HMODULE module, bool executable, Visitor visit) noexcept
             || !visit(reinterpret_cast<const uint8_t*>(base + sections[s].VirtualAddress), length)) return false;
     }
     return true;
+}
+
+// presetletter.1: a function that does nothing but read and answer: from its entry to the padding after it only the
+// instructions listed here, no call, no write outside its own stack frame and no branch out of it.
+inline bool ReadsOnly(HMODULE module, uintptr_t begin) noexcept
+{
+    constexpr uintptr_t kMost = 0x200;
+    if (!Region(module, begin, kMost, true)) return false;
+    uintptr_t farthest = begin;
+    for (auto address = begin; address - begin < kMost - 16;)
+    {
+        hde64s in{};
+        const auto length = hde64_disasm(reinterpret_cast<const void*>(address), &in);
+        if (!length || (in.flags & F_ERROR) || in.p_lock || in.p_rep || in.p_seg || in.p_67) return false;
+        if (in.opcode == 0xcc) return address > begin && farthest < address;
+        const auto next = address + length;
+        const bool registers = in.modrm_mod == 3;
+        const bool frame = in.modrm_mod != 3 && in.modrm_rm == 4 && in.sib_base == 4 && !in.rex_b;
+        uintptr_t target = 0;
+        bool known = false;
+        if (in.opcode == 0x0f)
+        {
+            known = in.opcode2 == 0x1f || in.opcode2 == 0xb6 || in.opcode2 == 0xb7;   // nop, movzx
+            if ((in.opcode2 & 0xf0) == 0x80) { known = true; target = next + static_cast<int32_t>(in.imm.imm32); }
+        }
+        else if ((in.opcode & 0xf0) == 0x70 || in.opcode == 0xeb) { known = true; target = next + static_cast<int8_t>(in.imm.imm8); }
+        else if (in.opcode == 0xe9) { known = true; target = next + static_cast<int32_t>(in.imm.imm32); }
+        else switch (in.opcode)
+        {
+        case 0x88: case 0x89: known = registers || frame; break;                              // mov to a register or the frame
+        case 0x80: case 0x81: case 0x83: known = registers || in.modrm_reg == 7; break;       // on a register, or cmp
+        case 0x8a: case 0x8b: case 0x8d: case 0x63:                                           // mov, lea, movsxd to a register
+        case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x84: case 0x85:                     // cmp, test
+        case 0x32: case 0x33: case 0x90: case 0xc3: known = true; break;                      // xor to a register, nop, ret
+        default: known = (in.opcode & 0xf0) == 0x50 || (in.opcode & 0xf0) == 0xb0; break;     // push, pop, mov of a constant
+        }
+        if (!known) return false;
+        if (target)
+        {
+            if (target < begin || target - begin >= kMost) return false;
+            farthest = std::max(farthest, target);
+        }
+        address = next;
+    }
+    return false;
+}
+
+// presetletter.1: 310.9.16's function that names the preset in use (1 A, 2 B, 3 C) in a feature's configuration, whether
+// the driver, the game or nobody asked for one. ReportOverrideStates logs its answer as "effective"; it keeps the
+// configuration, its third argument, in r12 and hands it on. Only the exact function, which asks two that only read.
+inline uintptr_t FindEffective(HMODULE module, const Function& report) noexcept
+{
+    constexpr uint8_t entry[]{0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x48,0x89,0x7c,0x24,0x18,0x55,
+        0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x8b,0xec,0x48,0x83,0xec,0x70,0x4d,0x8b,0xe0,0x48,0x8b,0xfa};
+    constexpr uint8_t body[]{0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0xf9,0xe8,0,0,0,0,
+        0x48,0x8b,0xcf,0x0f,0xb6,0xd8,0xe8,0,0,0,0,0x0f,0xb6,0xc8,0x84,0xdb,0x74,0x10,0xb8,2,0,0,0,
+        0x48,0x8b,0x5c,0x24,0x30,0x48,0x83,0xc4,0x20,0x5f,0xc3,0x48,0x8b,0x5c,0x24,0x30,0x84,0xc9,0xb8,1,0,0,0,
+        0xba,3,0,0,0,0x0f,0x45,0xc2,0x48,0x83,0xc4,0x20,0x5f,0xc3};
+    constexpr size_t firstCall = 13, secondCall = 24;
+    if (report.end <= report.begin || report.end - report.begin < sizeof(entry)
+        || memcmp(reinterpret_cast<void*>(report.begin), entry, sizeof(entry))) return 0;
+    uintptr_t found = 0;
+    unsigned calls = 0, configurations = 0;
+    if (!Walk(report, [&](const uint8_t* p, const hde64s& in) {
+        // r12 holds the configuration from the entry on: nothing else loads it (its pop ends the function).
+        if ((in.opcode == 0x8b || in.opcode == 0x8d) && in.rex_r && in.modrm_reg == 4) ++configurations;
+        if (in.opcode == 0x89 && in.modrm_mod == 3 && in.rex_b && in.modrm_rm == 4) ++configurations;
+        if (in.len != 5 || p[0] != 0xe8 || reinterpret_cast<uintptr_t>(p) < report.begin + 3
+            || memcmp(p - 3, "\x49\x8b\xcc", 3)) return true;   // mov rcx,r12
+        const auto target = Relative(p, 1, 5);
+        if (!Region(module, target, sizeof(body), true)) return true;
+        const auto* code = reinterpret_cast<const uint8_t*>(target);
+        for (size_t i = 0; i != sizeof(body); ++i)
+            if (code[i] != body[i] && !(i > firstCall && i <= firstCall + 4) && !(i > secondCall && i <= secondCall + 4)) return true;
+        ++calls;
+        found = target;
+        return true;
+    }) || calls != 1 || configurations != 1) return 0;
+    const auto* code = reinterpret_cast<const uint8_t*>(found);
+    return ReadsOnly(module, Relative(code + firstCall, 1, 5)) && ReadsOnly(module, Relative(code + secondCall, 1, 5))
+        ? found : 0;
+}
+
+// Its answer for a configuration the provider itself just handed to ReportOverrideStates; 0: none.
+inline uint32_t PresetInUse(uintptr_t effective, const void* configuration) noexcept
+{
+    if (!effective || !configuration) return 0;
+    __try
+    {
+        const uint32_t preset = reinterpret_cast<uint32_t (*)(const void*)>(effective)(configuration);
+        return preset <= 3 ? preset : 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
 inline Layout Discover(HMODULE module, void* reader) noexcept
@@ -268,6 +362,7 @@ inline Layout Discover(HMODULE module, void* reader) noexcept
                 && !memcmp(p - 5, "\xb9\xf1\x1d\xe4\x10", 5)) ++reportReads;
             return true;
         }) || configurationReads != 1 || reportReads != 1) return {};
+        result.effective = FindEffective(module, result.report);
         return result;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { return {}; }

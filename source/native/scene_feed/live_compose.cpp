@@ -21,6 +21,7 @@
 // completes. The caller retains ownership of the captures and the presentation image.
 #include "live_compose.h"
 #include "d3d12_fence.h"
+#include "movers.h"
 #include "single_module.h"
 #include "scene_feed_dxbc/compose.h"
 #include <wrl/client.h>
@@ -56,7 +57,7 @@ constexpr D3D12_RESOURCE_STATES kRest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RE
 constexpr uint32_t kRing = 3;
 constexpr uint32_t kBlocks = 32;
 constexpr uint32_t kViews = 9, kUnordered = 9, kBlockDescriptors = kViews + kUnordered;
-constexpr uint32_t kConstantsBytes = 1280; // one block's constants; constant buffers start on multiples of 256
+constexpr uint32_t kConstantsBytes = 1536; // one block's constants; constant buffers start on multiples of 256
 constexpr size_t kReadbacks = 8;
 // samples, noData, still, varied; the depth orientation's edges and steps, as stored and mirrored; then one sum
 // per hypothesis.
@@ -113,6 +114,12 @@ constexpr uint64_t kFillBytes = uint64_t(kFillWords) * 4, kFillReportBytes = uin
 // FILL_STAYED: past motionkeep.1's two (FILL_SEEN and FILL_VECTORS, 16 and 17).
 constexpr uint32_t kStayedWord = kFillCountsWord + 18;
 static_assert(kStayedWord < kLayersFoundWord);
+// camerasolve.1: the shader's SOLVE_* and TRUTH_* words. The solve's first 16 are the free fit as one more model.
+constexpr uint32_t kSolveWord = SOLVE_WORD, kTruthWord = TRUTH_WORD, kTruthBins = TRUTH_BINS;
+static_assert(kSolveWord == kFillCountsWord + 32 && kSolveWord % kModelWords == 0 && kFillLastWord % kModelWords == 0
+    && kTruthWord + 8 + 3 * kTruthBins <= kFillReportWords && kTruthBins == live_policy::kTruthBins && kTruthWord >= kSolveWord + 30);
+// Points a free fit has to have kept for what it says of the lens to be taken (live_policy::SampleLens).
+constexpr float kLensPoints = 256.0f;
 constexpr size_t kFillReadbacks = 4;
 // The marks of what stays put on the screen (StayCS) are carried on over a gap of up to this many frames without them.
 constexpr uint64_t kStayFrames = 30;
@@ -125,7 +132,8 @@ static_assert(live_policy::kAuditBlock == AUDIT_BLOCK && live_policy::kMaxHypoth
     && live_policy::kOrientEdgeShare == ORIENT_EDGE);
 
 // The shader's macros carry these; the orientation sums sit in words 4 to 7.
-static_assert(kSumWords == kHypothesisWord + live_policy::kMaxHypotheses && kHypothesisWord == 8);
+constexpr uint32_t kMoverWord = MOVER_WORD;
+static_assert(kMoverWord == kHypothesisWord + live_policy::kMaxHypotheses && kHypothesisWord == 8 && kSumWords == kMoverWord + 4);
 // A sample point adds at most 510 to a luma step sum (two differences of at most 255).
 static_assert(uint64_t(kMaxAuditSamples) * 510 <= UINT32_MAX);
 
@@ -134,7 +142,7 @@ struct Constants
 {
     uint32_t outputWidth, outputHeight, depthWidth, depthHeight;
     uint32_t velocityWidth, velocityHeight, lumaWidth, lumaHeight;
-    uint32_t sceneDepth, sceneMotion, decodeRules, hypotheses;   // decodeRules: 1 Decode::marker, 2 Decode::curve
+    uint32_t sceneDepth, sceneMotion, decodeRules, hypotheses;   // decodeRules: 1 Decode::marker, and Decode::curve from bit 1 on
     uint32_t columns, rows, spacing, anyMarker;
     uint32_t depthFlipped, velocityFlipped, orient, depthReversed;
     float decode[4];
@@ -145,11 +153,14 @@ struct Constants
     uint32_t fillFlags;          // 1 Inputs::fillPicture, 2 worldNear, 4 marks of what stays put (StayCS), 8 carried on
     float gameCamera[12];        // three rows: the game's ClipToPrevClip's 11 coefficients (Inputs::gameCamera), and 0
     uint32_t origins[4], pictureRect[4];
-    float pictureScale[4];       // [2]: luma texels to a tile of the picture's layers, 0 without them
+    float pictureScale[4];       // [2]: luma texels to a tile of the picture's layers, 0 without them; [3]: Inputs::edgeLines
+    float lens[4];               // Inputs::lensX, lensY; [2]: 1 with Inputs::turn
+    float turnStep[4];
+    uint32_t truth[4];           // [0]: Inputs::hide; [1]: 1 + Inputs::moverReading, 0 without what it needs
     float hypothesis[live_policy::kMaxHypotheses][4];
     uint32_t hypothesisFlags[live_policy::kMaxHypotheses][4];
 };
-static_assert(sizeof(Constants) == 256 + 32 * live_policy::kMaxHypotheses && sizeof(Constants) <= kConstantsBytes
+static_assert(sizeof(Constants) == 304 + 32 * live_policy::kMaxHypotheses && sizeof(Constants) <= kConstantsBytes
     && kConstantsBytes % 256 == 0);
 
 // The copy of one audited frame's sums, on its way back.
@@ -171,6 +182,7 @@ struct Readback
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint32_t otherWidth = 0, otherHeight = 0;
     DXGI_FORMAT otherFormat = DXGI_FORMAT_UNKNOWN;
+    uint32_t moverReading = UINT32_MAX;   // movers.1: the reading measured beside the camera
     bool measured{};       // the depth's orientation was measured
     // A fill report's frame: its number (Composer::frame_), its output texels, and whether its fit was judged against
     // the picture.
@@ -178,6 +190,10 @@ struct Readback
     uint64_t texels{};
     bool judged{};
     bool layered{};        // the picture's layers were looked for
+    // camerasolve.1: the frame's models count the depth in nearness, turned over from the game's (compose.hlsl, Column); the
+    // depth was read for the fit and its near end known, so that its free fit may tell the lens; the output's shape; measured.
+    bool nearDepth{}, lensTold{}, truth{};
+    double aspect{};
     uint32_t points{};     // the audit grid's sample points, with `measured`
 };
 
@@ -369,6 +385,7 @@ public:
     uint32_t CollectFill(FillReport& into) noexcept;
     void ResetHistory(bool resetCamera) noexcept;
     void ForgetCamera() noexcept;
+    void ForgetLens() noexcept;
 
 private:
     bool CreateLocked(ID3D12Device* device, const char*& why);
@@ -421,13 +438,18 @@ private:
     float fit_[11]{};
     uint64_t fitFrame_{};
     bool fitKnown_{};
+    // camerasolve.1: the lens the free fits tell, and whether the last solved frame's models counted the depth turned over.
+    live_policy::LensEstimate lens_;
+    bool nearDepthLast_{};
     ComPtr<ID3D12Fence> fence_;
     uint64_t signalled_{};
     std::array<uint64_t, kBlocks> blockFence_{};
     ComPtr<ID3D12CommandQueue> queue_; // the queue Submitted last named: Destroy waits for it
 
     ComPtr<ID3D12Resource> outputDepth_[kRing], outputMotion_[kRing];
-    uint32_t outputWidth_{}, outputHeight_{};
+    uint32_t outputWidth_{}, outputHeight_{}, outputSizes_{};
+    movers::Stage movers_;           // movers.2: runs last, on what the frame came to
+    uint32_t measured_{};            // the frames it looked at since CollectFill
     // Inputs::screenFlipped's outputs, made the first time a frame asks for them.
     ComPtr<ID3D12Resource> screenDepth_[kRing], screenMotion_[kRing];
     uint32_t screenWidth_{}, screenHeight_{};
@@ -659,6 +681,7 @@ bool Composer::CreateLocked(ID3D12Device* device, const char*& why)
         why = "fence";
         return false;
     }
+    movers_.Offer(device, serialize, kBlocks);
     device_ = device;
     return true;
 }
@@ -699,6 +722,8 @@ bool Composer::DestroyLocked() noexcept
     coarse_[1].Reset();
     stay_[0].Reset();
     stay_[1].Reset();
+    movers_.Destroy();
+    measured_ = 0;
     for (Readback& readback : readbacks_)
         readback = Readback{};
     for (Readback& readback : fillReadbacks_)
@@ -746,6 +771,7 @@ bool Composer::DestroyLocked() noexcept
     fillRanLast_ = false;
     fitKnown_ = false;
     fitFrame_ = 0;
+    nearDepthLast_ = false;
     submitted_ = true;
     return true;
 }
@@ -788,6 +814,8 @@ bool Composer::EnsureOutputsLocked(uint32_t width, uint32_t height)
     }
     outputWidth_ = width;
     outputHeight_ = height;
+    // feeddynamic.1: one for every size of the dynamic mode.
+    if (++outputSizes_ > 40 && outputSizes_ % 100) return true;
     Log(L"outputs %ux%u depth_format=%u motion_format=%u", width, height, static_cast<unsigned>(kDepthFormat),
         static_cast<unsigned>(kMotionFormat));
     return true;
@@ -1034,7 +1062,17 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
     const bool fillAsked = in.fill && sceneMotion && sceneDepth && scene->depthFresh && scene->reversedKnown;
     // The game's own camera this frame (ue4view.1): it stands in for the fit, and goes to the generator.
     // Not one read at the draws into a target that holds nothing (flat2d.3, Inputs::depthEmpty): it is not a scene's.
-    const bool gameCamera = in.gameCamera && scene && scene->gameCameraKnown && !in.depthEmpty;
+    // camerasolve.1: the shaders count a standard depth in nearness (compose.hlsl, Column), wherever its near end is known.
+    const bool nearDepth = sceneDepth && scene->depthFresh && scene->reversedKnown && !scene->reversed;
+    float gameColumns[11]{};
+    if (in.gameCamera && scene && scene->gameCameraKnown)
+        std::memcpy(gameColumns, scene->gameCamera, sizeof(gameColumns));
+    const bool gameCamera = in.gameCamera && scene && scene->gameCameraKnown && !in.depthEmpty
+        && (!nearDepth || live_policy::MirrorCameraDepth(gameColumns, gameColumns, true));
+    // The game's proven vectors, hidden and measured against (Inputs::hide): all of them only where they are not the motion,
+    // some of them only where the rest is.
+    const bool truth = in.hide != live_policy::HideVectors::eNone && velocity && scene->velocityFresh && decodable
+        && sceneMotion == (in.hide == live_policy::HideVectors::eTiles);
     // The picture camera (floor.1): no vectors of the game's this frame, the camera's motion solved from the picture.
     const bool pictureAsked = in.motion == live_policy::MotionSource::ePicture;
 
@@ -1123,6 +1161,10 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
     const bool freshDepth = sceneDepth && scene->depthFresh;
     const bool fitDepth = fill || (picture && freshDepth);
     const bool nearnessKnown = fill || (picture && freshDepth && scene->reversedKnown);
+    // camerasolve.1: the camera solved for its own six numbers. A depth whose near end is not known says nothing of a move.
+    const bool lensKnown = solved && !gameCamera && in.lensX > 0.0f && in.lensY > 0.0f && std::isfinite(in.lensX)
+        && std::isfinite(in.lensY) && (nearnessKnown || !fitDepth);
+    const bool turnKnown = lensKnown && in.turnKnown && std::isfinite(in.turn[0]) && std::isfinite(in.turn[1]) && std::isfinite(in.turn[2]);
     // Judged (and the checks that read the picture) only with this frame's luma, which the game's camera goes without.
     const bool judged = solved && luma && fillHistory_;
     // The picture's layers (flat2d.1): only where nothing else tells one part of the picture from another.
@@ -1146,6 +1188,13 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
     const bool screen = in.screenFlipped;
     if (screen && !EnsureScreenOutputsLocked(width, height))
         return Refuse("output_allocation");
+    const bool moving = in.movers && luma && sceneDepth && scene->depthFresh && scene->reversedKnown && !in.depthMissed
+        && movers_.Ensure(lumaWidth, lumaHeight, [this](ComPtr<ID3D12Resource>& texture) { RetireLocked(texture); });
+    if (!moving)
+        movers_.Forget();
+    // Without it the frames go out as they are composed.
+    if (movers_.TakeRefusal())
+        Log(L"the motion of what moves of itself cannot be measured: its passes were not made");
 
     const uint32_t block = static_cast<uint32_t>(frame_ % kBlocks), ring = static_cast<uint32_t>(frame_ % kRing);
     ID3D12Resource* const depthOut = outputDepth_[ring].Get();
@@ -1159,7 +1208,7 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
     ID3D12Resource* const stayNow = marks ? stay_[stayNext_].Get() : nullptr;
     ID3D12Resource* const stayBefore = marked ? stay_[stayNext_ ^ 1u].Get() : nullptr;
     WriteViewsLocked(block, foundDepth ? depth : nullptr, foundDepth ? scene->depthRead : DXGI_FORMAT_UNKNOWN,
-        sceneMotion || compare ? velocity : nullptr, velocity ? scene->velocityFormat : DXGI_FORMAT_UNKNOWN,
+        sceneMotion || compare || truth ? velocity : nullptr, velocity ? scene->velocityFormat : DXGI_FORMAT_UNKNOWN,
         luma ? in.color : nullptr, image.Format, lumaNow, lumaBefore, depthOut, motionOut, depthScreen, motionScreen,
         coarseNow, coarseBefore, stayNow, stayBefore);
 
@@ -1189,15 +1238,29 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
         constants.pictureScale[1] = 1.0f / float(image.Height);
     }
     constants.pictureScale[2] = layered ? float(layerTile) : 0.0f;
+    constants.pictureScale[3] = in.edgeLines ? 1.0f : 0.0f;
     constants.sceneDepth = sceneDepth ? 1 : 0;
     constants.sceneMotion = sceneMotion ? 1 : 0;
-    constants.decodeRules = (in.decode.marker ? 1u : 0u) | (in.decode.curve ? 2u : 0u);
+    constants.decodeRules = (in.decode.marker ? 1u : 0u) | (in.decode.curve << 1);
     constants.hypotheses = compare ? hypotheses : 0;
     constants.columns = summed ? columns : 0;
     constants.rows = summed ? rows : 0;
     constants.spacing = spacing;
     constants.depthFlipped = sceneDepth && in.depthFlipped ? 1 : 0;
-    constants.velocityFlipped = sceneMotion && in.decode.flipped ? 1 : 0;
+    constants.velocityFlipped = (sceneMotion || truth) && in.decode.flipped ? 1 : 0;
+    constants.truth[0] = truth ? static_cast<uint32_t>(in.hide) : 0;
+    const bool movers = compare && gameCamera && sceneDepth && in.moverReading < hypotheses;
+    constants.truth[1] = movers ? in.moverReading + 1 : 0;
+    if (lensKnown)
+    {
+        constants.lens[0] = in.lensX;
+        constants.lens[1] = in.lensY;
+    }
+    if (turnKnown)
+    {
+        constants.lens[2] = 1.0f;
+        std::memcpy(constants.turnStep, in.turn, sizeof(in.turn));
+    }
     constants.orient = measure ? 1 : 0;
     // The same convention must describe the shader's far value and the generator's projection.
     // No synthetic plane may turn on sceneDepth, fitDepth, nearness or depth-based audits.
@@ -1210,7 +1273,9 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
     constants.nearnessKnown = nearnessKnown ? 1.0f : 0.0f;
     constants.fill = fill ? 1 : picture ? 2 : 0;
     constants.fillJudged = judged ? 1 : 0;
-    constants.fillContinued = solved && fillRanLast_ ? 1 : 0;
+    // Models that count the depth the other way are nothing to go on with (its near end only just became known).
+    const bool sameDepth = nearDepthLast_ == (nearnessKnown && nearDepth);
+    constants.fillContinued = solved && fillRanLast_ && sameDepth ? 1 : 0;
     constants.coarseWidth = coarseWidth;
     constants.coarseHeight = coarseHeight;
     constants.coarseStep = coarseStep;
@@ -1226,8 +1291,8 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
     constants.jitterStep[0] = std::isfinite(in.jitterStepX) ? in.jitterStepX : 0.0f;
     constants.jitterStep[1] = std::isfinite(in.jitterStepY) ? in.jitterStepY : 0.0f;
     if (gameCamera)
-        std::memcpy(constants.gameCamera, scene->gameCamera, sizeof(scene->gameCamera));
-    if (sceneMotion)
+        std::memcpy(constants.gameCamera, gameColumns, sizeof(gameColumns));
+    if (sceneMotion || truth)
     {
         // live_policy::Decode gives pixels at the velocity texture's size; the output may be another.
         constants.decode[0] = in.decode.biasX;
@@ -1239,14 +1304,15 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
     {
         for (uint32_t index = 0; index < hypotheses; ++index)
         {
-            const live_policy::Decode decode = live_policy::DecodeOf(in.hypotheses[index], scene->velocityWidth, scene->velocityHeight);
+            const live_policy::Decode decode = live_policy::DecodeOf(in.hypotheses[index], scene->velocityWidth, scene->velocityHeight,
+                in.vectorOffsetX, in.vectorOffsetY);
             constants.hypothesis[index][0] = decode.biasX;
             constants.hypothesis[index][1] = decode.biasY;
             constants.hypothesis[index][2] = decode.scaleX * static_cast<float>(lumaWidth) / static_cast<float>(scene->velocityWidth);
             constants.hypothesis[index][3] = decode.scaleY * static_cast<float>(lumaHeight) / static_cast<float>(scene->velocityHeight);
             constants.hypothesisFlags[index][0] = decode.marker ? 1 : 0;
             constants.hypothesisFlags[index][1] = decode.flipped ? 1 : 0;
-            constants.hypothesisFlags[index][2] = decode.curve ? 1 : 0;
+            constants.hypothesisFlags[index][2] = decode.curve;
             if (decode.marker)
                 constants.anyMarker = 1;
         }
@@ -1269,6 +1335,7 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
         const auto& d = scene->otherDepth;
         const auto& v = scene->otherVelocity;
         Constants other = constants;
+        other.truth[1] = 0;
         other.orient = testDepth ? 1u : 0u;
         other.depthReversed = d.reversed;
         other.depthWidth = testDepth ? d.width : 1;
@@ -1281,9 +1348,9 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
         other.origins[3] = testVelocity ? v.top : 0;
         other.anyMarker = 0;
         live_policy::Hypothesis readings[live_policy::kMaxHypotheses]{};
-        other.hypotheses = otherCount = testVelocity ? live_policy::BuildHypotheses(v.format,readings) : 0;
+        other.hypotheses = otherCount = testVelocity ? live_policy::BuildHypotheses(v.format,readings,in.own) : 0;
         for (uint32_t i = 0; i < otherCount; ++i) {
-            const auto decode = live_policy::DecodeOf(readings[i],v.width,v.height);
+            const auto decode = live_policy::DecodeOf(readings[i],v.width,v.height,in.vectorOffsetX,in.vectorOffsetY);
             other.hypothesis[i][0] = decode.biasX;
             other.hypothesis[i][1] = decode.biasY;
             other.hypothesis[i][2] = decode.scaleX * float(lumaWidth) / float(v.width);
@@ -1472,12 +1539,50 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
         list->ResourceBarrier(1, barriers);
     }
 
+    // movers.2: with its own heap and root signature, so behind every pass of the composer's.
+    if (moving)
+    {
+        scene_feed::movers::Frame moved;   // (`movers` is movers.1's word for something else here)
+        moved.depth = depthOut;
+        moved.motion = motionOut;
+        moved.motionScreen = motionScreen;
+        moved.luma = lumaNow;
+        moved.models = fill_.Get();
+        if (sceneMotion && in.hide == live_policy::HideVectors::eNone)
+        {
+            moved.vectors = velocity;
+            moved.vectorFormat = scene->velocityFormat;
+            moved.vectorWidth = scene->velocityWidth;
+            moved.vectorHeight = scene->velocityHeight;
+            moved.vectorLeft = scene->velocityLeft;
+            moved.vectorTop = scene->velocityTop;
+            moved.vectorMarker = in.decode.marker != 0;
+            moved.vectorFlipped = in.decode.flipped != 0;
+            moved.vectorCurve = in.decode.curve;
+            std::copy(std::begin(constants.decode), std::end(constants.decode), moved.decode);
+        }
+        moved.modelWords = kFillReportWords;
+        moved.width = width;
+        moved.height = height;
+        moved.lumaWidth = lumaWidth;
+        moved.lumaHeight = lumaHeight;
+        moved.reversed = reversed;
+        moved.follows = fillHistory_;
+        moved.jitterX = constants.jitterStep[0];
+        moved.jitterY = constants.jitterStep[1];
+        moved.block = block;
+        moved.number = frame_;
+        if (movers_.Record(list, moved))
+            ++measured_;
+    }
+
     // ---- the frame is recorded
     if (summed)
     {
         Readback& slot = readbacks_[static_cast<size_t>(readback)];
         slot.state = Readback::State::eRecorded;
         slot.hypotheses = compare ? hypotheses : 0;
+        slot.moverReading = movers ? in.moverReading : UINT32_MAX;
         slot.measured = measure;
         slot.points = measure ? columns * rows : 0;
         slot.depthKey = measure ? scene->depthKey : 0;
@@ -1501,12 +1606,18 @@ bool Composer::RecordLocked(ID3D12GraphicsCommandList* list, const Inputs& in, l
         slot.texels = uint64_t(width) * height;
         slot.judged = judged;
         slot.layered = layered;
+        slot.nearDepth = nearnessKnown && nearDepth;
+        slot.lensTold = nearnessKnown && fitDepth && !gameCamera;
+        slot.truth = truth;
+        slot.aspect = double(width) / double(height);
         fillRecorded_ = fillReadback;
     }
     history_ = luma; // without a luma of this frame the next one has nothing to be compared with
     fillHistory_ = luma;
     coarseHistory_ = coarse;
     fillRanLast_ = solved;
+    if (solved)
+        nearDepthLast_ = nearnessKnown && nearDepth;
     if (luma)
         lumaNext_ ^= 1u;
     if (marks)
@@ -1697,6 +1808,14 @@ uint32_t Composer::Collect(live_policy::AuditPair* pairs, uint32_t capacity) noe
             }
             for (uint32_t index = 0; index < oldest->hypotheses && index < live_policy::kMaxHypotheses; ++index)
                 pair.warped[index] = words[kHypothesisWord + index];
+            pair.moverReading = oldest->moverReading;
+            if (pair.moverReading != UINT32_MAX)
+            {
+                pair.movers = words[kMoverWord];
+                pair.moverStill = words[kMoverWord + 1];
+                pair.moverRead = words[kMoverWord + 2];
+                pair.moverCamera = words[kMoverWord + 3];
+            }
             pair.depthKey = oldest->depthKey;
             pair.velocityKey = oldest->velocityKey;
             pair.velocityWidth = oldest->width;
@@ -1742,6 +1861,7 @@ uint32_t Composer::CollectFill(FillReport& into) noexcept
         std::lock_guard lock(mutex_);
         if (!created_.load(std::memory_order_relaxed))
             return 0;
+        into.measured += std::exchange(measured_, 0u);
         const uint64_t done = fence_->GetCompletedValue();
         if (done == UINT64_MAX)
         {
@@ -1779,7 +1899,7 @@ uint32_t Composer::CollectFill(FillReport& into) noexcept
                 || uint64_t(words[counts + 1]) + words[counts + 9] > words[counts + 2]
                 || uint64_t(words[counts + 10]) > readback.texels || words[counts + 11] > words[counts + 10]
                 || words[counts + 15] > words[counts + 10] || words[kStayedWord] > words[counts + 9]
-                || words[counts + 3] > kJudgeColumns * kJudgeRows)
+                || words[counts + 3] > kJudgeColumns * kJudgeRows || words[kSolveWord + 16] > 2)
                 continue;
             ++frames;
             ++into.frames;
@@ -1818,6 +1938,45 @@ uint32_t Composer::CollectFill(FillReport& into) noexcept
                 into.motion += real(last + 14);
                 into.nearest = real(counts + 0);
             }
+            // camerasolve.1: which solve the frame took, how the two agreed while the camera moved, and what the free fit tells of
+            // the lens (its models are kept in nearness, which is the reversed depth's way).
+            if (words[kSolveWord + 20] && !held)
+            {
+                const uint32_t took = words[kSolveWord + 16];
+                if (words[last + 11]) ++(took == 0 ? into.solvedFree : took == 1 ? into.solvedRigid : into.solvedMove);
+                if (words[kSolveWord + 17] && real(last + 14) >= 1.0f)
+                {
+                    ++into.met;
+                    if (words[kSolveWord + 18]) ++into.refused;
+                    into.apart += real(kSolveWord + 19);
+                }
+                if (readback.lensTold && words[kSolveWord + 11] && kept >= kLensPoints)
+                {
+                    float fitted[11]{};
+                    for (uint32_t k = 0; k < 11; ++k) fitted[k] = real(kSolveWord + k);
+                    lens_.Add(live_policy::SampleLens(fitted, true, readback.aspect));
+                }
+            }
+            into.alongPlaces += words[kSolveWord + 24];
+            into.along += double(static_cast<int32_t>(words[kSolveWord + 25])) / 4.0;
+            into.alongCamera += double(words[kSolveWord + 26]) / 4.0;
+            into.alongGame += double(words[kSolveWord + 27]) / 4.0;
+            into.alongX += double(static_cast<int32_t>(words[kSolveWord + 28])) / 4.0;
+            into.alongCameraX += double(words[kSolveWord + 29]) / 4.0;
+            if (readback.truth && words[kTruthWord + 1] <= words[kTruthWord])
+            {
+                ++into.truthFrames;
+                if (words[kSolveWord + 20]) ++into.truthSolved;
+                into.truthTexels += words[kTruthWord];
+                into.truthMoving += words[kTruthWord + 1];
+                into.truthStirred += words[kTruthWord + 2];
+                into.truthMiss += double(words[kTruthWord + 3]) / 8.0;
+                into.truthFreeMiss += double(words[kTruthWord + 4]) / 8.0;
+                into.truthMoved += double(words[kTruthWord + 5]) / 8.0;
+                for (uint32_t set = 0; set < 3; ++set)
+                    for (uint32_t bin = 0; bin < kTruthBins; ++bin)
+                        into.truthBins[set][bin] += words[kTruthWord + 8 + set * kTruthBins + bin];
+            }
             // The newest fit that held, for the generator (FeedFrame::camera); a held frame's is the last one that held.
             if (words[last + 11] && (!fitKnown_ || readback.frame > fitFrame_))
             {
@@ -1828,6 +1987,8 @@ uint32_t Composer::CollectFill(FillReport& into) noexcept
                     coefficients[k] = real(last + k);
                     finite = finite && std::isfinite(coefficients[k]);
                 }
+                // camerasolve.1: back to the depth as the game stores it, where that form can say it.
+                if (finite && readback.nearDepth) finite = live_policy::MirrorCameraDepth(coefficients, coefficients);
                 if (finite)
                 {
                     std::memcpy(fit_, coefficients, sizeof(fit_));
@@ -1845,6 +2006,7 @@ uint32_t Composer::CollectFill(FillReport& into) noexcept
             if (words[counts + 6])
                 ++into.used;
         }
+        into.lensFov = lens_.Steady() ? static_cast<float>(lens_.FovY()) : 0.0f;
         return frames;
     }
     catch (...)
@@ -1864,6 +2026,7 @@ void Composer::DropFitsLocked() noexcept
     fillRanLast_ = false;
     fitKnown_ = false;
     fitFrame_ = 0;
+    nearDepthLast_ = false;
     stayKnown_ = false;
     // A pending fit cannot become the first camera of a different scene or queue.
     for (Readback& readback : fillReadbacks_) readback.state = Readback::State::eFree;
@@ -1876,6 +2039,16 @@ void Composer::ForgetCamera() noexcept
     {
         std::lock_guard lock(mutex_);
         DropFitsLocked();
+    }
+    catch (...) {}
+}
+
+void Composer::ForgetLens() noexcept
+{
+    try
+    {
+        std::lock_guard lock(mutex_);
+        lens_ = live_policy::LensEstimate{};
     }
     catch (...) {}
 }
@@ -1961,5 +2134,11 @@ void ForgetCamera() noexcept
 {
     if (Composer* const composer = TheComposer())
         composer->ForgetCamera();
+}
+
+void ForgetLens() noexcept
+{
+    if (Composer* const composer = TheComposer())
+        composer->ForgetLens();
 }
 }

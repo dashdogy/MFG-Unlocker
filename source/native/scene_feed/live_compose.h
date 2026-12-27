@@ -60,6 +60,12 @@ struct Inputs
     bool audit = false;
     const live_policy::Hypothesis* hypotheses = nullptr;
     uint32_t hypothesisCount = 0;
+    live_policy::Bias own = live_policy::Bias::eNone;   // BuildHypotheses': the alternative's readings are of the same set
+    // respawn.1: this frame's camera offset where the vectors hold it (live_policy::DecodeOf), for the readings compared.
+    float vectorOffsetX = 0.0f, vectorOffsetY = 0.0f;
+    // movers.1: with the audit, the reading measured beside the camera's motion where it has a vector (AuditPair::moverReading).
+    // Needs the game's own camera and the scene's depth this frame; UINT32_MAX, or without them: none.
+    uint32_t moverReading = UINT32_MAX;
     // Measure which way up the scene's depth is this frame (live_policy::Orientation; AuditPair::orient comes back
     // through Collect). Needs the image, and a depth capture written for this frame whose direction is known.
     bool orient = false;
@@ -82,6 +88,10 @@ struct Inputs
     // With the picture camera, on a frame without the scene's depth or the game's own camera: the picture's layers
     // (above; [SceneFeed] PictureLayers). Needs the luma of the frame before, as the light check does.
     bool layers = false;
+    // movers.2: after everything else, where the composed motion does not explain the picture, the motion measured there
+    // (movers.h; [SceneFeed] MeasuredMotion): for what moves of itself without a vector of the game's, and for vectors that lack
+    // the camera's part. Needs the image, and this frame's depth of known direction.
+    bool movers = false;
     // The scene's depth target was found to hold nothing (live_policy::DepthContents): it is measured (with `orient`)
     // and not used, and the frame is composed as one without the scene's depth.
     bool depthEmpty = false;
@@ -101,11 +111,29 @@ struct Inputs
     // the places alone that do not stay put on the screen); and the
     // generator is given it for this very frame (FeedFrame::camera, cameraAge 0), with or without the fill.
     bool gameCamera = false;
+    // camerasolve.1, for the frames a camera is solved on (the fill's, the picture camera's): the scene's lens, its focal
+    // lengths in NDC (1 / tan of half its angle, across and down), 0 where it is not known. The camera is then solved for the
+    // six numbers its motion has, beside the free fit's eleven, and taken while it puts the points where the free fit does
+    // (compose.hlsl, "the camera's own six numbers"). Needs to know which end of the depth is near, or to have no depth.
+    float lensX = 0.0f, lensY = 0.0f;
+    // With it: how the game's own camera turned since the frame before (live_policy::CameraTurn), in the composer's rows. Only
+    // the camera's move is solved then.
+    bool turnKnown = false;
+    float turn[3]{};
+    // camerasolve.1, a diagnostic ([SceneFeed] IgnoreVelocity): the game's vectors are not used (all of them: `motion` is then
+    // what a game without vectors gets; or every other tile's, with `motion` eVelocity) but measured against, read with
+    // `decode`, which has to be a proven reading of this frame's velocity: how far what was written in their place is off
+    // (FillReport::truth*).
+    live_policy::HideVectors hide = live_policy::HideVectors::eNone;
     // gameinputs.6: the picture's own sub-pixel shift from the frame recorded last to this one, in output pixels (+X
     // right, +Y down): where a point sat in that picture minus where it sits in this one, from the jitter each was drawn
     // with (the jitter DLSS is told; live.cpp FrameJitterLocked). Every comparison with the picture before takes it in,
     // and the picture camera takes it out of what it measured. Zero while nothing is jittered.
     float jitterStepX = 0.0f, jitterStepY = 0.0f;
+    // jitteredge.1: the scene was drawn through a viewport the feed moved by part of a pixel (live_policy::OwnJitter), which
+    // leaves its targets' last column or row undrawn (edge_lines.h). The depth and the vectors of both are read from the
+    // lines beside them, so nothing written, fitted or judged takes the cleared values there for the scene's.
+    bool edgeLines = false;
     // optiinput.5: how old (in recorded frames) the newest fit that came back may be and still go to the generator
     // (FeedFrame::cameraKnown); 0 is the composer's own limit. OptiScaler's queue gives the fits back several frames
     // later than the feed's own seats (live_policy::kOptiCameraFitFrames). optiinput.6: set, a camera solved on this
@@ -142,6 +170,31 @@ struct FillReport
     uint32_t layered = 0;         // frames the picture's layers were looked for on (Inputs::layers)
     uint64_t layers = 0;          // the layers found on them
     uint64_t layerTexels = 0;     // output texels given a layer's motion rather than the camera's
+    // camerasolve.1. Frames a camera was solved on by the solve they took: the free fit, the camera's six numbers, or its move
+    // alone with the game's own turn. Of the frames the camera moved the picture by a pixel or more, those both solves held on,
+    // and those the free fit was taken on because the two put the points too far apart; and the sum of how far apart, pixels.
+    uint32_t solvedFree = 0, solvedRigid = 0, solvedMove = 0;
+    uint32_t met = 0, refused = 0;
+    double apart = 0.0;
+    // The lens's vertical field of view as the free fits of turning frames tell it, radians; 0 while they do not agree yet.
+    float lensFov = 0.0f;
+    uint32_t measured = 0;        // movers.2: frames whose motion was looked at once more (Inputs::movers), as they were recorded
+    // tracedturns.1. On frames with the game's own camera, over every eighth texel each way that the camera moved by 2 to 32
+    // pixels and the game wrote a vector for: how many, and the sums of vector times camera, camera times itself and vector times
+    // itself. along / alongCamera is how long the vectors are for the camera's motion (1: as long), and along over the root of
+    // the other two how well they agree but for that (1: they point the same way and differ by one factor at most).
+    uint64_t alongPlaces = 0;
+    double along = 0.0, alongCamera = 0.0, alongGame = 0.0;
+    double alongX = 0.0, alongCameraX = 0.0;   // heightunits.1: of the first two, the part across the picture
+    // The measurement against the game's hidden vectors (Inputs::hide), over every other texel each way: frames measured, and of
+    // them those a camera was solved on; texels with a vector of the game's, those that moved by a pixel or more, and of the
+    // rest those given a pixel or more. Over the moving ones, in pixels: the sums of how far off what was written is, how far off
+    // the free fit's camera alone (on the solved frames), and how far they moved (each no more than 32), and how many are how far off
+    // (live_policy::TruthWithin): what was written, the free fit's camera, nothing at all.
+    uint32_t truthFrames = 0, truthSolved = 0;
+    uint64_t truthTexels = 0, truthMoving = 0, truthStirred = 0;
+    double truthMiss = 0.0, truthFreeMiss = 0.0, truthMoved = 0.0;
+    uint64_t truthBins[3][live_policy::kTruthBins]{};
 };
 
 // Device objects (pipelines, a ring of output textures, readback buffers). Called from the presenting thread.
@@ -171,4 +224,6 @@ void ResetHistory(bool resetCamera = true) noexcept;
 // depthmiss.1: the camera's fits alone, those on their way back with them. The picture of the frame before stays, so the
 // next frame can still be measured against it.
 void ForgetCamera() noexcept;
+// camerasolve.1: what the free fits told of the lens so far (FillReport::lensFov) is dropped: it did not fit the points.
+void ForgetLens() noexcept;
 }

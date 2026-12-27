@@ -38,7 +38,10 @@ enum class State : uint32_t { NotAttempted = 0, Active = 1, Unavailable = 2, Dis
 // caller's lock.
 // providerModule: the libxess_fg image whose CreateComputePipelineState calls are recognized.
 // fatbin: the kernels (embedded RCDATA, verified by the caller). Idempotent on the same device;
-// a later different device is refused (its contexts keep the DXIL port). A device another module
+// a later different device is refused (its contexts keep the DXIL port). xefgcopy.1: a second image on that device is
+// recognized too (OptiScaler's shared libxess_fg and the Nvngx providers' own copy), a third is refused
+// ("other_provider_image"). adoptProviderLists: the image is XeFG's own output, whose command lists the route adopts;
+// false: an Nvngx provider's. A device another module
 // wraps (ReShade, Streamline, Special K) is resolved to the runtime's device under it; the route then
 // works on that device's own lists and tables, which the wrapper forwards the provider's calls to, and
 // never writes the wrapper's. A wrapper it cannot see through is refused ("wrapped_device").
@@ -90,7 +93,8 @@ void Disable(const char* reason) noexcept;
 // wrapper's), which lists always keep. On by default.
 void SetStackRecognition(bool enabled) noexcept;
 
-// No provider context remains: release the recognized pipeline states, give the provider's own list
+// No context of XeFG's own output remains: release the recognized pipeline states but those of the Nvngx providers'
+// contexts (ForgetPipelines releases them, by token), give the provider's own list
 // tables their originals back and release those lists. The device hooks (and a shared table of a
 // system runtime) stay installed and pass every call through until new layers appear.
 void ForgetLayers() noexcept;

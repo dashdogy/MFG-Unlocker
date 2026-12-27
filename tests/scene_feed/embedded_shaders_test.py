@@ -9,8 +9,9 @@ import sys
 EXPECTED = set("""
     ComposeCS LumaCS AuditCS FitCS SolveCS JudgeCS DecideCS GameCameraCS CoarseCS FlowCS StayCS
     LayerVoteCS LayerTakeCS LayerCostCS LayerPickCS
-    CameraCS DepthCS DepthMSCS CompareCS ScreenVS CleanPS RestorePS SeedCS
+    CameraCS DepthCS DepthMSCS VectorsCS CompareCS ScreenVS CleanPS RestorePS EnlargeVS EnlargePS InterfacePS SeedCS
     ShowVS ShowPS ShowDecodedPS StretchVS StretchPS EncodePS CopyCS ViewVS ViewPS
+    MoverPrepareCS MoverJudgeCS MoverSeekCS MoverSpreadCS MoverSettleCS MoverTakeCS MoverFillCS MoverPickCS MoverTidyCS MoverApplyCS
 """.split())
 
 

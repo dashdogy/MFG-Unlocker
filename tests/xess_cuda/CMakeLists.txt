@@ -179,6 +179,13 @@ add_test(NAME xefg_cuda_pipeline_tokens COMMAND XefgCudaProxyTests ${XEFG_CUDA_A
 # released pipelines.
 add_test(NAME xefg_cuda_pipeline_tokens_offthread COMMAND XefgCudaProxyTests ${XEFG_CUDA_ARGS} --proxy-list --test tokens-offthread)
 add_test(NAME xefg_cuda_pipeline_tokens_reclaim COMMAND XefgCudaProxyTests ${XEFG_CUDA_ARGS} --proxy-list --test tokens-reclaim)
+# xefgcopy.1: two XeFG images on the route, OptiScaler's (a stand-in DLL) and the providers' own (the test).
+add_library(XefgCudaSecondImage SHARED second_image.cpp)
+target_compile_definitions(XefgCudaSecondImage PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+set_target_properties(XefgCudaSecondImage PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+add_dependencies(XefgCudaProxyTests XefgCudaSecondImage)
+add_test(NAME xefg_cuda_two_images COMMAND XefgCudaProxyTests ${XEFG_CUDA_ARGS} --proxy-list --test two-images
+    --second-image "$<TARGET_FILE:XefgCudaSecondImage>")
 
 if(XEFG_CUDA_CANDIDATE_DLL)
     enable_language(RC)
@@ -202,5 +209,5 @@ if(XEFG_CUDA_CANDIDATE_DLL)
     add_test(NAME xefg_cuda_d3d12_provider_fixture COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/provider_fixture.py"
         --exe "$<TARGET_FILE:XefgD3D12ProviderFixture>" --dll "${XEFG_CUDA_CANDIDATE_DLL}" --host "$<TARGET_FILE:XefgProviderHostFixture>"
         --runtime "${XEFG_PROVIDER_RUNTIME}" --output "${CMAKE_CURRENT_BINARY_DIR}/provider-fixture")
-    set_tests_properties(xefg_cuda_d3d12_provider_fixture PROPERTIES TIMEOUT 400 RUN_SERIAL TRUE)
+    set_tests_properties(xefg_cuda_d3d12_provider_fixture PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
 endif()

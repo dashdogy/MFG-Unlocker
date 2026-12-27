@@ -47,16 +47,33 @@ inline bool Invert(const double in[4][4], double out[4][4]) noexcept
 }
 
 // ClipToPrevClip and PrevClipToClip from the composer's fit (live::FeedFrame::camera), so the transpose of the
-// column-vector matrix the fit is. The fit gives x', y' and w'; the depth row carries this frame's depth over (z' = d),
-// which the vectors cannot tell. Mirrored in y when the generator reads the copies turned the presented image's way
-// up (S M S, S = diag(1, -1, 1, 1)). False: the fit has no inverse; the frame is told the camera stood still.
-inline bool FittedCamera(const float camera[11], bool screen, float toPrevious[16], float fromPrevious[16]) noexcept
+// column-vector matrix the fit is. The fit gives x', y' and w', w' over its own constant; the depth row follows from it and
+// from how depth is stored. With the far end at 0 (`inverted`) depth is the near plane's distance over the point's, so z' = d
+// is the frame before's depth once it is over w'. With the far end at 1 depth is one less that, and w' was made one at the near
+// plane, not at the far end: z' = d put a wall at 1.13 as one walks back from it and at 0.70 towards it, where it was at
+// 0.95 (skyrim.4). DLSS-G then enlarged every generated frame by 2.2 % while the player walked. There z' = w' - s (1 - d), s the
+// scale the fit was divided by: the cube root of its determinant at the far end, as a turn's is one.
+// Mirrored in y when the generator reads the copies turned the presented image's way up (S M S, S = diag(1, -1, 1, 1)).
+// False: the fit has no inverse; the frame is told the camera stood still.
+inline bool FittedCamera(const float camera[11], bool inverted, bool screen, float toPrevious[16], float fromPrevious[16]) noexcept
 {
     const float* c = camera;
+    double depth[4] = {0.0, 0.0, 1.0, 0.0};
+    if (!inverted) {
+        const double x = double(c[2]) + double(c[3]), y = double(c[6]) + double(c[7]), w = double(c[10]) + 1.0;
+        const double size = double(c[0]) * (double(c[5]) * w - y * double(c[9])) - double(c[1]) * (double(c[4]) * w - y * double(c[8]))
+            + x * (double(c[4]) * double(c[9]) - double(c[5]) * double(c[8]));
+        if (!(size > 1e-9) || !std::isfinite(size)) return false;
+        const double scale = std::cbrt(size);
+        depth[0] = c[8];
+        depth[1] = c[9];
+        depth[2] = double(c[10]) + scale;
+        depth[3] = 1.0 - scale;
+    }
     double m[4][4] = {
         {c[0], c[1], c[2], c[3]},
         {c[4], c[5], c[6], c[7]},
-        {0.0, 0.0, 1.0, 0.0},
+        {depth[0], depth[1], depth[2], depth[3]},
         {c[8], c[9], c[10], 1.0},
     };
     if (screen)

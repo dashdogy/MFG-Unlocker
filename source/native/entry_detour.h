@@ -75,6 +75,20 @@ enum class Kind : uint32_t
     eOptiScalerNgxVulkanCreate = 51,
     eOptiScalerNgxVulkanCreate1 = 52,
     eOptiScalerNgxVulkanRelease = 53,
+    // dlssquality.1: the NGX runtime's other functions that hand out capability parameters (relocation path).
+    eNgxRuntimeParameters = 54,
+    // orbitdlss.1: Cyberpunk 2077's own function for a view's sizes (relocation path).
+    eRedViewSizes = 55,
+    // askagain.1: a game's own function that sets its picture up (relocation path).
+    ePictureSetUp = 56,
+    // The Witcher 3's DLSS and Ray Reconstruction passes; God of War's swap chain part and its render targets (relocation path).
+    eDlssPass = 57,
+    eReconstructionPass = 58,
+    // deep.1: The Witcher 3's lowest resolution level, and the function that lays its levels out (relocation path).
+    eLowestLevel = 59,
+    eLevelLayout = 60,
+    // presetletter.1: DLSS-G's ReportOverrideStates, called at the end of each of its Creates (relocation path).
+    eDlssgPresetReport = 61,
     eCount,
 };
 

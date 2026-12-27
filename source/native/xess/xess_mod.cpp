@@ -27,6 +27,8 @@
 #include "standalone_policy.h"
 #include "ngx_provider_policy.h"
 #include "host_port_policy.h"
+#include "private_runtime.h"
+#include "vulkan/xefg_internal.h"
 #include <atomic>
 #include <algorithm>
 #include <cstring>
@@ -177,6 +179,19 @@ struct State
     // The ported model was published for OptiScaler's own XeFG (kept for the process lifetime).
     bool hostPorted{};
     xess_host_port::IntelRecording intelRecording;
+    // xefgcopy.1: the Nvngx providers' own XeFG image under OptiScaler (private_runtime.h) with its own port and unlock,
+    // made once and kept for the process lifetime. module stays null when there is none: the providers then share
+    // OptiScaler's image and everything above, as they always do without OptiScaler and on a recorded Intel device.
+    // once is taken without fgMutex (it loads a module); the rest is under fgMutex.
+    struct OwnImage
+    {
+        std::once_flag once;
+        HMODULE source{}, module{};
+        std::unique_ptr<ShaderPort> shaders;
+        std::unique_ptr<ModelPort> model;
+        std::unique_ptr<xess_host_unlock::Unlock> unlock;
+        std::unique_ptr<xess_host_unlock::ResidencyHint> residency;
+    } own;
     uint64_t generation{};
     uint64_t foreignResourceCalls{};
     bool uncertainFgLifetime{}, uncertainLlLifetime{};
@@ -229,8 +244,12 @@ void Publish(State& state, const FgContext* context = nullptr)
     auto result = state.display;
     result.importsInstalled = Active();
     result.providerLoaded = state.loaded;
-    result.portReady = state.model != nullptr || state.trackedUnlocked;
-    result.modelActive = state.model ? 1u : state.unlock && state.unlock->Keeps2xModel() ? 2u : 0u;
+    // The providers' own image shows its model while no XeFG swap chain runs on the shared one.
+    const bool own = state.own.module && state.contexts.empty() && state.hostFg.empty();
+    const auto* const model = own ? state.own.model.get() : state.model.get();
+    const auto* const unlock = own ? state.own.unlock.get() : state.unlock.get();
+    result.portReady = model != nullptr || state.trackedUnlocked;
+    result.modelActive = model ? 1u : unlock && unlock->Keeps2xModel() ? 2u : 0u;
     result.runtimeSource = static_cast<uint32_t>(state.source);
     result.runtimeFailure = state.loadFailure;
     result.nativeEnabled = state.nativeEnabled.load(std::memory_order_acquire);
@@ -550,6 +569,14 @@ void ApplyHdr10Flag(State& state, HMODULE fg) noexcept
     catch (...) {}
 }
 
+// The applied site names as a JSON string list body.
+std::string SiteNames(const xess_host_unlock::Unlock& unlock)
+{
+    std::string names;
+    for (const auto& site : unlock.Applied()) names += std::string(names.empty() ? "\"" : ",\"")+site.name+"\"";
+    return names;
+}
+
 // Under fgMutex. Applies the frame-count unlock on first use; later callers must name the
 // same provider image and the same 2x-model choice. Returns the applied site names as a JSON
 // string list body.
@@ -566,9 +593,7 @@ std::string AcquireUnlock(State& state, HMODULE fg, HMODULE ll, bool keep2xModel
     }
     else if (state.unlockFg != fg) throw std::runtime_error("unlock_on_other_provider_image");
     else if (state.unlock->Keeps2xModel() != keep2xModel) throw std::runtime_error("unlock_model_site_mismatch");
-    std::string names;
-    for (const auto& site : state.unlock->Applied()) names += std::string(names.empty() ? "\"" : ",\"")+site.name+"\"";
-    return names;
+    return SiteNames(*state.unlock);
 }
 
 // The XeLL layout the unlock met (ll10/ll5: gate written; llu*: XeLL 1.2.x, nothing to write).
@@ -1177,6 +1202,79 @@ bool ProviderPortRequested() noexcept
     const bool ini = std::strcmp(choice.source, "optiscaler_ini") == 0;
     const bool control = std::strcmp(choice.source, "control") == 0;
     return ngx_provider::ProviderUsesPort(ini ? (choice.port ? 1u : 2u) : 0u, control && !choice.port);
+}
+
+// xefgcopy.1: the providers' own XeFG image, made on the first call; null: they run on OptiScaler's (`shared`). The copy
+// is the same file, so its layout is the shared image's, found again on bytes nobody has touched. It gets the network
+// the providers ask for and the frame-count unlock; XeFG's swap-chain changes (scene detector, output ring, HDR10 flag)
+// and libxell have no part in a provider. Any failure is logged and leaves the providers on the shared image.
+HMODULE ProviderOwnImage(State& state, HMODULE shared, UINT vendor) noexcept
+{
+    auto& own = state.own;
+    try
+    {
+        std::call_once(own.once, [&] {
+            if (!optiscaler_host::Detected()) return;
+            xess_private_runtime::Copy copy;
+            std::string reason;
+            try
+            {
+                if (!xess_private_runtime::Load(ModulePath(shared).wstring(), xess_private_runtime::Root(), shared, copy))
+                    throw std::runtime_error(copy.reason);
+                xefg_internal::Api api;
+                if (!xefg_internal::Resolve(copy.module, api, reason)) throw std::runtime_error("image_"+reason);
+                const std::string family = xess_layout::Get(copy.module).family;
+                if (family != xess_layout::Get(shared).family) throw std::runtime_error("other_family");
+                std::lock_guard lock(state.fgMutex);
+                Configuration(state);
+                // Required: OptiScaler covers a driver's refusal for the shared image only, so without this the copy could
+                // fail where the shared image works.
+                own.residency = std::make_unique<xess_host_unlock::ResidencyHint>(copy.module);
+                std::unique_ptr<ShaderPort> shaders;
+                std::unique_ptr<ModelPort> model;
+                std::unique_ptr<xess_host_unlock::Unlock> unlock;
+                const auto generated = static_cast<uint8_t>(kGeneratedCapacity);
+                if (ProviderPortRequested())
+                {
+                    try
+                    {
+                        shaders = std::make_unique<ShaderPort>(copy.module, Self(), state.root, vendor);
+                        for (const char* key : kReconstructionPrograms)
+                            if (!shaders->hasProgram(key)) throw std::runtime_error("reconstruction_program_pair_missing");
+                        model = std::make_unique<ModelPort>(copy.module, true, true);
+                        unlock = std::make_unique<xess_host_unlock::Unlock>(copy.module, nullptr, generated, false);
+                    }
+                    catch (const std::exception& error)
+                    {
+                        model.reset();
+                        shaders.reset();
+                        WriteLog("provider_model_port_rejected", "\"reason\":\""+escape(error.what())+
+                            "\",\"fallback\":\"xefg_2x_model\"");
+                    }
+                }
+                if (!unlock) unlock = std::make_unique<xess_host_unlock::Unlock>(copy.module, nullptr, generated, true);
+                own.shaders = std::move(shaders);
+                own.model = std::move(model);
+                own.unlock = std::move(unlock);
+                own.source = shared;
+                own.module = copy.module;
+                // The folder is in the user's profile: only its last part is logged.
+                WriteLog("provider_image", "\"own\":true,\"file\":\"XeFG/"+copy.sha256.substr(0, 16)+"/"+
+                    utf8(xess_private_runtime::kFileName)+"\",\"made\":"+(copy.made ? "true" : "false")+
+                    ",\"sha256\":\""+copy.sha256+"\",\"family\":\""+family+"\",\"applied\":["+SiteNames(*own.unlock)+
+                    "],\"generated\":"+std::to_string(kGeneratedCapacity)+",\"model\":\""+
+                    (own.model ? "ported_mfg_model" : "xefg_2x_model")+"\""+ModelChoiceFields(HostModelChoice()));
+            }
+            catch (const std::exception& error)
+            {
+                WriteLog("provider_image", "\"own\":false,\"reason\":\""+escape(error.what())+"\",\"error\":"+
+                    std::to_string(copy.error)+",\"fallback\":\"shared_image\"");
+            }
+        });
+        std::lock_guard lock(state.fgMutex);
+        return own.source == shared ? own.module : nullptr;
+    }
+    catch (...) { return nullptr; }
 }
 
 // OptiScaler's own XeFG output (FGOutput xefg). Its contexts stay untracked: no port,
@@ -2824,7 +2922,7 @@ xell_result_t Hook_xellSleep(xell_context_handle_t handle, uint32_t frame)
 
 // vkprov.1: the XeMFG DLSS-G provider (xess/vulkan/vk_provider.cpp) runs XeFG's internal frame generator on the
 // active pair's module, on its xvk recorded device. The frame-count unlock and the ported model are image-wide
-// patches, applied once as for the Vulkan host's contexts.
+// patches, applied once as for the Vulkan host's contexts. xefgcopy.1: under OptiScaler on the providers' own image.
 HMODULE PrepareProvider(ID3D12Device* device, HMODULE expectedFg, std::string& reason,
     uint32_t recordedIntelDevice) noexcept
 {
@@ -2845,6 +2943,18 @@ HMODULE PrepareProvider(ID3D12Device* device, HMODULE expectedFg, std::string& r
         else if (vendor == adapter_support::kIntelVendor) { reason = "intel_adapter"; return nullptr; }
         if (!vendor) { reason = "adapter_unknown"; return nullptr; }
         auto& state = Get();
+        if (const HMODULE own = recordedIntelDevice ? nullptr : ProviderOwnImage(state, fg, vendor))
+        {
+            bool ported{};
+            {
+                std::lock_guard lock(state.fgMutex);
+                ported = static_cast<bool>(state.own.model);
+                Publish(state);
+            }
+            WriteLog("provider_prepare", std::string("\"unlocked\":true,\"ported\":")+(ported ? "true" : "false")+
+                ",\"vendor\":"+std::to_string(vendor)+",\"image\":\"own\"");
+            return own;
+        }
         ApplyHostUnlock(state, vendor, true);
         bool unlocked{}, ported{};
         {
@@ -2875,8 +2985,10 @@ const char* ProviderModelName() noexcept
     {
         auto& state = Get();
         std::lock_guard lock(state.fgMutex);
-        if (state.model) return "port";
-        return state.unlock && state.unlock->Keeps2xModel() ? "2x" : "stock";
+        const auto* const model = state.own.module ? state.own.model.get() : state.model.get();
+        const auto* const unlock = state.own.module ? state.own.unlock.get() : state.unlock.get();
+        if (model) return "port";
+        return unlock && unlock->Keeps2xModel() ? "2x" : "stock";
     }
     catch (...)
     {
@@ -2887,7 +2999,22 @@ bool InstallProviderTensorCores(HMODULE provider, ID3D12Device* device) noexcept
 {
     auto& state = Get();
     std::lock_guard lock(state.fgMutex);
-    return state.hostPorted && state.model && InstallTensorCores(provider, device, false);
+    const bool ported = provider && provider == state.own.module ? state.own.model != nullptr
+        : state.hostPorted && state.model;
+    return ported && InstallTensorCores(provider, device, false);
+}
+bool ProviderImageCurrent(HMODULE image) noexcept
+{
+    try
+    {
+        HMODULE fg{}, ll{};
+        if (!image || !ActiveSdkPair(fg, ll)) return false;
+        if (image == fg) return true;
+        auto& state = Get();
+        std::lock_guard lock(state.fgMutex);
+        return image == state.own.module && fg == state.own.source;
+    }
+    catch (...) { return false; }
 }
 std::span<const unsigned char> TensorCoreFatbin()
 {

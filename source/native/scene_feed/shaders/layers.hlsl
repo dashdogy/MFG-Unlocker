@@ -108,3 +108,56 @@ float4 RestorePS(float4 pos : SV_Position) : SV_Target
     if (Interface(p.xy) && Different(beforeUi.Load(p).rgb,shown.rgb)) return shown;
     return resolved.Load(p);
 }
+
+// enlarge.1: a game set to a smaller size than the screen. `beforeUi` and `finalImage` are its pictures without and with the
+// interface, at its own size; what is drawn is the screen's.
+SamplerState linearClamp : register(s0);
+struct Corner { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+Corner EnlargeVS(uint i : SV_VertexID)
+{
+    Corner corner;
+    corner.uv = float2((i<<1)&2,i&2);
+    corner.position = float4(corner.uv*float2(2,-2)+float2(-1,1),0,1);
+    return corner;
+}
+// The picture without the interface as the menu proxy stretches the one with it (stretch.hlsl).
+float4 EnlargePS(Corner corner) : SV_Target
+{
+    return beforeUi.SampleLevel(linearClamp,corner.uv,0);
+}
+// The interface alone, over a picture DLSS has enlarged without it. Catmull-Rom keeps letters sharp, held to the range of the four
+// pixels around so that nothing rings. The alpha: how much of the four differs from the picture before the interface.
+float4 InterfacePS(Corner corner) : SV_Target
+{
+    uint w,h;
+    finalImage.GetDimensions(w,h);
+    const float2 size = float2(w,h), at = corner.uv*size - 0.5, base = floor(at), f = at - base;
+    const int2 last = int2(w,h) - 1;
+    float3 low = 1e9, high = -1e9, own = 0;
+    float cover = 0;
+    [unroll] for (int y=0;y<2;++y) {
+        [unroll] for (int x=0;x<2;++x) {
+            const int3 p = int3(clamp(int2(base)+int2(x,y),int2(0,0),last),0);
+            const float3 shown = finalImage.Load(p).rgb, before = beforeUi.Load(p).rgb;
+            const float3 apart = abs(shown-before);
+            const float weight = (x ? f.x : 1-f.x)*(y ? f.y : 1-f.y);
+            const float part = weight*saturate((max(apart.x,max(apart.y,apart.z)) - 0.5/255.0)*(255.0/3.0));
+            cover += part;
+            own += part*shown;
+            low = min(low,shown);
+            high = max(high,shown);
+        }
+    }
+    if (cover <= 0) discard;
+    // At its edge the colour of the interface's own pixels, or the scene beside it would be mixed in twice.
+    if (cover < 0.999) return float4(own/cover,cover);
+    const float2 w0 = f*(-0.5+f*(1.0-0.5*f)), w1 = 1.0+f*f*(-2.5+1.5*f), w2 = f*(0.5+f*(2.0-1.5*f)), w3 = f*f*(-0.5+0.5*f);
+    const float2 w12 = w1+w2, t0 = (base-0.5)/size, t3 = (base+2.5)/size, t12 = (base+0.5+w2/w12)/size;
+    float3 sum = finalImage.SampleLevel(linearClamp,float2(t12.x,t0.y),0).rgb*(w12.x*w0.y)
+        + finalImage.SampleLevel(linearClamp,float2(t0.x,t12.y),0).rgb*(w0.x*w12.y)
+        + finalImage.SampleLevel(linearClamp,t12,0).rgb*(w12.x*w12.y)
+        + finalImage.SampleLevel(linearClamp,float2(t3.x,t12.y),0).rgb*(w3.x*w12.y)
+        + finalImage.SampleLevel(linearClamp,float2(t12.x,t3.y),0).rgb*(w12.x*w3.y);
+    const float weights = w12.x*w0.y + w0.x*w12.y + w12.x*w12.y + w3.x*w12.y + w12.x*w3.y;
+    return float4(clamp(sum/weights,low,high),1);
+}

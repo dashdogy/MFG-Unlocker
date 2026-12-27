@@ -106,11 +106,14 @@ void FinishHostObservation(const void* handle, xess_host::Ticket call, uint32_t 
 // Returns whether the route is active on that pair.
 bool AdoptVulkanHostPair(HMODULE fg, HMODULE ll) noexcept;
 // vkprov.1: the XeMFG DLSS-G provider's device (an xvk recorded device). Applies the Vulkan host's frame-count unlock
-// and ported model to the active pair and returns its libxess_fg, or null with `reason`.
+// and ported model to the active pair and returns the image to run on, or null with `reason`: the active pair's
+// libxess_fg or, under OptiScaler, the providers' own copy of it (xefgcopy.1, private_runtime.h).
 // Only the verified xvk recording path supplies a nonzero Intel PCI device ID.
 HMODULE PrepareProvider(ID3D12Device* device, HMODULE expectedFg, std::string& reason,
     uint32_t recordedIntelDevice = 0) noexcept;
-// pluginprov.2: the network the route published on the pair the providers drive: "port" (our port of Intel's MFG
+// Whether `image` is still the one PrepareProvider gives out: the active pair's libxess_fg or the own copy made from it.
+bool ProviderImageCurrent(HMODULE image) noexcept;
+// pluginprov.2: the network the route published on the image the providers drive: "port" (our port of Intel's MFG
 // model), "2x" (XeFG's own 2x network) or "stock". For the providers' logs.
 const char* ProviderModelName() noexcept;
 // A provider batch's outcome. OptiScaler's "FG on" comes from the game's request, before the provider runs, so a run of

@@ -128,6 +128,9 @@ bool Unreal4()
     CHECK(status.found && status.exact && status.screenPercentage == 100.0f);
     Want(true, 50.0f);
     CHECK(engine.Percent() == 50.0f);
+    // feeddynamic.1: another one at once, not a second later.
+    Want(true, 58.0f);
+    CHECK(engine.Percent() == 58.0f);
     Want(false, 100.0f);
     CHECK(engine.Percent() == 100.0f);
     return true;

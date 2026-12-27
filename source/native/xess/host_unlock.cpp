@@ -49,13 +49,17 @@ Unlock::Unlock(HMODULE fg, HMODULE ll, uint8_t generated, bool keep2xModel) : ke
 {
     if (generated < 2 || generated > 5) throw std::runtime_error("generated_count_range");
     const auto& fgLayout = xess_layout::Get(fg);
-    const auto& llLayout = xess_layout::Get(ll, false);
-    llGated = llLayout.addresses.contains(kLlGate);
-    if (!llGated)
+    llGated = false;
+    if (ll)
     {
-        if (!llLayout.addresses.contains(kLlUngatedSetter)) throw std::runtime_error("ll_count_gate_unknown");
-        // The witnessed ungated setter is still the one in the image (no gate added since discovery).
-        llLayout.VerifyFunction(ll, kLlUngatedSetter);
+        const auto& llLayout = xess_layout::Get(ll, false);
+        llGated = llLayout.addresses.contains(kLlGate);
+        if (!llGated)
+        {
+            if (!llLayout.addresses.contains(kLlUngatedSetter)) throw std::runtime_error("ll_count_gate_unknown");
+            // The witnessed ungated setter is still the one in the image (no gate added since discovery).
+            llLayout.VerifyFunction(ll, kLlUngatedSetter);
+        }
     }
     sites = Sites(generated, keep2xModel, llGated, fgLayout.fields);
     for (auto& site : sites) site.rva = xess_layout::Rva(site.fg ? fg : ll, site.rva, site.fg);
@@ -378,6 +382,62 @@ Hdr10Flag::Hdr10Flag(HMODULE fg)
         // Written but not verified (protection or readback): put the sete back.
         if (memcmp(sete, kNop3, sizeof(kNop3)) == 0)
             try { Write(sete, nop, stock, protection, "fg_hdr10_flag"); } catch (...) {}
+        throw;
+    }
+}
+
+namespace
+{
+// mov edx,1 / mov rax,[rax+170h] / call [rip+disp32] (the guarded dispatch) / mov r15d,eax / mov rcx,[rbp-69h] /
+// test rcx,rcx / je +12h / mov [rbp-69h],rsi: the call, its result, and the release of the device reference it used.
+constexpr uint8_t kPriorityCall[] = {0xBA,0x01,0x00,0x00,0x00, 0x48,0x8B,0x80,0x70,0x01,0x00,0x00, 0xFF,0x15,0x00,0x00,0x00,0x00,
+    0x44,0x8B,0xF8, 0x48,0x8B,0x4D,0x97, 0x48,0x85,0xC9, 0x74,0x12, 0x48,0x89,0x75,0x97};
+constexpr size_t kPriorityResult = 18;
+constexpr bool PriorityWildcard(size_t i) { return i >= 14 && i <= 17; }
+// mov r15d,eax / test eax,eax / jne rel32, CreateHeap's result, this far before the call's own.
+constexpr uint8_t kHeapResult[] = {0x44,0x8B,0xF8, 0x85,0xC0, 0x0F,0x85};
+constexpr uint32_t kHeapResultBefore = 0xCC;
+constexpr uint8_t kMovResult[] = {0x44,0x8B,0xF8}; // mov r15d,eax
+}
+
+ResidencyHint::ResidencyHint(HMODULE fg)
+{
+    const auto image = Headers(fg, "fg_residency_hint");
+    const std::string family = xess_layout::Get(fg).family;
+    if (family != "fg78" && family != "fg95") throw std::runtime_error("fg_residency_hint_family");
+    std::vector<uint32_t> found;
+    for (const auto& section : image.sections)
+    {
+        if (!(section.Characteristics & IMAGE_SCN_MEM_EXECUTE) || section.Misc.VirtualSize < sizeof(kPriorityCall)) continue;
+        const uint8_t* at = image.base+section.VirtualAddress;
+        for (uint32_t offset = 0; offset+sizeof(kPriorityCall) <= section.Misc.VirtualSize; ++offset)
+        {
+            if (at[offset] != kPriorityCall[0]) continue;
+            size_t i = 1;
+            while (i < sizeof(kPriorityCall) && (PriorityWildcard(i) || at[offset+i] == kPriorityCall[i])) ++i;
+            if (i == sizeof(kPriorityCall)) found.push_back(section.VirtualAddress+offset);
+        }
+    }
+    if (found.empty()) throw std::runtime_error("fg_residency_hint_not_found");
+    if (found.size() != 1) throw std::runtime_error("fg_residency_hint_ambiguous");
+    rva = found.front()+uint32_t(kPriorityResult);
+    if (rva < kHeapResultBefore || !Executable(image, rva-kHeapResultBefore, sizeof(kHeapResult))
+        || memcmp(image.base+rva-kHeapResultBefore, kHeapResult, sizeof(kHeapResult)) != 0)
+        throw std::runtime_error("fg_residency_hint_heap_result");
+    RejectRelocations(image, rva, rva+uint32_t(sizeof(kMovResult)), "fg_residency_hint");
+    auto* address = const_cast<uint8_t*>(image.base)+rva;
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info) || info.AllocationBase != fg
+        || info.State != MEM_COMMIT || info.Type != MEM_IMAGE || info.Protect != PAGE_EXECUTE_READ
+        || reinterpret_cast<uintptr_t>(address)+sizeof(kMovResult) > reinterpret_cast<uintptr_t>(info.BaseAddress)+info.RegionSize)
+        throw std::runtime_error("fg_residency_hint_ownership");
+    const std::vector<uint8_t> stock(std::begin(kMovResult), std::end(kMovResult)), nop(std::begin(kNop3), std::end(kNop3));
+    try { Write(address, stock, nop, info.Protect, "fg_residency_hint"); }
+    catch (...)
+    {
+        // Written but not verified (protection or readback): put the mov back.
+        if (memcmp(address, kNop3, sizeof(kNop3)) == 0)
+            try { Write(address, nop, stock, info.Protect, "fg_residency_hint"); } catch (...) {}
         throw;
     }
 }

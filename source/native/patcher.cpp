@@ -19,6 +19,7 @@
 #include "xess/vulkan/vk_host.h"
 #include "xess/vulkan/vk_provider.h"
 #include "xess/d3d12_host.h"
+#include "xess/xemfg_window.h"
 #include "xess/standalone_policy.h"
 #include "xess/streamline_provider.h"
 #include "xess/streamline_provider_policy.h"
@@ -66,6 +67,15 @@ inline bool LivePresetGpu() noexcept { return NativeDlssgPresetGpu() || UseAmper
 #include "ngx_runtime_policy.h"
 #include "dlssg_preset.h"
 #include "dlss_sr.h"
+#include "control_wake.h"
+#include "spill_watch_policy.h"
+#include "dlss_memory.h"
+#include "dlss_quality.h"
+#include "dynamic_resolution_policy.h"
+#include "unreal_scale.h"
+#include "red_scale.h"
+#include "asked_scale.h"
+#include "gpu_load.h"
 #include "dynamic_max_policy.h"
 #include "ngx_capability_policy.h"
 #include "dynamic_max_live.h"
@@ -93,6 +103,8 @@ inline bool LivePresetGpu() noexcept { return NativeDlssgPresetGpu() || UseAmper
 #include <Windows.h>
 #include <TlHelp32.h>
 #include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
 #include <winternl.h>
 #include <sl.h>
 #include <sl_dlss_g.h>
@@ -103,6 +115,8 @@ inline bool LivePresetGpu() noexcept { return NativeDlssgPresetGpu() || UseAmper
 #include "scene_feed/camera_only_motion.h"
 #include "scene_feed/discovery.h"
 #include "scene_feed/live.h"
+#include "scene_feed/live_d3d12.h"
+#include "scene_feed/seat_dlssg.h"
 
 #include <algorithm>
 #include <array>
@@ -341,6 +355,8 @@ std::atomic<uint32_t> gPresetSwitchPhase{
 uint64_t gPresetSwitchStartTick = 0;
 // The saved request whose switch failed; a restart applies it.
 std::atomic<uint32_t> gPresetSwitchFailedRequest{UINT32_MAX};
+// dlssquality.9: frame generation is to start anew with the preset it has, by the same way (AdvancePresetSwitch).
+std::atomic<bool> gGenerationAnew{false};
 std::atomic<bool> gDllNotificationRegistered{false};
 early_provider_load::Tracker<> gOutputPullMaskLoads;
 struct OutputPullMaskInitEvidence
@@ -465,6 +481,12 @@ struct ControlConfig
     // and Ray Reconstruction preset (0 game/driver, 4..6 D..F).
     uint32_t dlssSrPreset = 0;
     uint32_t dlssRrPreset = 0;
+    // dlssquality.1: the DLSS quality of a game that has its own DLSS (dlss_quality::Mode, 0 the game's own) and the
+    // percentage of its custom mode. Applies when the game next asks DLSS for its render size.
+    uint32_t dlssQuality = 0;
+    uint32_t dlssQualityPercent = dlss_quality::kDefaultPercent;
+    // dlssquality.10: the range of the dynamic DLSS quality; its target is dynamicTargetFrameRate, Dynamic MFG's own.
+    uint32_t dlssDynamicLow = dynamic_resolution::kDefaultLow, dlssDynamicHigh = dynamic_resolution::kDefaultHigh;
     dlss5::Settings dlss5{};
     uint32_t vsyncMode = 0;
     // vsyncdefault.1: the player chose vsyncMode in the menu ("vsyncChosen"); unchosen, Game is Off on a chain
@@ -1928,6 +1950,18 @@ bool TryParseControl(const char* data, size_t size, ControlConfig& control)
         return false;
     if (!dlss_sr::IsValidRrSelection(parsed.dlssRrPreset))
         parsed.dlssRrPreset = dlss_sr::kGameOrDriver;
+    // A value this build does not know reads as the game's own quality, never as an invalid file.
+    if (!TryParseUnsigned(content, "dlssQuality", 0, dlss_quality::kModes - 1, parsed.dlssQuality))
+        parsed.dlssQuality = 0;
+    if (!TryParseUnsigned(content, "dlssQualityPercent", dlss_quality::kMinPercent, dlss_quality::kMaxPercent,
+            parsed.dlssQualityPercent))
+        parsed.dlssQualityPercent = dlss_quality::kDefaultPercent;
+    if (!TryParseUnsigned(content, "dlssDynamicLow", dynamic_resolution::kLeastPercent, dynamic_resolution::kMostPercent,
+            parsed.dlssDynamicLow))
+        parsed.dlssDynamicLow = dynamic_resolution::kDefaultLow;
+    if (!TryParseUnsigned(content, "dlssDynamicHigh", dynamic_resolution::kLeastPercent, dynamic_resolution::kMostPercent,
+            parsed.dlssDynamicHigh))
+        parsed.dlssDynamicHigh = dynamic_resolution::kDefaultHigh;
 
     if (!dlss5::settings_json::Parse(content, parsed.dlss5)) return false;
     size_t experimentalOffset = 0;
@@ -2125,6 +2159,7 @@ ControlConfig EffectiveControl(const ControlConfig& saved) noexcept
     effective.dlssgPreset = dlssg_preset::kGameOrDriver;
     effective.dlssSrPreset = dlss_sr::kGameOrDriver;
     effective.dlssRrPreset = dlss_sr::kGameOrDriver;
+    effective.dlssQuality = 0;   // OptiScaler answers the game's question itself (its ratio overrides)
     effective.dlss5.enabled = false;
     effective.vsyncMode = 0;
     effective.vsyncChosen = true;   // OptiScaler owns presentation: the game's V-Sync, as before vsyncdefault.1
@@ -2147,6 +2182,27 @@ ControlConfig EffectiveControl(const ControlConfig& saved) noexcept
 // RTX 50 here (ObserveNativeD3D12Device never selects RTX 30). RTX 30/20 select
 // their family in PrepareNgxInitialization, which calls this again.
 // Vulkan passes no device: the VkPhysicalDevice selected the family.
+// orbitdlss.1: red_scale's hook on Cyberpunk's own function, and what that calls the game's code with.
+bool InstallRedViewSizes(void* target, void* hook, void** original) noexcept
+{
+    entry_detour::InstallOptions options{};
+    options.allowRelocated = true;
+    return entry_detour::Install(entry_detour::Kind::eRedViewSizes, GetModuleHandleW(nullptr), target, hook, *original, options);
+}
+// askagain.1: the same for asked_scale's.
+constexpr entry_detour::Kind kPictureSetUp[asked_scale::kHooks]{entry_detour::Kind::ePictureSetUp, entry_detour::Kind::eDlssPass,
+    entry_detour::Kind::eReconstructionPass, entry_detour::Kind::eLowestLevel, entry_detour::Kind::eLevelLayout};
+bool InstallPictureSetUp(uint32_t which, void* target, void* hook, void** original) noexcept
+{
+    entry_detour::InstallOptions options{};
+    options.allowRelocated = true;
+    return entry_detour::Install(kPictureSetUp[which], GetModuleHandleW(nullptr), target, hook, *original, options);
+}
+void* PictureSetUpOriginal(uint32_t which) noexcept
+{ return entry_detour::ReadSnapshot(kPictureSetUp[which], GetModuleHandleW(nullptr)).original; }
+void* RedViewSizesOriginal() noexcept
+{ return entry_detour::ReadSnapshot(entry_detour::Kind::eRedViewSizes, GetModuleHandleW(nullptr)).original; }
+
 bool InstallDlssSrDrsHook(ID3D12Device* device) noexcept
 {
     if (gpu_dispatch::Selected() == gpu_dispatch::Family::eUnknown && device)
@@ -2163,6 +2219,17 @@ uint32_t ReadInitialDlssSrPreset() noexcept
     // The first DLSS SR Create can come before the worker published control.
     try { return EffectiveControl(ReadInitialControl()).dlssSrPreset; }
     catch (...) { return dlss_sr::kGameOrDriver; }
+}
+
+// dlssquality.1: a game may ask DLSS for its render size before the worker published the control.
+uint32_t ReadInitialDlssQuality() noexcept
+{
+    try
+    {
+        const ControlConfig control = EffectiveControl(ReadInitialControl());
+        return dlss_quality::Pack(dlss_quality::Normalize(control.dlssQuality, control.dlssQualityPercent));
+    }
+    catch (...) { return 0; }
 }
 
 uint32_t ReadInitialDlssRrPreset() noexcept
@@ -2358,6 +2425,11 @@ void StoreControl(const ControlConfig& control, bool nativeChanged)
     // XeMFG can change on its own. Publish its count even when the native DLSS-G revision stays put,
     // before ConfigureXemfg makes a newly enabled Streamline route visible to the game.
     gDesiredXemfgFrames.store(control.xemfgFrames, std::memory_order_relaxed);
+    // dlssquality.1: no part of frame generation, so no revision of it.
+    dlss_quality::SetRequested(control.dlssQuality, control.dlssQualityPercent);
+    // dlssquality.9: nor are the DLSS presets; each change sent the game's frame generation options again.
+    dlss_sr::SetRequested(control.dlssSrPreset);
+    dlss_sr::SetRequestedRr(control.dlssRrPreset);
     if (!nativeChanged) return;
     gDesiredFollowGame.store(control.followGame, std::memory_order_relaxed);
     gDesiredMultiplier.store(control.multiplier, std::memory_order_relaxed);
@@ -2369,8 +2441,6 @@ void StoreControl(const ControlConfig& control, bool nativeChanged)
     gVsyncMode.store(control.vsyncMode, std::memory_order_relaxed);
     gReflexFrameLimitFps.store(control.reflexFrameLimitFps, std::memory_order_relaxed);
     dlssg_preset::SetRequested(control.dlssgPreset);
-    dlss_sr::SetRequested(control.dlssSrPreset);
-    dlss_sr::SetRequestedRr(control.dlssRrPreset);
     dlss5::Configure(control.dlss5);
     gDynamicExperimental56.store(control.dynamicExperimental56, std::memory_order_relaxed);
     gGeneratedOnlyDebug.store(control.generatedOnlyDebug,
@@ -2974,7 +3044,7 @@ std::string DlssSrStatusFragment()
     text.reserve(2048);
     // One feature's view: SR fields keep their established dlssSr* names, RR uses dlssRr*.
     const auto feature = [&](const char* prefix, uint32_t requested, bool detected, bool running,
-        uint32_t live, const dlss_sr::FeatureView& view, const dlss_sr::DrsView& drs)
+        uint32_t live, const dlss_sr::FeatureView& view, const dlss_sr::DrsView& drs, uint32_t inUse)
     {
         field(text, ",\"%sPresetRequested\":%u,\"%sDetected\":%s,\"%sRunning\":%s,\"%sLiveFeatures\":%u",
             prefix, requested, prefix, boolean(detected), prefix, boolean(running), prefix, live);
@@ -2986,13 +3056,206 @@ std::string DlssSrStatusFragment()
         field(text, ",\"%sDrsObserved\":%s,\"%sDriverPresetValid\":%s,\"%sDriverPreset\":%u,\"%sDrsSuppressed\":%s",
             prefix, boolean(drs.observed), prefix, boolean(drs.driverValueValid), prefix, drs.driverValue,
             prefix, boolean(drs.suppressed));
-        field(text, ",\"%sFixedByDriver\":%s,\"%sDriverOverrideCached\":%s",
-            prefix, boolean(drs.fixedByDriver), prefix, boolean(drs.overrideCached));
+        field(text, ",\"%sFixedByDriver\":%s,\"%sDriverOverrideCached\":%s,\"%sPresetInUse\":%u",
+            prefix, boolean(drs.fixedByDriver), prefix, boolean(drs.overrideCached), prefix, inUse);
     };
-    feature("dlssSr", sr.requested, sr.detected, sr.running, sr.counters.liveSr, sr.primary, sr.sr);
+    feature("dlssSr", sr.requested, sr.detected, sr.running, sr.counters.liveSr, sr.primary, sr.sr,
+        sr.presetInUse);
     feature("dlssRr", sr.requestedRr, sr.rrDetected, sr.rayReconstructionRunning, sr.counters.liveRr,
-        sr.rrPrimary, sr.rr);
+        sr.rrPrimary, sr.rr, sr.rrPresetInUse);
     return text;
+}
+
+// dlssquality.1: the pick, where it stands, and how often the game asks for its render size. Flat fields, as above.
+std::string DlssQualityStatusFragment(const ControlConfig& control)
+{
+    const auto view = dlss_quality::Read();
+    char text[1024]{};
+    sprintf_s(text, ",\"dlssQuality\":%u,\"dlssQualityPercent\":%u,\"dlssQualityState\":%u,\"dlssQualityAsked\":%s,"
+        "\"dlssQualityExcluded\":%s,\"dlssQualityToldWidth\":%u,\"dlssQualityToldHeight\":%u,"
+        "\"dlssQualityRenderWidth\":%u,\"dlssQualityRenderHeight\":%u,\"dlssQualityAsks\":%llu,"
+        "\"dlssQualityStreamlineAsks\":%llu,\"dlssQualityFrames\":%llu,\"dlssQualityCadence\":%u,"
+        "\"dlssQualityAskedFrames\":%u,\"dlssQualityWindow\":%u,\"dlssQualityVaries\":%s,"
+        "\"dlssQualityLive\":%s,\"dlssQualityEnginePercent\":%.3f,\"dlssQualityShared\":%llu",
+        control.dlssQuality, control.dlssQualityPercent, static_cast<uint32_t>(view.state), view.asked ? "true" : "false",
+        view.excluded ? "true" : "false", view.told.optimal.width, view.told.optimal.height, view.render.width,
+        view.render.height, static_cast<unsigned long long>(view.asks),
+        static_cast<unsigned long long>(view.streamlineAsks), static_cast<unsigned long long>(view.frames),
+        static_cast<uint32_t>(view.cadence), view.askedFrames, dlss_quality::AskRate::kWindow,
+        view.variesSize ? "true" : "false", view.engine ? "true" : "false", static_cast<double>(view.enginePercent),
+        static_cast<unsigned long long>(view.shared));
+    return text;
+}
+
+// dlssquality.10: the dynamic DLSS quality and Dynamic MFG share one target, the frame rate on screen. The multiplier works
+// first: the game only has to render the target divided by the highest one, and 24 frames at least. static.1: one that the player has fixed stays, and the
+// resolution alone holds the target.
+void RefreshDynamicGoal(const ControlConfig& control) noexcept
+{
+    // feeddynamic.1: the same goal for the scene feed's DLSS, in a game that has none of its own.
+    const bool own = control.dlssQuality == static_cast<uint32_t>(dlss_quality::Mode::eDynamic), feed = scene_feed::live::WantsDynamic();
+    if (!own && !feed) return;
+    static uint32_t hertz = 60;
+    static dynamic_resolution::GoalWatch watch;
+    static uint32_t lastFixed = 0;
+    const HWND window = GetForegroundWindow();
+    DWORD owner = 0;
+    if (window) GetWindowThreadProcessId(window, &owner);
+    if (owner == GetCurrentProcessId())
+        if (const uint32_t display = xemfg_standalone::WindowRefreshHz(window)) hertz = display;
+    // XeMFG's Dynamic MFG has a target of its own; the menu shows that one alone then.
+    uint32_t multiplier = 1;
+    bool fixed = control.xemfgStandalone ? !control.xemfgDynamic : control.followGame || !control.dynamic;
+    uint32_t target = control.xemfgStandalone && control.xemfgDynamic ? control.xemfgTargetFps : control.dynamicTargetFrameRate;
+    const auto xemfg = xess_d3d12::ReadSnapshot();
+    if (xemfg.active && (xemfg.generating || xemfg.dynamic))
+    {
+        multiplier = xemfg.dynamic ? (control.xemfgFrames >= 2 ? control.xemfgFrames : dynamic_max_policy::kMaximumMultiplier)
+            : xemfg.frames;
+        fixed = !xemfg.dynamic;
+        if (xemfg.dynamic && xemfg.dynamicTargetMilli) target = xemfg.dynamicTargetMilli / 1000;
+    }
+    else if (gAppliedFrameGenerationOn.load(std::memory_order_acquire))
+    {
+        fixed = control.followGame || !control.dynamic;
+        if (fixed)
+            multiplier = lastFixed = dynamic_resolution::FixedMultiplier(static_cast<uint32_t>(gDlssgHistory.Read().accepted), control.followGame ? 0u : control.multiplier, lastFixed);
+        else
+        {
+            const auto read = ReadDynamicMaxState();   // with the NVIDIA app's own limit
+            multiplier = dynamic_max_policy::Answer(control.dynamicMaxMultiplier, read.driverValid, read.driverGenerated) + 1;
+        }
+    }
+    // Fixed at 1x in the menu, or XeMFG at one frame: off by the player.
+    const bool off = control.xemfgStandalone ? !control.xemfgDynamic && control.xemfgFrames == 1
+        : !control.followGame && !control.dynamic && control.multiplier <= 1;
+    const auto goal = watch.Take(multiplier, off, GetTickCount64());
+    multiplier = goal.multiplier;
+    const double rendered = dynamic_resolution::RenderedFps(target ? target : hertz, multiplier, fixed);
+    const double atHalf = dynamic_resolution::FpsAtHalf(rendered, multiplier);
+    if (own) dlss_quality::SetDynamic(rendered, control.dlssDynamicLow, control.dlssDynamicHigh, goal.hold, atHalf);
+    if (feed)
+    {
+        // Quality's own preset is K. L and M, picked in the menu or by the driver, cost what they were made for.
+        const auto sr = dlss_sr::Read();
+        const uint32_t preset = sr.primary.valid && sr.primary.activePreset ? sr.primary.activePreset
+            : sr.requested ? sr.requested : sr.sr.driverValueValid ? sr.sr.driverValue : 0u;
+        scene_feed::live::SetDynamicGoal({rendered, atHalf, control.dlssDynamicLow, control.dlssDynamicHigh, goal.hold,
+            preset == dlss_sr::kPresetL || preset == dlss_sr::kPresetM});
+    }
+    static uint32_t loggedTarget = 0, loggedMultiplier = 0;
+    static bool loggedFixed = false, loggedHold = false;
+    if ((target ? target : hertz) == loggedTarget && multiplier == loggedMultiplier && fixed == loggedFixed && goal.hold == loggedHold) return;
+    loggedTarget = target ? target : hertz;
+    loggedMultiplier = multiplier;
+    loggedFixed = fixed;
+    loggedHold = goal.hold;
+    Log(L"DLSS quality: dynamic holds %.1f rendered FPS, for %u on screen with %ls%ux, and goes below 50 %% under %.1f%ls", rendered, loggedTarget,
+        multiplier <= 1 || fixed ? L"" : L"up to ", multiplier, atHalf, goal.hold ? L"; it waits for frame generation" : L"");
+}
+
+// dlssquality.6: a full graphics memory makes every frame long; the DLSS quality gives back what it keeps then.
+void RefreshGraphicsMemory() noexcept
+{
+    static Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
+    static bool looked = false;
+    if (!dlss_quality::Read().engine) return;
+    if (!looked)
+    {
+        const uint64_t luid = gpu_dispatch::AdapterLuid();
+        if (!luid) return;
+        looked = true;
+        LUID identity{};
+        identity.LowPart = static_cast<DWORD>(luid);
+        identity.HighPart = static_cast<LONG>(luid >> 32);
+        Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) factory->EnumAdapterByLuid(identity, IID_PPV_ARGS(&adapter));
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{}, system{};
+    if (!adapter || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) return;
+    adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &system);
+    // full.1: the networks that rest go off the card before anything else and take nobody's room, but Windows counts them.
+    const uint64_t resting = dlss_memory::Read().restingBytes;
+    dlss_quality::SetMemory(local.CurrentUsage > resting ? local.CurrentUsage - resting : 0, local.Budget, system.CurrentUsage, resting);
+    dlss_sr::Keep(dlss_quality::KeepsSpares());   // room.1
+
+    // dlssquality.9: what stays slow once the memory is free again starts anew.
+    static spill_watch::Watch watch;
+    static uint64_t before = 0;
+    ampere_backend::TimeGpuPasses(true);
+    const auto passes = ampere_backend::TakeGpuPasses();
+    const uint64_t now = GetTickCount64();
+    const uint64_t elapsed = before ? now - before : 0;
+    before = now;
+    constexpr size_t kDlss = static_cast<size_t>(gpu_pass_timer::Pass::eDlss), kGeneration = static_cast<size_t>(gpu_pass_timer::Pass::eGeneration);
+    spill_watch::Second second{};
+    second.full = local.CurrentUsage + (UINT64(128) << 20) > local.Budget;
+    if (const double frames = passes.calls[kDlss]; frames > 0.0)
+    {
+        second.frameMs = static_cast<double>(elapsed) / frames;
+        second.dlssMs = passes.ms[kDlss] / frames;
+        second.generationMs = passes.ms[kGeneration] / frames;
+    }
+    if (!second.full) dlss_quality::SetDlssTime(second.dlssMs);
+    const auto action = watch.Tick(second);
+    // With the memory full for minutes a line every ten seconds.
+    static uint32_t slowSeconds = 0;
+    if ((watch.Watching() || second.full) && second.frameMs > 0.0 && (++slowSeconds <= 20 || slowSeconds % 10 == 0))
+        Log(L"DLSS quality: %ls graphics memory: %.0f ms a frame (usual %.0f), on the GPU DLSS %.1f ms (usual %.1f) and frame generation %.1f ms "
+            L"(usual %.1f, %u calls); %llu of %llu MB, %llu of system memory", second.full ? L"full" : L"after a full", second.frameMs, watch.UsualFrame(), second.dlssMs, watch.UsualDlss(),
+            second.generationMs, watch.UsualGeneration(), passes.calls[kGeneration], local.CurrentUsage >> 20, local.Budget >> 20, system.CurrentUsage >> 20);
+    if (action == spill_watch::Action::eDlss) dlss_quality::StartAnew();
+    if (action == spill_watch::Action::eGeneration) gGenerationAnew.store(true, std::memory_order_release);
+    // dlssquality.12: another size for a second (PassSize) did not bring the frames back (Subnautica 2, 23 Dec 2026: 59 to
+    // 53 %, 110 ms before and after), and from DLAA it filled the memory again with one more DLSS feature.
+    if (action == spill_watch::Action::eScene)
+        Log(L"DLSS quality: frames stay slow after a full graphics memory, and neither DLSS nor frame generation is why");
+    if (action == spill_watch::Action::eDlss || action == spill_watch::Action::eGeneration)
+        Log(L"DLSS quality: %ls stays slow although the graphics memory is free again: it starts anew",
+            action == spill_watch::Action::eDlss ? L"DLSS" : L"frame generation");
+}
+
+// OptiScaler answers the game's questions itself, and a DLSS that runs on the scene feed's seat is not the game's.
+// askagain.1: five times a second, on the control worker: NVIDIA's driver has a new reading that often.
+void RefreshGpuLoad(const ControlConfig& control) noexcept
+{
+    const bool own = control.dlssQuality == static_cast<uint32_t>(dlss_quality::Mode::eDynamic) && dlss_quality::Read().engine;
+    const bool feed = scene_feed::live::WantsDynamic();
+    if (!own && !feed) return;
+    const auto reading = gpu_load::Read();
+    if (own) dlss_quality::SetGpuLoad(reading.load);
+    if (feed) scene_feed::live::SetGpuLoad(reading.load);
+    static gpu_load::Step said = gpu_load::Step::eNotAsked;
+    static uint32_t lines = 0;
+    if (reading.step == said || lines >= 6) return;
+    said = reading.step;
+    ++lines;
+    Log(L"DLSS quality: the graphics card's load is known=%d (%.0f %%, step %u, result %d)", reading.step == gpu_load::Step::eReads,
+        reading.load * 100.0, static_cast<uint32_t>(reading.step), reading.result);
+}
+
+// Once a second, on the control worker.
+void RefreshDlssQualityScope() noexcept
+{
+    static uint64_t evaluated = 0;
+    const uint64_t now = scene_feed::seat_dlssg::Snapshot().dlssEvaluated;
+    const bool seatRuns = now != evaluated;
+    evaluated = now;
+    dlss_quality::SetExcluded(optiscaler_host::Detected() || seatRuns);
+    dlss_quality::Tick();
+    dlss_memory::Collect();
+    RefreshGraphicsMemory();
+    // A game that does not follow the engine's scale: from its next start on its questions get the pick instead.
+    static bool saved = false;
+    if (saved || !dlss_quality::Read().engineRefused) return;
+    saved = true;
+    try
+    {
+        const std::wstring path = standalone_ui::SettingsPath("RTX40MFG-UI.ini");
+        if (!path.empty()) WritePrivateProfileStringW(L"Dlss", L"EngineScale", L"0", path.c_str());
+        Log(L"DLSS quality: [Dlss] EngineScale=0 saved in RTX40MFG-UI.ini; delete it to try the engine's scale again");
+    }
+    catch (...) {}
 }
 
 // disk=false refreshes only the in-process copy the menu reads (status_transport::Publish).
@@ -3550,13 +3813,13 @@ bool WriteBridgeStatus(const ControlConfig& control, DWORD pid, bool disk = true
     const auto liveness = ampere_backend::ReadFrameGenerationLiveness();
     sprintf_s(presetStatus, ",\"dlssgPresetLatched\":%u,"
         "\"dlssgPresetSelectionFrozen\":%s,\"dlssgPresetRestartRequired\":%s,"
-        "\"dlssgPresetObserved\":%u,\"dlssgPresetObservedValid\":%s,"
+        "\"dlssgPresetObserved\":%u,\"dlssgPresetObservedValid\":%s,\"dlssgPresetInUse\":%u,"
         "\"dlssgPresetOverrideReadCount\":%llu,\"dlssgPresetCAvailable\":%s,"
         "\"dlssgPresetLiveSwitch\":%u,\"dlssgPresetSwitching\":%s,\"fgLifetimeExact\":%s,\"fgLifetimeVulkan\":%s,"
         "\"fgLifetimeLive\":%u,\"fgLifetimeCreates\":%llu,\"fgLifetimeReleases\":%llu",
         preset.latched, preset.selectionFrozen ? "true" : "false",
         preset.restartRequired ? "true" : "false", preset.observedPreset,
-        preset.observedPresetValid ? "true" : "false",
+        preset.observedPresetValid ? "true" : "false", preset.presetInUse,
         static_cast<unsigned long long>(preset.overrideReads),
         preset.presetCAvailable ? "true" : "false",
         static_cast<uint32_t>(PresetSwitchUnavailableReason(preset.requested)),
@@ -3570,6 +3833,7 @@ bool WriteBridgeStatus(const ControlConfig& control, DWORD pid, bool disk = true
         static_cast<unsigned long long>(liveness.trackedReleases));
     serialized.insert(serialized.rfind('}'), presetStatus);
     serialized.insert(serialized.rfind('}'), DlssSrStatusFragment());
+    serialized.insert(serialized.rfind('}'), DlssQualityStatusFragment(control));
     {
         const auto nr=dlss5::Read();char fragment[1280]{};
         // dx11nr.1: dlss5D3D11 (the DirectX 11 bridge carries DLSS 5) and dlss5D3D11Refusal (why it passes through).
@@ -5132,7 +5396,8 @@ void AdvancePresetSwitch(const sl::ViewportHandle& viewport, bool submit)
     using namespace dlssg_preset_switch;
     const auto phase = static_cast<Phase>(gPresetSwitchPhase.load(std::memory_order_acquire));
     const auto selection = dlssg_preset::ReadSelection();
-    if (phase == Phase::eIdle && !selection.restartRequired)
+    const bool anew = phase == Phase::eIdle && !selection.restartRequired && gGenerationAnew.load(std::memory_order_acquire);
+    if (phase == Phase::eIdle && !selection.restartRequired && !anew)
         return;
     if (!gControlReady.load(std::memory_order_acquire)
         || gGameFrameGenerationViewport.load(std::memory_order_acquire)
@@ -5144,7 +5409,7 @@ void AdvancePresetSwitch(const sl::ViewportHandle& viewport, bool submit)
     sl::DLSSGOptions source{};
     Inputs inputs{};
     inputs.phase = phase;
-    inputs.pending = selection.restartRequired;
+    inputs.pending = selection.restartRequired || anew;
     inputs.supported = PresetSwitchUnavailableReason(selection.requested) == Unavailable::eNone;
     inputs.quiescent = ampere_backend::FrameGenerationQuiescent();
     inputs.gameWantsOn = gGameFrameGenerationOn.load(std::memory_order_acquire);
@@ -5154,6 +5419,7 @@ void AdvancePresetSwitch(const sl::ViewportHandle& viewport, bool submit)
     inputs.elapsedMs = phase == Phase::eDraining && now >= gPresetSwitchStartTick
         ? now - gPresetSwitchStartTick : 0;
     const auto resume = [&]() {
+        if (inputs.gameWantsOn) ampere_backend::GenerationOn();   // now, or with the game's own call after this one
         if (!submit || !inputs.gameWantsOn || !inputs.optionsKnown)
             return;
         // As the game's own call: Streamline creates a new feature, whose
@@ -5185,7 +5451,10 @@ void AdvancePresetSwitch(const sl::ViewportHandle& viewport, bool submit)
             before.latched, before.requested);
         return true;
     };
-    switch (Decide(inputs))
+    const Action action = Decide(inputs);
+    if (anew && action != Action::eNone) gGenerationAnew.store(false, std::memory_order_release);
+    if (anew && action == Action::eRelatch) return;   // no feature is there: the next one is new anyway
+    switch (action)
     {
     case Action::eNone:
     case Action::eKeepDraining:
@@ -5196,6 +5465,7 @@ void AdvancePresetSwitch(const sl::ViewportHandle& viewport, bool submit)
     case Action::eBeginDrain:
     {
         gPresetSwitchStartTick = now;
+        ampere_backend::GenerationOff();
         gPresetSwitchPhase.store(static_cast<uint32_t>(Phase::eDraining), std::memory_order_release);
         const auto liveness = ampere_backend::ReadFrameGenerationLiveness();
         Log(L"DLSS-G preset switch: preset %u -> %u; frame generation Off without resource retention "
@@ -5237,7 +5507,7 @@ void AdvancePresetSwitch(const sl::ViewportHandle& viewport, bool submit)
         gPresetSwitchPhase.store(static_cast<uint32_t>(Phase::eIdle), std::memory_order_release);
         const auto liveness = ampere_backend::ReadFrameGenerationLiveness();
         // A game that turned frame generation off itself retries at its next On.
-        if (inputs.gameWantsOn)
+        if (inputs.gameWantsOn && inputs.pending)
             gPresetSwitchFailedRequest.store(selection.requested, std::memory_order_release);
         Log(L"DLSS-G preset switch: %u feature(s) still live (%u Create(s) in flight) after %llu ms; "
             L"preset %u applies after a restart", liveness.liveFeatures, liveness.createsInFlight,
@@ -5351,8 +5621,6 @@ bool SameMfgControl(const ControlConfig& left,
         && left.dynamic == right.dynamic
         && left.dynamicTargetFrameRate == right.dynamicTargetFrameRate
         && left.dlssgPreset == right.dlssgPreset
-        && left.dlssSrPreset == right.dlssSrPreset
-        && left.dlssRrPreset == right.dlssRrPreset
         && left.dlss5 == right.dlss5
         && left.vsyncMode == right.vsyncMode
         && left.vsyncChosen == right.vsyncChosen
@@ -8136,6 +8404,39 @@ void WrapLatencyFunction(sl::Feature feature, const char* functionName, void*& f
         WrapFeatureFunction(gOriginalReflexSleep, &HookSlReflexSleep, function, L"slReflexSleep");
 }
 
+// dlssquality.1: the game's own question for its render size (slDLSSGetOptimalSettings, slDLSSDGetOptimalSettings), told
+// apart from the ones Streamline's plug-ins ask by themselves (dlss_quality_policy.h). Passed on unchanged; the answer
+// is given further down, at NGX. Both take their two structures by reference.
+using OptimalSettingsFn = sl::Result(const void* options, void* settings);
+std::array<std::atomic<OptimalSettingsFn*>, 2> gOriginalOptimalSettings{};   // Super Resolution, Ray Reconstruction
+
+template <size_t Kind> sl::Result HookSlOptimalSettings(const void* options, void* settings)
+{
+    auto* original = gOriginalOptimalSettings[Kind].load(std::memory_order_acquire);
+    if (!original) return sl::Result::eErrorNotInitialized;
+    // The scene feed's seat asks from this DLL.
+    static const HMODULE self = ModuleFromAddress(reinterpret_cast<const void*>(&ReadInitialDlssQuality));
+    const dlss_quality::GameAskScope scope(ModuleFromAddress(_ReturnAddress()) != self);
+    return original(options, settings);
+}
+
+void WrapOptimalSettings(sl::Feature feature, const char* functionName, void*& function)
+{
+    const bool superResolution = feature == sl::kFeatureDLSS && strcmp(functionName, "slDLSSGetOptimalSettings") == 0;
+    const bool reconstruction = feature == sl::kFeatureDLSS_RR && strcmp(functionName, "slDLSSDGetOptimalSettings") == 0;
+    if (!superResolution && !reconstruction) return;
+    auto* const hook = superResolution ? &HookSlOptimalSettings<0> : &HookSlOptimalSettings<1>;
+    auto* const candidate = reinterpret_cast<OptimalSettingsFn*>(function);
+    if (candidate == hook) return;
+    OptimalSettingsFn* expected = nullptr;
+    const bool first = gOriginalOptimalSettings[superResolution ? 0 : 1].compare_exchange_strong(
+        expected, candidate, std::memory_order_acq_rel);
+    // Another plug-in's function than the one held: the game calls it directly, and its asks read as Streamline's own.
+    if (!first && expected != candidate) return;
+    function = reinterpret_cast<void*>(hook);
+    if (first) Log(L"DLSS quality: %hs wrapped (the game's own questions for its render size)", functionName);
+}
+
 sl::Result HookSlGetFeatureFunction(
     sl::Feature feature, const char* functionName, void*& function)
 {
@@ -8149,7 +8450,10 @@ sl::Result HookSlGetFeatureFunction(
 
     const sl::Result result = original(feature, functionName, function);
     if (result == sl::Result::eOk && function && functionName)
+    {
         WrapLatencyFunction(feature, functionName, function);
+        WrapOptimalSettings(feature, functionName, function);
+    }
     if (result != sl::Result::eOk || feature != sl::kFeatureDLSS_G)
         return result;
     if (function && functionName && strcmp(functionName, "slDLSSGSetOptions") == 0)
@@ -8470,6 +8774,8 @@ struct PluginRelease
     HMODULE sleepOwner = nullptr;
     PFun_slReflexSleep* observedSleep = nullptr;
     HMODULE observedSleepOwner = nullptr;
+    std::array<OptimalSettingsFn*, 2> optimalSettings{};
+    std::array<HMODULE, 2> optimalSettingsOwner{};
 };
 
 PluginRelease ReleaseStreamlinePlugins()
@@ -8518,6 +8824,12 @@ PluginRelease ReleaseStreamlinePlugins()
     release.observedSleep = gObservedReflexSleep.load(std::memory_order_acquire);
     release.observedSleepOwner = release.observedSleep
         ? ModuleFromAddress(reinterpret_cast<const void*>(release.observedSleep)) : nullptr;
+    for (size_t kind = 0; kind != release.optimalSettings.size(); ++kind)
+        if (auto* const held = gOriginalOptimalSettings[kind].load(std::memory_order_acquire))
+        {
+            release.optimalSettings[kind] = held;
+            release.optimalSettingsOwner[kind] = ModuleFromAddress(reinterpret_cast<const void*>(held));
+        }
     for (PluginRelease::Plugin& plugin : release.plugins)
     {
         // Entries first: once the references go, nothing may read the image.
@@ -8604,6 +8916,9 @@ void FinishStreamlinePluginRelease(const PluginRelease& release, sl::Result resu
     ForgetUnloadedOriginal(gOriginalReflexSetMarker, release.marker, release.markerOwner, unloaded);
     ForgetUnloadedOriginal(gOriginalReflexSleep, release.sleep, release.sleepOwner, unloaded);
     ForgetUnloadedOriginal(gObservedReflexSleep, release.observedSleep, release.observedSleepOwner, unloaded);
+    for (size_t kind = 0; kind != release.optimalSettings.size(); ++kind)
+        ForgetUnloadedOriginal(gOriginalOptimalSettings[kind], release.optimalSettings[kind],
+            release.optimalSettingsOwner[kind], unloaded);
     for (ShutdownWatch& watch : gShutdownWatch)
     {
         watch.base.store(0, std::memory_order_release);
@@ -11885,6 +12200,10 @@ void CALLBACK OnDllNotification(
         InstallOptiScalerSlSetD3DDeviceAtLoad(static_cast<HMODULE>(data->loaded.dllBase),
             data->loaded.fullDllName);
     }
+    // linkeddx11.1: a rendering DLL that another DLL of the game's loads may create its D3D11 device before the worker
+    // sees it. Its imports are filled in by now, and it has not run yet (no waits or logging).
+    if (data && reason == kDllLoaded && data->loaded.dllBase)
+        single_overlay::application_imports::ArmLinkedRenderer(static_cast<HMODULE>(data->loaded.dllBase));
     // NGX validates a DLSS-G snippet against the GPU right after mapping it.
     // Declare RTX 30 support before LoadLibrary returns (no waits or logging).
     if (data && reason == kDllLoaded && data->loaded.dllBase && ampere_provider_arch::Armed())
@@ -12342,7 +12661,7 @@ DWORD WINAPI PatchWorker(void* context)
         runtime_log_setting::kSection, runtime_log_setting::kKey,
         statusFileEverySecond ? L"second" : L"30 s and on changes",
         temporal_interval_trace::FileEnabled() ? temporal_interval_trace::FilePath() : L"off");
-    Log(L"RTXMFG build=1.8.1 source=v1.5-flipmeter-20261006 base=intel6.6+optiscaler.1+ring2.3+dltb.2+slhost.1+flipmeter.18+hairdiscovery.1.4.2+reflexfg.2+capture.2+optixell.1+optiout.1+optipace.1+model2x.1+mvfill.1+uioff.1+uistable.1+mfgport.1+hudmatch.1+optiport.1+optcapture.1+optiportdefault.1+xefgdiscovery.1+slrestart.1+nvapipin.1+modeltoggle.1+uirefresh.1+noport.1+optiredirect.1+reflexport.1+portback.1+optionly.1+delayload.1+rtx30.3+xellungated.1+specialk.1a+themidaimports.1+modelchoice.1+xefgmodel.1+splat.2+scenechange.1+xellinput.1+rtx30sl2732.1+mfgunlocker.1+presetc.3+rtx30presetc.1+rtx30stable.1+rtx30ota.1+cudawrapped.2+l10n.8+pin.4+turing.1+sm120.1+unet.1+nvlist.1+rtx30nvapi.1+rtx30buffers.1+gpuname.1+arcnative.3+rtx30flip.2+cudaowner.1+dredtable.1+optidlssg.1+xefgflipmeter.2+releaseleak.1+flipkey.1+cap6.1+optirtx30.1+livepreset.2+routegen.1+hitch.1+xefg134.1+rtx30vulkan.1+vkholes.1+vkvsync.1+vkfps.1+srpreset.1+srpreset.2+srpreset.3+srpreset.4+seam.1+scene.1+logpath.1+rtx20dlssg.1+slinitloop.1+lean160.1+xefgrace.1+latency.1+livepresetall.1+rtx50.1+slinitfg.1+slinitfg.2+psorefused.1+ring2.4+flipqueue.2+vsync.1+coupled.1+wine.1+follow.1+prodtarget.1+menucap.1+vkpreset.1+vsync.2+gatepass.1+vkxefg.1+vkxefg.2+vkxefg.3+vkxefg.4+vkxefg.5+hostgate.1+menu16.1+amdkeep.1+rtx30presetstatus.1+vkswapext.1+presentqueue.1+lockin.1+logkeep.1+amdflip.1+amdqueue.1+presenterlead.1+cudafault.1+mailbox.1+stallguard.1+reflexgate.1+slinitfg.3+dlaalabel.1+crashhost.1+ngxforward.1+vkreflex.1+amdcount.1+hdrpq.1+amdlog.1+amdqueue.2+amdqueue.3+heldrate.1+dlss5.1+dlss5queue.1+dlss5tab.1+dlss5inputs.1+dlss5present.1+dlss5layout.1+dlss5auto.1+dlss5autolabel.1+dlss5rgbamv.1+dlss5unwrap.2+dlss5optiui.1+dlss5optichain.2+dlss5optikey.1+dlss5compare.5+dlss5unwrap.3+dlss5inputs.2+vkdlss5.1+xefgmenu.1+dlss5boost.1+dlss5boost.2+dlss5boost.3+dlss5boost.4+dlss5dots.1+diag171.1+ringcap.1+xemfgsa.1+xemfgsa.2+xemfgsa.3+xemfgsa.4+xemfgsa.5+xemfgsa.6+dlss5adv.1+hairshade.1+hairtrans.3+hairbounce.1+hairalbedo.1+hairtrans.4+hairrefl.1+hairdebug.1+hairstencil.1+hairfold.1+dlss5halfrate.1+dlss5gate.1+vkstages.1+xemfghint.1+underlinetabs.1+halfrateoff.1+firstready.1+interopmenu.3+halfgrid.1+menupoll.1+autoscale.1+autoscale.2+outputwait.1+menufallback.1+dlss5owner.1+runtimesearch.1+startwatch.1+seamstats.1+dlss5cost.1+dx11note.1+faultalive.1+exposureoff.1+amd6x.1+bimodal.1+hdrbridge.1+optiuirevert.1+deepheld.1+smallchain.1+factoryhook.1+smallchain.2+flipkeyoff.1+optimenu.1+admitoffmin.1+dlss5noratio.1+menutab.2+menumouse.1+sapacing.2+admitoff.1+oldruntime.1+nvpresent.1+keybinds.2+debloat.1+debloat.2+slim.1+keybinds.3+winemenu.1+menunotes.1+menuout.1+dlssgtab.1+dlssgtab.2+nrouter.1+optinr.1+menuout.2+nrnames.1+dx11nr.1+nrscale.1+latency.2+pacelock.1+idanchor.1+tabdefault.1+clstate.1+latmon.1+xemfglive.1+latmon.2+latmon.3+xemfglive.2+latmon.4+xemfglive.3+xemfglive.4+xemfglive.6+autorect.1+autofps.1+xemfglive.7+xemfglive.8+xemfglive.9+keyrelease.1+pluginabi.1+diskwrites.1+diskwrites.2+diskwrites.3+pacerfix.3+vmemlog.1+privboot.1+heldprobe.1+wrapbuffers.1+metergate.1+hosthandle.1+rejectlog.1+winequeue.1+rejectlog.2+sleepsight.1+optisleep.1+sdkscan.1+optispace.1+dispoll.1+rtxhair.1+rtxhair.2+rtxhair.3+rtxhair.4+rtxhair.5+rtxhair.6+vkprov.1+vkprov.2+vkprov.3+vkprov.4+hairauto.1+nulltoken.1+discordfix.1+hudlatch.1+portstatus.1+pacediag.1+dlss5presets.1+dlss5presets.2+dlss5tab.1+ngxprov.1+fg95prov.1+vkhair.1+apisetgpa.1+beta2fix.1+ngxrect.1+rtx30ngx.1+ghfix.1+vkhairchain.1+ngxcuda.1+ngxcuda.2+hairmem.2+sl212direct.1+beta3fix.1+pluginprov.2+gatehold.1+xmxdefault.1+hostport.1+slim.2+sl1pass.1+dlss5mips.1+dlss5finite.1+cowtwin.1+cudaheld.1+provkey.1+slprov.1+genswap.1+genswap.2+slshutdown.1+nolzma.1+takeover.1+slshutdown.2+psocache.1+compat.1+genswap30.1+beta2fix.1+hairmenu.1+rtx30optimax.1+rulocale.1+dsretry.1+gpuname.1+vkintermediary.1+witcherlist.1+xemfgcount.1+rtx30ota.1+witcher502.1+discordfix.1+scenefeed.5+scenefeed.6+scenefeed.7+scenefeed.8+scenefeed.9+scenefeed.10+scenefeed.11+scenefeed.12+scenefeed.13+scenefeed.14+scenefeed.15+scenefeed.16+scenefeed.17+scenefeed.18+scenefeed.19+camconst.1+ue4diag.1+ooaimports.1+hdr10bridge.1+fpsseat.1+ue4effects.1+fpsseat.2+ue4cstaa.1+ue4jitter.1+fpsseat.3+noslfactory.1+noslfactory.2+noslfactory.3+eldenfps.1+eldenfps.2+camvec.1+camfov.1+keepproof.1+vsyncdefault.1+fpsseat.4+ue4scale.1+ue4cvars.1+ue4taau.1+ue4steady.1+notaa.1+seatlatency.1+seatlatency.2+xemfgseat.1+d3d12dlss.1+fromsoftres.1+menuinput.1+d3d12taa.3+fromsoftfps.1+d3d11list.1+menucursor.1+ue4view.1+c4723fix.1+slota.1+taawarm.1+slota.2+floor.1+floor.2+mfgfolder.1+discovery.1+gameinputs.1+gameinputs.2+gameinputs.3+gameinputs.4+gameinputs.5+gameinputs.6+menulayout.1+gameinputs.7+gameinputs.8+layerview.1+statuspanel.1+gameinputs.9+gameinputs.10+dynstatus.1+dmfgmax.2+dmfgmax.3+unityview.1+unityview.2+unityview.3+gamecam.1+gamecam.2+xemfgstatus.1+statusgroups.1+statusgroups.2+statusgroups.3+fgoff.1+fgoff.2+camtrust.1+optiinput.5+optiinput.6+optiupscale.2+optiupscale.3+dlss5import.1+dlss5import.2+fromsoftres.2+xemfgcold.1+fromsoftres.3+fromsoftres.4+optiupscale.4+optigaps.1+compatsweep.1+discord173.1+gh7.1+generic.1+opticontrols.1+dlssfetch.1+logline.1+mipbias.1+testdrift.1+globalfix.1+unitymv.5+urpdet.1+nvlist.2+flat2d.5+flat2d.6+vkfeed.8+modeloverride.1+dx12order.2+loaderrace.1+rtx30reshade.1+testercombo.5+dxginame.1+carriedlight.1+motionkeep.3+gameprofile.7+urpdirect.1+indiefix.4+unrealup.1+taatone.1+opticombo.3+fromsoftres.7+enginedll.1+dx12helper.1+atleast.1+nvngxcap.1+pclping.1+depthturns.1+earlyparent.1+reshadescale.1+flat2d.7+dlss11input.1+dlss11preset.1+depthmiss.1+sdkreplace.1+strayfg.1+startnote.1+olddriver.1+modelabels.1" MFG_SESSION_DIAGNOSTICS_LABEL L" outputPullMask=%d occupancyHint=%d "
+    Log(L"RTXMFG build=1.8.2 source=v1.5-flipmeter-20261006 base=intel6.6+optiscaler.1+ring2.3+dltb.2+slhost.1+flipmeter.18+hairdiscovery.1.4.2+reflexfg.2+capture.2+optixell.1+optiout.1+optipace.1+model2x.1+mvfill.1+uioff.1+uistable.1+mfgport.1+hudmatch.1+optiport.1+optcapture.1+optiportdefault.1+xefgdiscovery.1+slrestart.1+nvapipin.1+modeltoggle.1+uirefresh.1+noport.1+optiredirect.1+reflexport.1+portback.1+optionly.1+delayload.1+rtx30.3+xellungated.1+specialk.1a+themidaimports.1+modelchoice.1+xefgmodel.1+splat.2+scenechange.1+xellinput.1+rtx30sl2732.1+mfgunlocker.1+presetc.3+rtx30presetc.1+rtx30stable.1+rtx30ota.1+cudawrapped.2+l10n.8+pin.4+turing.1+sm120.1+unet.1+nvlist.1+rtx30nvapi.1+rtx30buffers.1+gpuname.1+arcnative.3+rtx30flip.2+cudaowner.1+dredtable.1+optidlssg.1+xefgflipmeter.2+releaseleak.1+flipkey.1+cap6.1+optirtx30.1+livepreset.2+routegen.1+hitch.1+xefg134.1+rtx30vulkan.1+vkholes.1+vkvsync.1+vkfps.1+srpreset.1+srpreset.2+srpreset.3+srpreset.4+seam.1+scene.1+logpath.1+rtx20dlssg.1+slinitloop.1+lean160.1+xefgrace.1+latency.1+livepresetall.1+rtx50.1+slinitfg.1+slinitfg.2+psorefused.1+ring2.4+flipqueue.2+vsync.1+coupled.1+wine.1+follow.1+prodtarget.1+menucap.1+vkpreset.1+vsync.2+gatepass.1+vkxefg.1+vkxefg.2+vkxefg.3+vkxefg.4+vkxefg.5+hostgate.1+menu16.1+amdkeep.1+rtx30presetstatus.1+vkswapext.1+presentqueue.1+lockin.1+logkeep.1+amdflip.1+amdqueue.1+presenterlead.1+cudafault.1+mailbox.1+stallguard.1+reflexgate.1+slinitfg.3+dlaalabel.1+crashhost.1+ngxforward.1+vkreflex.1+amdcount.1+hdrpq.1+amdlog.1+amdqueue.2+amdqueue.3+heldrate.1+dlss5.1+dlss5queue.1+dlss5tab.1+dlss5inputs.1+dlss5present.1+dlss5layout.1+dlss5auto.1+dlss5autolabel.1+dlss5rgbamv.1+dlss5unwrap.2+dlss5optiui.1+dlss5optichain.2+dlss5optikey.1+dlss5compare.5+dlss5unwrap.3+dlss5inputs.2+vkdlss5.1+xefgmenu.1+dlss5boost.1+dlss5boost.2+dlss5boost.3+dlss5boost.4+dlss5dots.1+diag171.1+ringcap.1+xemfgsa.1+xemfgsa.2+xemfgsa.3+xemfgsa.4+xemfgsa.5+xemfgsa.6+dlss5adv.1+hairshade.1+hairtrans.3+hairbounce.1+hairalbedo.1+hairtrans.4+hairrefl.1+hairdebug.1+hairstencil.1+hairfold.1+dlss5halfrate.1+dlss5gate.1+vkstages.1+xemfghint.1+underlinetabs.1+halfrateoff.1+firstready.1+interopmenu.3+halfgrid.1+menupoll.1+autoscale.1+autoscale.2+outputwait.1+menufallback.1+dlss5owner.1+runtimesearch.1+startwatch.1+seamstats.1+dlss5cost.1+dx11note.1+faultalive.1+exposureoff.1+amd6x.1+bimodal.1+hdrbridge.1+optiuirevert.1+deepheld.1+smallchain.1+factoryhook.1+smallchain.2+flipkeyoff.1+optimenu.1+admitoffmin.1+dlss5noratio.1+menutab.2+menumouse.1+sapacing.2+admitoff.1+oldruntime.1+nvpresent.1+keybinds.2+debloat.1+debloat.2+slim.1+keybinds.3+winemenu.1+menunotes.1+menuout.1+dlssgtab.1+dlssgtab.2+nrouter.1+optinr.1+menuout.2+nrnames.1+dx11nr.1+nrscale.1+latency.2+pacelock.1+idanchor.1+tabdefault.1+clstate.1+latmon.1+xemfglive.1+latmon.2+latmon.3+xemfglive.2+latmon.4+xemfglive.3+xemfglive.4+xemfglive.6+autorect.1+autofps.1+xemfglive.7+xemfglive.8+xemfglive.9+keyrelease.1+pluginabi.1+diskwrites.1+diskwrites.2+diskwrites.3+pacerfix.3+vmemlog.1+privboot.1+heldprobe.1+wrapbuffers.1+metergate.1+hosthandle.1+rejectlog.1+winequeue.1+rejectlog.2+sleepsight.1+optisleep.1+sdkscan.1+optispace.1+dispoll.1+rtxhair.1+rtxhair.2+rtxhair.3+rtxhair.4+rtxhair.5+rtxhair.6+vkprov.1+vkprov.2+vkprov.3+vkprov.4+hairauto.1+nulltoken.1+discordfix.1+hudlatch.1+portstatus.1+pacediag.1+dlss5presets.1+dlss5presets.2+dlss5tab.1+ngxprov.1+fg95prov.1+vkhair.1+apisetgpa.1+beta2fix.1+ngxrect.1+rtx30ngx.1+ghfix.1+vkhairchain.1+ngxcuda.1+ngxcuda.2+hairmem.2+sl212direct.1+beta3fix.1+pluginprov.2+gatehold.1+xmxdefault.1+hostport.1+slim.2+sl1pass.1+dlss5mips.1+dlss5finite.1+cowtwin.1+cudaheld.1+provkey.1+slprov.1+genswap.1+genswap.2+slshutdown.1+nolzma.1+takeover.1+slshutdown.2+psocache.1+compat.1+genswap30.1+beta2fix.1+hairmenu.1+rtx30optimax.1+rulocale.1+dsretry.1+gpuname.1+vkintermediary.1+witcherlist.1+xemfgcount.1+rtx30ota.1+witcher502.1+discordfix.1+scenefeed.5+scenefeed.6+scenefeed.7+scenefeed.8+scenefeed.9+scenefeed.10+scenefeed.11+scenefeed.12+scenefeed.13+scenefeed.14+scenefeed.15+scenefeed.16+scenefeed.17+scenefeed.18+scenefeed.19+camconst.1+ue4diag.1+ooaimports.1+hdr10bridge.1+fpsseat.1+ue4effects.1+fpsseat.2+ue4cstaa.1+ue4jitter.1+fpsseat.3+noslfactory.1+noslfactory.2+noslfactory.3+eldenfps.1+eldenfps.2+camvec.1+camfov.1+keepproof.1+vsyncdefault.1+fpsseat.4+ue4scale.1+ue4cvars.1+ue4taau.1+ue4steady.1+notaa.1+seatlatency.1+seatlatency.2+xemfgseat.1+d3d12dlss.1+fromsoftres.1+menuinput.1+d3d12taa.3+fromsoftfps.1+d3d11list.1+menucursor.1+ue4view.1+c4723fix.1+slota.1+taawarm.1+slota.2+floor.1+floor.2+mfgfolder.1+discovery.1+gameinputs.1+gameinputs.2+gameinputs.3+gameinputs.4+gameinputs.5+gameinputs.6+menulayout.1+gameinputs.7+gameinputs.8+layerview.1+statuspanel.1+gameinputs.9+gameinputs.10+dynstatus.1+dmfgmax.2+dmfgmax.3+unityview.1+unityview.2+unityview.3+gamecam.1+gamecam.2+xemfgstatus.1+statusgroups.1+statusgroups.2+statusgroups.3+fgoff.1+fgoff.2+camtrust.1+optiinput.5+optiinput.6+optiupscale.2+optiupscale.3+dlss5import.1+dlss5import.2+fromsoftres.2+xemfgcold.1+fromsoftres.3+fromsoftres.4+optiupscale.4+optigaps.1+compatsweep.1+discord173.1+gh7.1+generic.1+opticontrols.1+dlssfetch.1+logline.1+mipbias.1+testdrift.1+globalfix.1+unitymv.5+urpdet.1+nvlist.2+flat2d.5+flat2d.6+vkfeed.8+modeloverride.1+dx12order.2+loaderrace.1+rtx30reshade.1+testercombo.5+dxginame.1+carriedlight.1+motionkeep.3+gameprofile.7+urpdirect.1+indiefix.4+unrealup.1+taatone.1+opticombo.3+fromsoftres.7+enginedll.1+dx12helper.1+atleast.1+nvngxcap.1+pclping.1+depthturns.1+earlyparent.1+reshadescale.1+flat2d.7+dlss11input.1+dlss11preset.1+depthmiss.1+sdkreplace.1+strayfg.1+startnote.1+olddriver.1+modelabels.1+genreuse.1+kcdcamera.1+jitteredge.1+camerasolve.3+mipbias.2+camerasubmit.1+heightunits.1+reportfix.1+scenefeedprs.1+reportfix.2+bridgequeue.1+dlssquality.28+hiddenimports.1+dunia.7+displayscaling.1+skyrim.1+skyrim.2+feeddynamic.1+skyrim.3+skyrim.4+stylenames.1+sekirores.1+queueshare.1+borderless.1+movers.1+outputaddress.1+motiontests.1+choicehold.1+scalingtest.1+sharedread.1+askonce.1+linkeddx11.1+displayscaling.2+overlayhooks.2+respawn.1+gammaramp.1+partsize.1+sizecarry.1+presetletter.1+movers.19+reshadedepth.1+placehold.1+hostgamma.1+memory.1+camerawrites.1+creationplace.1+listtaa.1+vkcamera.2+offscreenhud.2+ownupscaler.1+drawnbuffer.1+steadylayer.1+enlarge.1+apartlayer.1+xefgcopy.1+hostgamma.2+hostpair.1+optistretch.1" MFG_SESSION_DIAGNOSTICS_LABEL L" outputPullMask=%d occupancyHint=%d "
         L"uiInputs=framed-observations uiRecomposition=game-managed",
         MFG_UNLOCK_OUTPUT_PULL_MASK_ONLY,
         MFG_UNLOCK_OUTPUT_PULL_MASK_OCCUPANCY);
@@ -12466,11 +12785,12 @@ DWORD WINAPI PatchWorker(void* context)
 #endif
     for (;;)
     {
-        Sleep(100);
+        control_wake::Wait(100);
         single_module::DrainLog(&QueuedLog);
         latency_probe::Flush();
         rtx_hair::universal::CollectVertices();
         LogProviderLoads();
+        single_overlay::application_imports::ReportLinkedRenderers();
 #if MFG_UNLOCK_SESSION_DIAGNOSTICS
         ULONGLONG faultTick = 0;
         ULONG64 faultAddress = 0;
@@ -12518,10 +12838,13 @@ DWORD WINAPI PatchWorker(void* context)
         // dmfgmax.2: a live limit change that could not run yet (slShutdown held the plug-ins, or a plug-in had not
         // finished its startup); a no-op while the plug-ins hold the saved limit.
         ApplyDynamicMaxLive();
+        if ((dlss5OtherModTicks & 1) == 0) RefreshGpuLoad(activeControl);
         if (++dlss5OtherModTicks >= 10)
         {
             dlss5OtherModTicks = 0;
             RefreshDlss5OtherMod();
+            RefreshDynamicGoal(activeControl);
+            RefreshDlssQualityScope();
         }
         ngx_provider::FlushExportProbes();
         // A missed load notification still finds the SDK pair within 5 s.
@@ -12570,6 +12893,8 @@ DWORD WINAPI PatchWorker(void* context)
                     activeControl.dynamicExperimental56,
                     activeControl.generatedOnlyDebug,
                     activeControl.intervalLogging, mfgChanged);
+                RefreshDynamicGoal(activeControl);
+                heartbeatTicks = 7;   // the menu shows what became of it 300 ms from now, not a second
             }
         }
 
@@ -12786,8 +13111,42 @@ extern "C" BOOL WINAPI MfgUnlockCoreEntry(HINSTANCE instance, DWORD reason, LPVO
         dlssg_preset::SetCreateQuiescenceProbe(&ampere_backend::FrameGenerationQuiescent);
         dlss_sr::SetLogCallback(&MidpointLog);
         dlss5::SetLogCallback(&MidpointLog);
+        // queueshare.1: before any device: the scene feed hooks the queues' submissions first, DLSS 5 goes behind it.
+        dlss5::SetQueueShare(&scene_feed::live12::ShareSubmit);
         dlss_sr::SetInitialSelectionLoader(&ReadInitialDlssSrPreset);
         dlss_sr::SetInitialRrSelectionLoader(&ReadInitialDlssRrPreset);
+        dlss_quality::SetLogCallback(&MidpointLog);
+        dlss_memory::SetLogCallback(&MidpointLog);
+        dlss_quality::SetInitialSelectionLoader(&ReadInitialDlssQuality);
+        dlss_quality::SetExcluded(optiscaler_host::Detected());
+        // dlssquality.2: a pick changes a running Unreal game through the engine's own render scale.
+        unreal_scale::SetLogCallback(&MidpointLog);
+        // J and K cost what the frame's size costs; L, M and the driver's own choice may cost the largest size.
+        dlss_quality::SetCostProbe([]() noexcept
+        {
+            const uint32_t preset = dlss_sr::Requested();
+            return dlss_quality::Model{preset != dlss_sr::kPresetJ && preset != dlss_sr::kPresetK,
+                preset == dlss_sr::kGameOrDriver, preset};
+        });
+        {
+            const std::wstring path = standalone_ui::SettingsPath("RTX40MFG-UI.ini");
+            const auto setting = [&path](const wchar_t* key) { return path.empty() || GetPrivateProfileIntW(L"Dlss", key, 1, path.c_str()) != 0; };
+            if (setting(L"EngineScale"))
+                dlss_quality::SetEngine(red_scale::Applies() ? &red_scale::Engine() : asked_scale::Applies() ? &asked_scale::Engine()
+                    : &unreal_scale::Engine());
+            asked_scale::SetLogCallback(&MidpointLog);
+            asked_scale::SetHookInstaller(&InstallPictureSetUp, &PictureSetUpOriginal);
+            // orbitdlss.1: Cyberpunk 2077. EngineBuffers=1: smaller sizes are drawn into the buffers there are (red_scale.h: a ghost).
+            red_scale::SetLogCallback(&MidpointLog);
+            red_scale::SetKeepsBuffers(!path.empty() && GetPrivateProfileIntW(L"Dlss", L"EngineBuffers", 0, path.c_str()) != 0);
+            red_scale::SetHookInstaller(&InstallRedViewSizes, &RedViewSizesOriginal);
+        }
+        {
+            // Ray Reconstruction takes the time of the size it draws, whatever it was made for (5.2 ms at 67 %, 3.4 at 50, 1.9 at 30,
+            // 4K on an RTX 4080), but the memory of the size it was made for: 2 GB for all of the output.
+            dlss_quality::SetRayReconstructionCostProbe([]() noexcept
+            { return dlss_quality::Model{true, false, dlss_sr::RequestedRr() | 0x01000000u, false}; });
+        }
         dlss_sr::SetDrsHookInstaller(&InstallDlssSrDrsHook);
         dlss_sr::SetRuntimeEligibilityProbe(&LivePresetGpu);
         dlssg_preset::SetSettingFilter(dlss_sr::kDrsPresetSetting, &FilterDrsSetting);

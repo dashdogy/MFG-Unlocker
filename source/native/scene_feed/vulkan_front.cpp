@@ -1,6 +1,7 @@
 // SceneFeed live: the Vulkan front of the bridge (vulkan_front.h).
 #include "scene_feed/vulkan_front.h"
 #include "scene_feed/bridge_back.h"
+#include "scene_feed/vulkan_camera.h"
 #include "scene_feed/vulkan_front_device.h"
 #include "scene_feed/vulkan_input_ring.h"
 #include "scene_feed/vulkan_observer.h"
@@ -370,6 +371,7 @@ public:
         InputRing::Taken inputs;
         bool handed = ring_ && ring_->Take(info.pWaitSemaphores, info.pWaitSemaphores ? info.waitSemaphoreCount : 0u, inputs);
         vulkan_observer::Present(set.extent.width, set.extent.height, handed && inputs.runtime != 0);
+        vulkan_camera::Present(set.extent.width, set.extent.height, handed && inputs.runtime != 0);
         Commands* converting = nullptr;
         if (handed && !inputs.runtime) {
             converting = Converting(queue);
@@ -393,6 +395,7 @@ public:
         if (entry && Carry(*entry, value, result)) {
             // Without either the capture is empty and the feed works from the picture.
             scene_ = !handed ? live::SceneCapture{} : inputs.runtime ? Scene12(inputs) : Observed12(inputs);
+            if (handed) HandCamera(inputs.serial, scene_);
             result = PresentInner(set.sync, !set.sync && set.tearing && tearing_ ? UINT(DXGI_PRESENT_ALLOW_TEARING) : 0u);
             presents_.fetch_add(1, std::memory_order_relaxed);
         } else queue_->Wait(sharedFence12_.Get(), value);   // left out: the image is free once the game has drawn it
@@ -474,6 +477,22 @@ private:
         scene.gameJitterY = in.jitterY;
         scene.gameReset = in.reset;
         return scene;
+    }
+
+    // The camera those inputs were drawn with (vulkan_camera.h), as the DirectX observers hand theirs over: nothing unless the
+    // settings ask for it.
+    static void HandCamera(uint64_t serial, live::SceneCapture& scene) noexcept
+    {
+        vulkan_camera::Frame camera;
+        if (!vulkan_camera::Hands() || !vulkan_camera::Of(serial, camera)) return;
+        if (camera.motionKnown) {
+            scene.gameCameraKnown = scene.gameCameraStored = true;
+            std::memcpy(scene.gameCamera, camera.motion, sizeof(scene.gameCamera));
+        }
+        scene.gameLensKnown = true;
+        std::memcpy(scene.gameLens, camera.lens, sizeof(scene.gameLens));
+        scene.gameTurnKnown = camera.turnKnown;
+        std::memcpy(scene.gameTurn, camera.turn, sizeof(scene.gameTurn));
     }
 
     // What the observer found, as the DirectX observers hand theirs over (live_types.h).
@@ -1067,6 +1086,7 @@ bool CanObserve(VkDevice device) noexcept
 void DeviceDestroying(VkDevice device) noexcept
 {
     vulkan_observer::Close(device);
+    vulkan_camera::Close(device);
     try {
         std::lock_guard creation(gCreation);
         if (const auto front = CurrentFront(); front && front->Device() == device) CloseFront();
@@ -1203,8 +1223,11 @@ bool RecordInputs(VkCommandBuffer command, const xess_vulkan::DlssInputs& inputs
 {
     try {
         const auto ring = CurrentRing();
-        if (!ring || !ring->Record(command, inputs, runtime)) return false;
+        uint64_t serial = 0;
+        if (!ring || !ring->Record(command, inputs, runtime, &serial)) return false;
         gWatching.store(true, std::memory_order_release);
+        if (vulkan_camera::Watching())
+            vulkan_camera::Called(command, serial, {true, inputs.depth, inputs.renderWidth, inputs.renderHeight, inputs.jitterX, inputs.jitterY, inputs.reset});
         return true;
     } catch (...) { return false; }
 }
@@ -1213,8 +1236,10 @@ bool RecordFound(VkCommandBuffer command, const InputRing::Found& found) noexcep
 {
     try {
         const auto ring = CurrentRing();
-        if (!ring || !ring->RecordFound(command, found)) return false;
+        uint64_t serial = 0;
+        if (!ring || !ring->RecordFound(command, found, &serial)) return false;
         gWatching.store(true, std::memory_order_release);
+        if (!found.motion && vulkan_camera::Watching()) vulkan_camera::Called(command, serial, {false, found.image, found.width, found.height, 0.0f, 0.0f, false});
         return true;
     } catch (...) { return false; }
 }
@@ -1246,9 +1271,10 @@ void Describe(char* text, size_t count) noexcept
         if (front) {
             char inputs[240] = "inputs unavailable";
             if (const auto ring = front->Ring()) ring->Describe(inputs, sizeof(inputs));
-            char observer[200]{};
+            char observer[200]{}, camera[120]{};
             vulkan_observer::Describe(observer, sizeof(observer));
-            snprintf(text, count, "vulkan presents=%llu wait=timeline %s %s", static_cast<unsigned long long>(front->Presents()), observer, inputs);
+            vulkan_camera::Describe(camera, sizeof(camera));
+            snprintf(text, count, "vulkan presents=%llu wait=timeline %s %s %s", static_cast<unsigned long long>(front->Presents()), observer, camera, inputs);
         }
         else snprintf(text, count, "vulkan none");
     } catch (...) { text[0] = '\0'; }

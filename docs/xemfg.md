@@ -113,9 +113,9 @@ by default (on NVIDIA with its tensor cores). `XeFGModel = default` under
 generated frame is made when DLSS Frame Generation asks for it, as XeSS Frame
 Generation spreads its own frames.
 
-1. Install MFG Unlocker as an OptiScaler plugin (`MFGUnlocker.asi` in
-   `OptiScaler\plugins`, `LoadAsiPlugins = true` under `[Plugins]`) with an
-   OptiScaler nightly from nightly-20261122 on, or
+1. Install MFG Unlocker as an
+   [OptiScaler plugin](optiscaler.md#install-as-a-plugin) (`MFGUnlocker.asi` in
+   `OptiScaler\plugins`) with an OptiScaler nightly from nightly-20261122 on, or
    [our OptiScaler build](optiscaler.md#which-optiscaler-build). MFG Unlocker
    registers its provider with OptiScaler under the name `MFGUnlocker`, so no
    extra DLL is needed. Without the plugin the provider does not load and
@@ -138,6 +138,11 @@ vectors must cover the same pixel area as the depth (the game's own rectangles
 are used when it passes them), and the game's UI texture is not used (its
 HUD-less image is). Dynamic MFG on this route needs
 [our V1.7.2 OptiScaler build](optiscaler.md#which-optiscaler-build).
+
+The provider runs on its own copy of OptiScaler's `libxess_fg.dll`, kept in
+`%LOCALAPPDATA%\RTXMFG\XeFG`, so another DLSS-G to XeFG replacement in the same
+game does not get in its way. If the copy cannot be made, it uses OptiScaler's
+file directly. The `provider_image` line in the RTXMFG log says which one it is.
 
 If a live switch fails, save the provider choice in the INI before launching
 and restart the game. The host can keep a provider or a maximum from startup.

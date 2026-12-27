@@ -60,6 +60,21 @@ int wmain(int argc, wchar_t** argv)
         check(hook.current && hook.original && hook.generation == 7 && hook.owner == module,
             "entry ownership, generation, trampoline and readback match");
     }
+    {
+        // presetletter.1: the report's entry too, but only in a build whose function names the preset in use.
+        const auto layout = [&] {
+            for (const auto& reader : dlssg_preset::gCachedReaders)
+                if (reader.module.load() == module) return reader.config;
+            return dlssg_preset::config::Layout{};
+        }();
+        const auto hook = entry_detour::ReadSnapshot(entry_detour::Kind::eDlssgPresetReport, module);
+        std::cout << "preset report: effective=" << (layout.effective != 0) << " current=" << hook.current << '\n';
+        check((layout.effective != 0) == dlssg_provider_policy::ProviderImplementsPresetC(module),
+            "the function that names the preset in use is found in 310.9.16 alone");
+        check(layout.effective ? hook.current && hook.original && hook.generation == 7
+                && reinterpret_cast<uintptr_t>(hook.target) == layout.report.begin
+            : !hook.installed, "its report is hooked there and left alone elsewhere");
+    }
     if (routeMode)
         check(dlssg_preset::AdoptRouteReader(module, entry_detour::ReadSnapshot(routeHook).target, 7, routeHook),
             "repeated adoption preserves the installed route");

@@ -4,6 +4,7 @@
 #include "scene_feed/live_bridge.h"
 #include "scene_feed/live_host.h"
 #include "scene_feed/seat_dlssg.h"
+#include "scene_feed/window_size.h"
 #include "single_module.h"
 #include "scene_feed_dxbc/stretch.h"
 #include <atomic>
@@ -23,7 +24,15 @@ namespace
 constexpr DWORD kListWaitMs = 2000;
 // The longest a resize or the final release waits for the queue before it lets go of what the queue used.
 constexpr DWORD kIdleWaitMs = 2000;
+// The longest a present is held for the queue: past it the game goes on, whatever still waits. And how often the wait
+// for the screen looks at the chain's statistics, in 100 ns.
+constexpr DWORD kHoldMs = 100;
+constexpr LONGLONG kHoldStep = 5000;
 std::atomic<uint32_t> gLogged{0};
+// For the feed's log line (QueueHeld): the running mean of the time a present was held, and whether the last one was
+// also held for the screen.
+std::atomic<uint32_t> gHeldUs{0};
+std::atomic<bool> gHeldForScreen{false};
 
 // ---------------------------------------------------------------- process-wide state
 // One bridge per process: claimed for the whole of a front's creation and until the chain's last reference has gone.
@@ -158,6 +167,20 @@ bool Back::MakeSharedFence(HANDLE& handle, const char*& why)
     if (SUCCEEDED(hr)) hr = device12_->CreateSharedHandle(sharedFence12_.Get(), nullptr, GENERIC_ALL, nullptr, &handle);
     if (FAILED(hr)) return Failed(why, "shared_fence", hr);
     return true;
+}
+
+bool Back::MakeReadFence(HANDLE& handle) noexcept
+{
+    handle = nullptr;
+    HRESULT hr = device12_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&readFence12_));
+    if (SUCCEEDED(hr)) hr = device12_->CreateSharedHandle(readFence12_.Get(), nullptr, GENERIC_ALL, nullptr, &handle);
+    if (FAILED(hr)) readFence12_.Reset();
+    return SUCCEEDED(hr);
+}
+
+void Back::ReadDone() noexcept
+{
+    if (readFence12_ && SUCCEEDED(queue_->Signal(readFence12_.Get(), readValue_ + 1))) ++readValue_;
 }
 
 bool Back::MakeLists(const char*& why)
@@ -305,7 +328,12 @@ void Back::WantedOutput(UINT& width, UINT& height) const noexcept
     if (!outputAtWindow_) return;
     // A minimised window has no client area: the size the chain has stands in for it until the window is back.
     UINT clientWidth = outputWidth_, clientHeight = outputHeight_;
-    if (!IsIconic(window_)) ClientSize(window_, clientWidth, clientHeight);
+    // sekirores.1: in pixels: the picture was made 3072 x 1728 of a 3840 x 2160 window at 125 % (ClientPixels).
+    uint32_t pixelsWidth = 0, pixelsHeight = 0;
+    if (!IsIconic(window_) && ClientPixels(window_, pixelsWidth, pixelsHeight)) {
+        clientWidth = pixelsWidth;
+        clientHeight = pixelsHeight;
+    }
     if (clientWidth >= width && clientHeight >= height && (clientWidth > width || clientHeight > height)) {
         width = clientWidth;
         height = clientHeight;
@@ -607,15 +635,64 @@ bool Back::Carry(List& entry, uint64_t value, HRESULT& result) noexcept
     ID3D12CommandList* const lists[] = {list};
     queue_->ExecuteCommandLists(1, lists);
     entry.done = Mark();
+    carried_.Push(entry.done);
+    ReadDone();
     return true;
 }
 
 HRESULT Back::PresentInner(UINT sync, UINT flags) noexcept
 {
+    queueHeld_ = false;
+    queueSync_ = sync != 0;
     tPresenting = this;
     const HRESULT result = inner_->Present(sync, flags);
     tPresenting = nullptr;
     return result;
+}
+
+// ---------------------------------------------------------------- the queue behind the screen (bridgequeue.1)
+void Back::Hold(HRESULT presented) noexcept
+{
+    if (!queueLimit_ || queueHeld_) return;
+    queueHeld_ = true;
+    LARGE_INTEGER rate{}, began{}, ended{};
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&began);
+    // The frame `queueLimit_` presents back, finished on the GPU. A signal the queue refused never comes.
+    if (const uint64_t value = carried_.Behind(queueLimit_); value && !signalPending_) WaitOwn(value, kHoldMs);
+    // An occluded window's frames reach no screen.
+    const bool screen = presented == S_OK && HoldForScreen();
+    QueryPerformanceCounter(&ended);
+    gHeldForScreen.store(screen, std::memory_order_relaxed);
+    const int64_t us = rate.QuadPart > 0 ? (ended.QuadPart - began.QuadPart) * 1000000 / rate.QuadPart : 0;
+    const uint32_t mean = gHeldUs.load(std::memory_order_relaxed);
+    gHeldUs.store(uint32_t((int64_t(mean) * 15 + us) / 16), std::memory_order_relaxed);
+}
+
+bool Back::HoldForScreen() noexcept
+{
+    UINT last = 0;
+    if (FAILED(inner_->GetLastPresentCount(&last))) return false;
+    DXGI_FRAME_STATISTICS statistics{};
+    const auto read = [&] { return inner_->GetFrameStatistics(&statistics) == S_OK; };
+    const bool valid = read();
+    if (!display_.Presented(last, valid, statistics.PresentCount, statistics.PresentRefreshCount, queueSync_)) return false;
+    const ULONGLONG start = GetTickCount64();
+    bool reached = bridge_queue::Waiting(last, statistics.PresentCount) <= queueLimit_;
+    while (!reached && GetTickCount64() - start < kHoldMs) {
+        if (!holdTimer_) {
+            holdTimer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if (!holdTimer_) holdTimer_ = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+        }
+        LARGE_INTEGER step{};
+        step.QuadPart = -kHoldStep;
+        if (holdTimer_ && SetWaitableTimer(holdTimer_, &step, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(holdTimer_, kHoldMs);
+        else Sleep(1);
+        if (!read()) break;
+        reached = bridge_queue::Waiting(last, statistics.PresentCount) <= queueLimit_;
+    }
+    display_.Waited(reached);
+    return true;
 }
 
 bool Back::RunSceneHandler(bool (*handler)(const live::SceneColor&, ID3D12Resource*) noexcept, const live::SceneColor& scene,
@@ -662,6 +739,7 @@ void Back::ReleaseBack() noexcept
         (void)stretchTargets_.Detach();
         (void)ownFence_.Detach();
         (void)sharedFence12_.Detach();
+        (void)readFence12_.Detach();
         (void)queue_.Detach();
         ownEvent_ = nullptr;
     }
@@ -683,9 +761,14 @@ void Back::ReleaseBack() noexcept
     }
     ownFence_.Reset();
     sharedFence12_.Reset();
+    readFence12_.Reset();
     queue_.Reset();
     device12_.Reset();
     if (ownEvent_) CloseHandle(ownEvent_);
+    if (holdTimer_) CloseHandle(holdTimer_);
+    holdTimer_ = nullptr;
+    gHeldUs.store(0, std::memory_order_relaxed);
+    gHeldForScreen.store(false, std::memory_order_relaxed);
 }
 
 void Back::Withdraw() noexcept
@@ -695,6 +778,19 @@ void Back::Withdraw() noexcept
 
 // ---------------------------------------------------------------- what the feed asks (live_bridge.h)
 bool Active() noexcept { return gActive.load(std::memory_order_acquire); }
+void HoldQueue(HRESULT presented) noexcept
+{
+    if (tPresenting) tPresenting->Hold(presented);
+}
+void ReadDone() noexcept
+{
+    if (tPresenting) tPresenting->ReadDone();
+}
+void QueueHeld(uint32_t& microseconds, bool& screen) noexcept
+{
+    microseconds = gHeldUs.load(std::memory_order_relaxed);
+    screen = gHeldForScreen.load(std::memory_order_relaxed);
+}
 ID3D12Device* Device() noexcept { return gDevice.load(std::memory_order_acquire); }
 ID3D12CommandQueue* Queue() noexcept { return gQueue.load(std::memory_order_acquire); }
 

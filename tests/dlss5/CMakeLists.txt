@@ -25,6 +25,8 @@ add_test(NAME dlss5-present-streamline-proxy COMMAND Dlss5Tests present-streamli
 add_test(NAME dlss5-slots-full COMMAND Dlss5Tests slots)
 # Witcher 3: our hair runtime's table hook holds the queue's ExecuteCommandLists slot.
 add_test(NAME dlss5-own-queue-layer COMMAND Dlss5Tests own-queue-layer)
+# queueshare.1: the scene feed's hook stands on the runtime's ExecuteCommandLists.
+add_test(NAME dlss5-shared-queue-hook COMMAND Dlss5Tests shared-queue-hook)
 # autoscale.1: no replacement beside the live feature; in place from then on.
 add_test(NAME dlss5-replace-failure COMMAND Dlss5Tests replace-failure)
 # nrscale.1: no room beside the live feature in the video memory budget: in place for that change.

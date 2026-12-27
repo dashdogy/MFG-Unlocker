@@ -13,6 +13,7 @@
 // Shared textures rest in COMMON on this side. A copy source (or a texture a shader only reads) is promoted from COMMON
 // and decays back when its list ends, so no barrier is recorded for one and the front may write it again once the queue
 // has passed.
+#include "scene_feed/bridge_queue.h"
 #include "scene_feed/live_policy.h"
 #include "scene_feed/live_types.h"
 #include "scene_feed/shared_texture.h"
@@ -25,9 +26,10 @@
 
 namespace scene_feed::bridge
 {
-// Lists in flight on the bridge queue, which is also how many frames the game may run ahead of the GPU: DirectX 11's
-// own default maximum frame latency, which nothing enforces while the hidden chain is not presented.
-constexpr uint32_t kLists = 3;
+// Lists in flight on the bridge queue: the most frames a game may run ahead of the GPU, DirectX 11's own default. A
+// front bounds them further with queueLimit_ (bridge_queue.h), since nothing else does while the hidden chain is not
+// presented.
+constexpr uint32_t kLists = bridge_queue::kDefaultFrames;
 constexpr UINT kPresentBuffers = 3;
 
 // The bridge's log lines, and failures of a running bridge: each is logged the first time it happens in the process,
@@ -58,6 +60,9 @@ enum Reason : uint32_t
 };
 bool First(uint32_t reason) noexcept;
 
+// For the feed's log line: how long a present was held for the queue on average, and whether for the screen too.
+void QueueHeld(uint32_t& microseconds, bool& screen) noexcept;
+
 // One bridge per process: claimed for the whole of a front's creation and until its last reference has gone.
 bool Claim() noexcept;
 void Unclaim() noexcept;
@@ -78,6 +83,12 @@ public:
     const live::SceneCapture& Scene() const noexcept { return scene_; }
     // The shared colour as the bridge's DirectX 12 device sees it, while the presentation chain is larger than it.
     bool Colour(live::SceneColor& out) const noexcept;
+    // bridgequeue.1: the presenting thread waits here until no more than queueLimit_ frames are out (bridge_queue.h).
+    // Once per present: the feed calls it from inside the presentation chain's Present, before Reflex's sleep and the
+    // next frame's start marker, and the front after that call for a present no feed saw. `presented`: its result.
+    void Hold(HRESULT presented) noexcept;
+    // sharedread.1: all that reads this frame's shared textures so far has been handed to the queue.
+    void ReadDone() noexcept;
 
 protected:
     template<class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
@@ -119,6 +130,9 @@ protected:
     bool MakeDevice(const LUID& adapter, const char*& why);
     // The fence both sides see. `handle` is the front's to open on the game's device and close.
     bool MakeSharedFence(HANDLE& handle, const char*& why);
+    // sharedread.1: and the one back, which the queue signals behind its last read of what the game's device shares. The game's
+    // device waits for it before its next frame writes there again.
+    bool MakeReadFence(HANDLE& handle) noexcept;
     // The queue's own fence and its lists.
     bool MakeLists(const char*& why);
     // The presentation chain on the game's window. The seat takes it and the feed attaches from inside this call, so
@@ -135,6 +149,8 @@ protected:
     bool Carry(List& entry, uint64_t value, HRESULT& result) noexcept;
     // The presentation chain's Present: the feed asks for the capture (scene_) from inside it.
     HRESULT PresentInner(UINT sync, UINT flags) noexcept;
+    // Hold's wait for the screen, where it applies (bridge_queue::Display). True: it waited.
+    bool HoldForScreen() noexcept;
     // The feed's handler of a scene event, which asks for the capture as it does inside a present.
     bool RunSceneHandler(bool (*handler)(const live::SceneColor&, ID3D12Resource*) noexcept, const live::SceneColor& scene,
         ID3D12Resource* target) noexcept;
@@ -189,12 +205,23 @@ protected:
     bool published_ = false;
     ComPtr<ID3D12Fence> sharedFence12_;
     uint64_t sharedValue_ = 0;                            // signalled on the game's side; starts at 1, only rises
+    ComPtr<ID3D12Fence> readFence12_;
+    uint64_t readValue_ = 0;                              // signalled on this side's queue
     ComPtr<ID3D12Fence> ownFence_;
     uint64_t ownValue_ = 0;
     bool signalPending_ = false;
     HANDLE ownEvent_ = nullptr;
     std::array<List, kLists> lists_{};
     uint32_t nextList_ = 0;
+
+    // bridgequeue.1: how many frames may wait (0: no limit but the lists), whether this present was held already, and
+    // what the holds go by.
+    uint32_t queueLimit_ = 0;
+    bool queueHeld_ = false;
+    bool queueSync_ = false;                              // presented with V-Sync
+    bridge_queue::Ring carried_;                          // the lists' fence values, one per present
+    bridge_queue::Display display_;
+    HANDLE holdTimer_ = nullptr;
 
     // The image's way across.
     DXGI_FORMAT twin_ = DXGI_FORMAT_UNKNOWN;

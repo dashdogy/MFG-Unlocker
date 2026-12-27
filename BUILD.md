@@ -1,11 +1,11 @@
-# Building v1.8.1
+# Building v1.8.2
 
-The v1.8.1 release combines the DLSS MFG backend, the scene feed for games
+The v1.8.2 release combines the DLSS MFG backend, the scene feed for games
 without DLSS, the built-in menu with its translations, RTX 50, RTX 30 and
 experimental RTX 20 support, XeSS Multi Frame Generation (XeMFG) standalone,
 through OptiScaler or as OptiScaler's DLSS Frame Generation provider, including
 the XeMFG tensor-core kernels, the DLSS 5 stage and the RTX Hair conversion, in
-one DLL. ProductVersion is 1.8.1; FileVersion is 1.8.1.72.
+one DLL. ProductVersion is 1.8.2; FileVersion is 1.8.2.67.
 
 The release target is `RTXMFGUnified`, producing `Release/MFGUnlocker.dll`.
 Use Windows x64, Visual Studio 2022/MSVC 14.38.33130, Windows SDK
@@ -67,7 +67,7 @@ actual paths and a fresh build directory:
     -NativeCacheRoot 'C:/BuildInputs/rtxmfg-sm86' `
     -XessSdkRoot 'C:/SDKs/xess-sdk-3.0.2' `
     -XessProgramsRoot 'C:/BuildInputs/xess-programs' `
-    -BuildDirectory "$PWD/build/v1.8.1" `
+    -BuildDirectory "$PWD/build/v1.8.2" `
     -EnableNgxCreateResultDiagnostics `
     -EnableSessionDiagnostics
 ```
@@ -97,7 +97,8 @@ embedded XeSS program table, MFG Unlocker's own XeFG shaders
 (`source/native/xess/port/splat_motion_aware.hlsl` and `unet_conv.hlsl`,
 compiled with the Windows SDK's `dxc.exe`) and the tensor-core kernel fatbin (sm_75, sm_86, sm_89 and sm_120 SASS,
 compiled by `xess/cuda/generate_cuda_layers.py` with the pinned `nvcc` in the
-pinned MSVC toolset's environment) are generated in the build directory. The proxy and shader
+pinned MSVC toolset's environment) are generated in the build directory. A reused build directory keeps MFG Unlocker's
+XeFG shaders and the fatbin while their sources, flags, compiler and pinned hashes are unchanged; a new one compiles them. The proxy and shader
 outputs' normalized SHA-256 values must match
 `source/native/generated_sha256.json`; the XeSS generators pin their own inputs
 and outputs. The fixed export map is recorded in `proxy_exports.txt`; generation

@@ -64,6 +64,54 @@ int main()
     VertexRecording missing;
     missing.Detach();
     check(!missing.Completed(), "no submission evidence");
+    // hairshare.1: one buffer for all hair models only where one queue takes all of them.
+    const auto built = [&](OneQueue& rule, uint64_t* queue, bool over = true) {
+        auto use = std::make_shared<VertexRecording>();
+        rule.Record(use);
+        rule.Record(use);
+        if (queue) { use->Submit(queue, completed); use->Finish(1, true); }
+        if (over) use->Detach();
+        return use;
+    };
+    first = second = 100;
+    OneQueue one;
+    for (uint32_t n = 1; n != OneQueue::kRecordings; ++n) { built(one, &first); one.Look(); }
+    check(!one.Proven() && !one.Refused(), "not before some recordings were seen on their queue");
+    built(one, nullptr);
+    one.Look();
+    check(!one.Proven() && !one.Refused(), "one that is thrown away says nothing");
+    const auto open = built(one, &first, false);
+    one.Look();
+    one.Look();
+    check(one.Proven(), "all of them on one queue, each counted once");
+    for (int n = 0; n != 1000; ++n) { built(one, &first); one.Look(); }
+    check(one.Proven(), "and it stays so");
+    open->Submit(&second, completed);
+    one.Look();
+    check(!one.Proven() && one.Refused(), "a recording that is still open goes to another queue");
+    for (uint32_t n = 0; n != 2 * OneQueue::kRecordings; ++n) { built(one, &first); one.Look(); }
+    check(!one.Proven() && one.Refused(), "for good");
+    OneQueue two;
+    for (uint32_t n = 0; n != OneQueue::kRecordings; ++n) { built(two, &first); two.Look(); }
+    built(two, &second);
+    check(two.Proven(), "known at the next look");
+    two.Look();
+    check(two.Refused(), "a second queue ends it");
+    OneQueue unknown;
+    unknown.Record({});
+    check(unknown.Refused(), "a caller without a recording");
+    OneQueue unclear;
+    built(unclear, &first)->MarkUncertain();
+    unclear.Look();
+    check(unclear.Refused(), "a submission that was not understood");
+    OneQueue stuck;
+    std::vector<VertexUse> never;
+    for (size_t n = 0; n <= OneQueue::kMostOpen; ++n) { never.push_back(built(stuck, nullptr, false)); stuck.Look(); }
+    check(stuck.Refused(), "recordings that are never submitted do not pile up");
+    VertexMemory merged;
+    merged.Allocate(100);
+    merged.Merge(100);
+    check(!merged.active && merged.retiring == 100 && merged.merged == 1 && !merged.evictions && !merged.growths, "a buffer that is not needed any more is neither");
     VertexUses probe;
     probe.Record({});
     check(!probe.Drain(), "no lifetime provided");

@@ -34,10 +34,11 @@ std::atomic<uint64_t> observed{0}, parentCalls{0};
 
 bool SystemDxgi(HMODULE& image) noexcept {
     wchar_t expected[MAX_PATH]{},actual[MAX_PATH]{};
-    image=GetModuleHandleW(L"dxgi.dll");
+    image=nullptr;
     if (!GetSystemDirectoryW(expected,MAX_PATH) || wcscat_s(expected,L"\\dxgi.dll")) return false;
-    // dxginame.1: named dxgi.dll, this module answers the bare name. Windows' own is then asked for by its path.
-    if (image && image==single_module::Self()) image=GetModuleHandleW(expected);
+    // By its path. The bare name is answered by whichever dxgi.dll was loaded first: this module when it has that name
+    // (dxginame.1), or a ReShade beside the game (packeddx11.1: no adapter route in any such game, GitHub 269).
+    image=GetModuleHandleW(expected);
     return image && GetModuleFileNameW(image,actual,MAX_PATH) && !_wcsicmp(expected,actual);
 }
 bool Current(const Binding& b) noexcept {

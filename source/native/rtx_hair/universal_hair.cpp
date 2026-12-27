@@ -214,6 +214,14 @@ bool ReadRequested() noexcept
     return GetPrivateProfileIntW(L"RtxHair", L"Universal", 1, ini.c_str()) != 0;
 }
 
+// hairshare.1: [RtxHair] SharedVertices=0 gives every hair model a buffer of its own again.
+bool ReadShares() noexcept
+{
+    std::wstring ini;
+    try { ini = mod_folder::Path(L"RTXMFG.RtxHair.ini"); } catch (...) { return true; }
+    return ini.empty() || GetPrivateProfileIntW(L"RtxHair", L"SharedVertices", 1, ini.c_str()) != 0;
+}
+
 uint64_t Fnv(const std::byte* data, size_t size) noexcept
 {
     uint64_t hash = 0xcbf29ce484222325ull ^ size;
@@ -703,6 +711,7 @@ Outcome Prepare(IUnknown* object, std::string& error)
             return Outcome::NotAdmitted;
         }
     }
+    Builder().SetSharing(ReadShares());
     if (!Builder().Initialize(device.Get(), prebuild, build, converter, error)) return Outcome::NotAdmitted;
     if (!Patcher().Initialize(device.Get(), instancePatch, error)) return Outcome::NotAdmitted;
     realCaps.store(caps, std::memory_order_release);
@@ -830,6 +839,25 @@ void CollectVertices() noexcept
         if (now < next) return;
         next = now + 500;
         Builder().Collect(now);
+        // hairshare.1: once each, when the hair models begin to share one buffer and when they cannot.
+        static bool sharing{}, refused{};
+        if (!sharing || !refused)
+        {
+            const auto state = Builder().Stats();
+            if (!sharing && state.sharedBytes)
+            {
+                sharing = true;
+                wchar_t line[256]{};
+                swprintf_s(line, L"RTX_HAIR D3D12: %llu hair models take turns with one buffer of %llu MB; one for each would take %llu MB",
+                    state.models, state.sharedBytes >> 20, state.neededBytes >> 20);
+                single_module::Log(line);
+            }
+            if (!refused && state.shareRefused)
+            {
+                refused = true;
+                single_module::Log(L"RTX_HAIR D3D12: every hair model keeps a buffer of its own (hair is built on more than one queue, or on one that is not known)");
+            }
+        }
         if (now < report) return;
         report = now + 10000;
         const auto s = Builder().Stats();
@@ -838,11 +866,12 @@ void CollectVertices() noexcept
         DXGI_QUERY_VIDEO_MEMORY_INFO local{};
         const auto& adapter = MemoryAdapter();
         const bool budget = adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local));
-        wchar_t line[448]{};
+        wchar_t line[640]{};
         swprintf_s(line, L"RTX_HAIR D3D12 vertices active=%llu retiring=%llu peak=%llu buffers=%llu pending=%llu "
-            L"evictions=%llu growths=%llu released=%llu localBudgetKnown=%d localBudget=%llu localUsage=%llu",
+            L"evictions=%llu growths=%llu released=%llu localBudgetKnown=%d localBudget=%llu localUsage=%llu "
+            L"models=%llu needed=%llu largest=%llu shared=%llu merged=%llu",
             s.poolBytes, s.retiredBytes, s.peakBytes, s.poolBuffers, s.retiredBuffers, s.evictions,
-            s.growths, s.releases, budget, local.Budget, local.CurrentUsage);
+            s.growths, s.releases, budget, local.Budget, local.CurrentUsage, s.models, s.neededBytes, s.largestBytes, s.sharedBytes, s.merged);
         single_module::Log(line);
     }
     catch (...) {}

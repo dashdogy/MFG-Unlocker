@@ -79,7 +79,8 @@ bool StartsWith(const std::wstring& text, const wchar_t* prefix)
 {
     return text.rfind(prefix, 0) == 0;
 }
-// Modules of the mod's own folders, and OptiScaler's, are never the game's.
+// Modules of the mod's own folders, and OptiScaler's, are never the game's. xefgcopy.1: nor is the providers' own copy of
+// XeFG, which exports the same names (xess/private_runtime.h).
 bool OwnFolder(HMODULE module) noexcept
 {
     try {
@@ -88,6 +89,7 @@ bool OwnFolder(HMODULE module) noexcept
         if (!length || length >= std::size(path)) return true;
         const std::wstring lower = Lower(std::wstring(path, length));
         return lower.find(L"\\rtxmfg-") != std::wstring::npos || lower.find(L"\\xessmfg\\") != std::wstring::npos
+            || lower.find(L"\\rtxmfg\\xefg\\") != std::wstring::npos
             || lower.find(L"\\optiscaler\\") != std::wstring::npos;
     } catch (...) { return true; }
 }

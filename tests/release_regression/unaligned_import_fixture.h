@@ -99,6 +99,42 @@ inline bool RelocateFactories(const std::array<void*,3>& entries) {
     }
     return false;
 }
+// packeddx11.1 (GitHub 269): a packed DirectX 11 game's import tables. Those of d3d11.dll (0) and dxgi.dll (1) move two
+// bytes off an eight-byte boundary, into a section whose header calls it code, as a packer's own section is. Unchanged()
+// covers both.
+inline bool RelocatePacked() {
+    tables=2;offset=2;inputOnly=false;
+    auto* base=reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
+    const auto* dos=reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    auto* nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
+    auto* imports=reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base+nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+    unsigned found=0;
+    DWORD old=0,unused=0;
+    for(auto* imp=imports;imp->Name;++imp) {
+        const auto* name=reinterpret_cast<char*>(base+imp->Name);
+        const int index=!_stricmp(name,"d3d11.dll")?0:!_stricmp(name,"dxgi.dll")?1:-1;
+        if(index<0)continue;
+        const auto* bound=reinterpret_cast<uint64_t*>(base+imp->FirstThunk);
+        size_t count=0;while(count<4000&&bound[count])++count;
+        if(count==4000||!imp->OriginalFirstThunk)return false;
+        sizes[index]=(count+1)*8;
+        memcpy(storage[index].data()+offset,bound,sizes[index]);
+        memcpy(baseline[index].data(),bound,sizes[index]);
+        if(!VirtualProtect(&imp->FirstThunk,sizeof(DWORD),PAGE_READWRITE,&old))return false;
+        imp->FirstThunk=static_cast<DWORD>(storage[index].data()+offset-base);
+        if(!VirtualProtect(&imp->FirstThunk,sizeof(DWORD),old,&unused))return false;
+        ++found;
+    }
+    auto* section=IMAGE_FIRST_SECTION(nt);
+    const auto rva=static_cast<DWORD>(storage[0].data()-base);
+    for(unsigned i=0;i<nt->FileHeader.NumberOfSections;++i,++section) {
+        if(rva<section->VirtualAddress||rva-section->VirtualAddress>=section->Misc.VirtualSize)continue;
+        if(!VirtualProtect(section,sizeof(*section),PAGE_READWRITE,&old))return false;
+        section->Characteristics|=IMAGE_SCN_CNT_CODE|IMAGE_SCN_MEM_EXECUTE;
+        return VirtualProtect(section,sizeof(*section),old,&unused)&&found==2;
+    }
+    return false;
+}
 inline void* Factory(size_t index) {
     void* entry=nullptr;
     if(factories[index])memcpy(&entry,factories[index],sizeof(entry));

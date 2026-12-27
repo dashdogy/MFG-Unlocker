@@ -71,6 +71,15 @@ public:
             inexact_.store(true, std::memory_order_seq_cst);
     }
 
+    // This frame-generation feature is one of them.
+    bool Holds(size_t route, uintptr_t handle) noexcept
+    {
+        if (!handle || live_.load(std::memory_order_acquire) == 0) return false;
+        std::lock_guard lock(mutex_);
+        for (const auto& entry : entries_) if (entry.handle == handle && entry.route == route) return true;
+        return false;
+    }
+
     bool Quiescent() const noexcept
     {
         return inFlight_.load(std::memory_order_seq_cst) == 0 && live_.load(std::memory_order_seq_cst) == 0

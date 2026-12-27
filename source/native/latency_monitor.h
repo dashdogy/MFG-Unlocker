@@ -35,7 +35,7 @@ enum class State : uint32_t
     eLive = 2,
     eNoMarkers = 3,   // the game sends no Reflex simulation-start markers we can see
     eNoOutputs = 4,   // no output Presents we can time on this route
-    eNoFlipTimes = 5, // outputs, but Windows reports no flip times for them
+    eNoFlipTimes = 5, // outputs, but Windows reports no flip times for them, or none for any frame's first (flipfloor.1)
 };
 
 struct Stats
@@ -119,7 +119,7 @@ public:
         struct Window
         {
             int64_t sumFirst = 0, sumReal = 0, sumGame = 0, sumFg = 0, sumDisplay = 0, newest = 0;
-            uint32_t count = 0, reals = 0, exact = 0, inputs = 0;
+            uint32_t count = 0, reals = 0, exact = 0, inputs = 0, floored = 0;
             void Add(const Sample& sample) noexcept
             {
                 ++count;
@@ -127,6 +127,7 @@ public:
                 if (sample.real >= 0) { sumReal += sample.real; ++reals; }
                 if (sample.exact) ++exact;
                 if (sample.input) ++inputs;
+                if (sample.floored) ++floored;
                 newest = std::max(newest, sample.flip);
             }
         };
@@ -159,6 +160,11 @@ public:
             const size_t rank = (static_cast<size_t>(tailCount) * 99 + 99) / 100 - 1; // 99th percentile, nearest rank
             std::nth_element(tail.begin(), tail.begin() + rank, tail.begin() + tailCount);
             stats.p99First = tail[rank];
+            // flipfloor.1: no first flip was read, and nearly all were put at their Present because the spread between the
+            // samples came out before it. That is the earliest the frame can have been up, not when it was: Metro Last
+            // Light Redux at 4x on an RTX 3080 read 4.3 ms with a frame every 34.5 ms (GitHub issue 252). The figures
+            // stay for the log.
+            if (!window.exact && window.floored * 10ull >= count * 9ull) stats.state = State::eNoFlipTimes;
             return stats;
         }
         const int64_t quiet = 2 * frequency;
@@ -177,11 +183,12 @@ public:
     // flips named in a refresh that began before their Present (immediate, tearing flips), placed at the Present.
     // seatlatency.2: measured frames started at the game's input pump (inputStarts); hand-overs given a pump on their
     // own thread (inputSame) or one frame back on another (inputAhead), of those moved to the next pump (inputBumped);
-    // hand-overs while the pumps were not one per hand-over (inputUneven).
+    // hand-overs while the pumps were not one per hand-over (inputUneven). flipfloor.1: flips the spread between two
+    // samples put before their Present, moved to it (floored).
     struct Counters
     {
         uint64_t frames, noStart, noFlip, noOutputs, implausible, overwritten, unassigned, inferred, interpolated;
-        uint64_t beforeStart, beforePresent, tooLong, clamped;
+        uint64_t beforeStart, beforePresent, tooLong, clamped, floored;
         uint64_t inputStarts, inputSame, inputAhead, inputBumped, inputUneven;
     };
     Counters ReadCounters() const noexcept { return counters_; }
@@ -192,7 +199,7 @@ private:
         uint64_t id = 0, chain = 0, label = 0, frame = 0;
         int64_t entry = 0, returned = 0, flip = 0;
         uint32_t thread = 0, count = 0;
-        bool labelled = false, generated = false, exact = false;
+        bool labelled = false, generated = false, exact = false, floored = false;
     };
     struct Frame
     {
@@ -216,7 +223,7 @@ private:
     struct Sample
     {
         int64_t flip = 0, first = 0, real = -1, game = 0, fg = 0, display = 0;
-        bool exact = false, used = false, input = false;
+        bool exact = false, used = false, input = false, floored = false;
     };
 
     ThreadSlot& Thread(uint32_t thread) noexcept
@@ -507,10 +514,13 @@ private:
                     }
                     int64_t placed = fromFlip + (flip - fromFlip) * static_cast<int64_t>(candidate->count - fromCount)
                         / static_cast<int64_t>(present - fromCount);
+                    const bool early = placed < candidate->entry;
                     placed = std::max(placed, candidate->entry);
                     if (placed > flip) continue;
                     candidate->flip = placed;
                     candidate->exact = false;
+                    candidate->floored = early;
+                    if (early) ++counters_.floored;
                     ++counters_.interpolated;
                     lastFlip_ = now;
                     fromCount = candidate->count;
@@ -622,6 +632,7 @@ private:
             sample.fg = first->entry - frame.handOver;
             sample.display = first->flip - first->entry;
             sample.exact = first->exact;
+            sample.floored = first->floored && !first->exact;
             uint64_t* reason = nullptr;
             if (sample.first <= 0 || sample.game < 0) reason = &counters_.beforeStart;
             else if (sample.fg < 0 || sample.display < 0) reason = &counters_.beforePresent;

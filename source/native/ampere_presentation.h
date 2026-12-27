@@ -64,6 +64,16 @@ inline const char* BindingName(Binding value) noexcept
     }
     return "-";
 }
+// nopresenter.1: a batch that shares an output where the mod has no output layer at all, so there is no Present to order it
+// against: OptiScaler makes DLSS-G's chain through a Streamline of its own, whose DXGI the mod does not wrap. V1.8.0 refused
+// every such batch, and RTX 20 and 30 cards fell back to 2x five intervals into any higher mode (Cyberpunk 2077 on an RTX
+// 2080, 22 Dec 2026). V1.7.3's rule stands there: the last SetFlipConfig the driver accepted asked for metering, which the
+// wrapper does only while it presents each generated frame before the next one is written. A layer that is there and does
+// not match (another device, two of them) proves nothing and admits nothing.
+constexpr bool AdmitsUnobserved(Binding binding, bool metered) noexcept
+{
+    return binding == Binding::NoPresenter && metered;
+}
 struct StateQuery
 {
     uint64_t generation{}, submission{}, forwarded{}, successes{};

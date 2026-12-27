@@ -3,10 +3,16 @@
 These are our HLSL sources only; no Intel program is read or embedded here. The compiler is the
 pinned Windows SDK 10.0.22621.0 dxc (with its dxil.dll signer), and every output is pinned by
 SHA-256, so a different compiler or an edited source fails the build instead of shipping silently.
+
+genreuse.1: the five U-Net shaders take a minute to compile, so a reused build directory keeps a container whose
+source, command line and compiler are the ones recorded beside it (<name>.dxil.key) and whose bytes still match the
+pin. Anything else is compiled again, all shaders at the same time. A new build directory compiles every shader.
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import argparse
 import hashlib
+import json
 import subprocess
 
 PINNED_DXC = "dxcompiler.dll: 1.6 - 1.6.2112.16 (e8295973c); dxil.dll: 1.6(101.6.2112.13)"
@@ -48,16 +54,37 @@ if version != PINNED_DXC:
 
 out = args.output / "xess_shaders"
 out.mkdir(parents=True, exist_ok=True)
-assets = []
-for name, source, profile, defines, pinned in SHADERS:
+
+
+def build(shader):
+    """Return the shader's asset and whether it had to be compiled."""
+    name, source, profile, defines, pinned = shader
     target = out / f"{name}.dxil"
-    subprocess.run([str(args.dxc), "-T", profile, *FLAGS, *defines, "-Fo", str(target), str(args.source / source)], check=True)
-    data = target.read_bytes()
+    record = out / f"{name}.dxil.key"
+    text = (args.source / source).read_bytes()
+    key = hashlib.sha256(json.dumps([PINNED_DXC, profile, FLAGS, defines, hashlib.sha256(text).hexdigest()]).encode()).hexdigest()
+    # The key covers one file: a shader that includes another is always compiled.
+    data = b""
+    if b"#include" not in text and record.is_file() and record.read_bytes() == key.encode() and target.is_file():
+        data = target.read_bytes()
+    compiled = hashlib.sha256(data).hexdigest() != pinned
+    if compiled:
+        record.unlink(missing_ok=True)
+        subprocess.run([str(args.dxc), "-T", profile, *FLAGS, *defines, "-Fo", str(target), str(args.source / source)], check=True)
+        data = target.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     if digest != pinned or data[:4] != b"DXBC":
         raise SystemExit(f"{source} ({name}) compiled to {digest}, pinned {pinned}; update the pin only with a "
                          "re-validated shader (devtests splat_program_equivalence / unet_program_equivalence, tests/xess_cuda)")
-    assets.append((f"shaders/{name}.dxil", target, digest, len(data)))
+    if compiled:
+        record.write_bytes(key.encode())
+    return (f"shaders/{name}.dxil", target, digest, len(data)), compiled
+
+
+with ThreadPoolExecutor(len(SHADERS)) as pool:
+    results = list(pool.map(build, SHADERS))
+assets = [asset for asset, _ in results]
+compiledCount = sum(compiled for _, compiled in results)
 
 header = ['#pragma once', '#include "runtime_payload.h"',
           'namespace xess_payload::embedded {', 'inline constexpr Asset shaders[] = {']
@@ -71,4 +98,4 @@ for name, lines in (("embedded_xess_shaders.generated.h", header), ("embedded_xe
     target = args.output / name
     if not target.exists() or target.read_text(encoding="utf-8") != text:
         target.write_text(text, encoding="utf-8")
-print(f"Compiled and embedded {len(assets)} RTXMFG XeFG shader(s) with {PINNED_DXC}")
+print(f"Embedded {len(assets)} RTXMFG XeFG shader(s), {compiledCount} compiled and {len(assets) - compiledCount} reused, with {PINNED_DXC}")

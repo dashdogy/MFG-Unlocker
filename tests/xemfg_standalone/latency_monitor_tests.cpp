@@ -237,6 +237,41 @@ Hitch RunHitch(int frames)
     return hitch;
 }
 
+// flipfloor.1: an RTX 30 at 4x behind the DirectX 11 bridge (Metro Last Light Redux, GitHub issue 252): a frame every
+// 34.5 ms, the batch handed over at once, and samples that only ever name a batch's last output, 19.5 ms after its first
+// Present. The refresh follows the flips, so every sample reads as exact. `named`: a sample names the first output too.
+constexpr int64_t kFlooredFrame = 345'000;
+std::vector<Event> RunFloored(int frames, bool named)
+{
+    std::vector<Timed> timed;
+    const auto push = [&](int64_t at, const Event& event) { timed.push_back({at, timed.size(), event}); };
+    uint32_t count = 0, shown = 0;
+    int64_t shownFlip = 0;
+    for (int frame = 1; frame <= frames; ++frame)
+    {
+        const int64_t start = frame * kFlooredFrame, handOver = start + 36'000, first = handOver + 7'000;
+        push(start, Make(Kind::eMarker, start, kGame, 0, uint64_t(frame), kSourcePcl, 0, 0));
+        push(handOver - 10, Make(Kind::eMarker, handOver - 10, kGame, 4, uint64_t(frame), kSourcePcl, 0, 0));
+        for (int index = 0; index < 4; ++index)
+        {
+            const int64_t present = first + index * 2'000, now = present + 600;
+            push(present + 500, Make(Kind::eOutputPresent, present, kPresenter, kRoleStreamlineBase,
+                uint64_t(present + 500), 0, kChain, 0));
+            ++count;
+            if (named && index == 3) { shown = count - 3; shownFlip = first + 5'000; }
+            if (shown)
+                push(now, Make(Kind::eFrameStats, now, kPresenter, kStatsCount | kStatsFrame,
+                    (uint64_t(count) << 32) | shown, 1000 + shown, 1000 + shown, uint64_t(shownFlip)));
+            else
+                push(now, Make(Kind::eFrameStats, now, kPresenter, kStatsCount, uint64_t(count) << 32, 0, 0, 0));
+        }
+        shown = count;
+        shownFlip = first + 195'000;
+        push(handOver + 9'000, Make(Kind::eGamePresent, handOver, kGame, 0, uint64_t(handOver + 9'000), 0, 77, 0));
+    }
+    return Sorted(timed);
+}
+
 void Live(Route route)
 {
     Options options{};
@@ -419,6 +454,26 @@ void HitchFrames()
     CHECK(stats.meanFirst >= hitch.truth - kVblank && stats.meanFirst <= hitch.truth + kVblank);
     std::printf("hitch: %u frames, first %.3f ms (truth %.3f)\n", stats.frames,
         double(stats.meanFirst) * 1000.0 / kFrequency, double(hitch.truth) * 1000.0 / kFrequency);
+}
+
+// flipfloor.1: a first flip that is only ever "not before its Present" is no reading; one that is read is.
+void Floored()
+{
+    const auto floored = Fed(RunFloored(240, false));
+    const auto none = floored->Read(241 * kFlooredFrame, kFrequency);
+    const auto counters = floored->ReadCounters();
+    CHECK(none.state == State::eNoFlipTimes);
+    CHECK(none.frames >= 25);
+    CHECK(none.exactPermille == 0);
+    CHECK(none.meanDisplay == 0);              // what the log of issue 252 shows
+    CHECK(counters.floored >= 230);
+    const auto read = Fed(RunFloored(240, true));
+    const auto live = read->Read(241 * kFlooredFrame, kFrequency);
+    CHECK(live.state == State::eLive);
+    CHECK(live.exactPermille > 900);
+    CHECK(live.meanFirst == 48'000);
+    std::printf("floored: %llu flips at their Present, no reading; read, first %.3f ms\n",
+        static_cast<unsigned long long>(counters.floored), double(live.meanFirst) * 1000.0 / kFrequency);
 }
 
 // latmon.4: a second and a half without measurable frames holds the last five seconds instead of Measuring.
@@ -634,6 +689,7 @@ int main()
     CrossThread();
     Tearing();
     HitchFrames();
+    Floored();
     Gap();
     ReusedIds();
     Resync();

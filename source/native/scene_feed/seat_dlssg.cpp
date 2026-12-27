@@ -316,6 +316,7 @@ std::atomic<FirstQueue> gAsk{nullptr};     // WatchDevice's callback
 
 // For Snapshot, which takes no lock.
 std::atomic<bool> gOn{false};
+std::atomic<uint64_t> gDynamicSize{0};           // SetDynamicSize: the width above the height
 std::atomic<uint32_t> gStatusBits{0};
 std::atomic<uint32_t> gPresented{0};
 std::atomic<uint32_t> gMaxGenerated{0};
@@ -1757,7 +1758,7 @@ void TakeCamera(Frame& frame, const live::FeedFrame* feed) noexcept
 // still.
 bool FittedCamera(const Frame& frame, float toPrevious[16], float fromPrevious[16]) noexcept
 {
-    return camera_matrix::FittedCamera(frame.camera, frame.cameraScreen, toPrevious, fromPrevious);
+    return camera_matrix::FittedCamera(frame.camera, frame.inverted, frame.cameraScreen, toPrevious, fromPrevious);
 }
 
 // The camera the XeFG host gives its generator for inputs without matrices: identity view and a left-handed
@@ -1923,6 +1924,14 @@ void SetGeneration(Frame& frame, bool on, const char* reason) noexcept
     options.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
     options.numFramesToGenerate = 1;
     options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+    // feeddynamic.1: what NVIDIA asks for where depth and vectors change their size (ProgrammingGuideDLSS_G, 10.0). Otherwise it
+    // is made for each size anew.
+    const uint64_t dynamic = gDynamicSize.load(std::memory_order_relaxed);
+    if (dynamic) {
+        options.flags = sl::DLSSGFlags(uint32_t(options.flags) | uint32_t(sl::DLSSGFlags::eDynamicResolutionEnabled));
+        options.dynamicResWidth = uint32_t(dynamic >> 32);
+        options.dynamicResHeight = uint32_t(dynamic);
+    }
     options.onErrorCallback = &OnApiError;
     const sl::Result result = gApi.dlssgSetOptions(Viewport(), options);
     Note(on ? "slDLSSGSetOptions(on)" : "slDLSSGSetOptions(off)", result);
@@ -2451,6 +2460,14 @@ bool DlssAvailable(const char*& why) noexcept
     if (gDlssReady.load(std::memory_order_acquire)) return true;
     why = gDlssWhy.load(std::memory_order_acquire);
     return false;
+}
+
+void SetDynamicSize(uint32_t width, uint32_t height) noexcept
+{
+    const uint64_t size = width && height ? uint64_t(width) << 32 | height : 0;
+    if (gDynamicSize.exchange(size, std::memory_order_relaxed) == size) return;
+    if (size) Log(L"DLSS-G is told that depth and vectors change their size; it works at %ux%u", width, height);
+    else Log(L"DLSS-G is told that depth and vectors keep their size");
 }
 
 live_policy::RenderRange RenderLimits(live_policy::DlssQuality quality, uint32_t width, uint32_t height, bool hdr) noexcept

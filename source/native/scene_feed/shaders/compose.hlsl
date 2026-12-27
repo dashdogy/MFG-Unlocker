@@ -28,6 +28,11 @@
 //   row hold nothing, which is stored x and y both exactly 0 (a cleared target, or a camera standing still), or
 //   stored x exactly 0 while a hypothesis of the set has the marker rule. Every reading says "nothing moved" there,
 //   so the point cannot tell them apart, and counted it would pull every reading towards "nothing moved".
+// movers.1: with truth.y, and over the points counted in samples where the texel the reading truth.y - 1 takes holds something:
+//   their number, |now(p) - before(p)|, |now(p) - before(p + vector)| by that reading, and the same by the motion the game's own
+//   camera gives a point standing still at p's depth. A game that writes vectors for what moves of itself alone is judged by
+//   the last two (live_policy::Audit::ProveMovers): what the camera follows stays put on the screen, where "nothing moved" is as
+//   good as the right vector, but it is given the camera's motion while the texture is not proven.
 // Which way up the depth is (live_policy::OrientSums), over the same points, with the depth read as stored (way 0)
 // and with its rows mirrored (way 1):
 //   edges[way] += 1 and steps[way] += the image's luma step across p, where the depth has an edge at p: its two
@@ -39,8 +44,8 @@ cbuffer Frame : register(b0)
 {
     uint4 sizes;                 // output width, height; depth width, height
     uint4 sources;               // velocity width, height; luma width, height
-    uint4 modes;                 // x: copy the scene's depth; y: decode the velocity; z: 1 its marker rule, 2 its
-                                 // values are on a square-root curve (Moved), 3 both; w: hypotheses
+    uint4 modes;                 // x: copy the scene's depth; y: decode the velocity; z: 1 its marker rule, and from bit 1
+                                 // on the curve its values are on (Moved); w: hypotheses
     uint4 grid;                  // sample columns, rows; luma texels from one to the next; a hypothesis has a marker rule
     uint4 flips;                 // rows mirrored against the image: x the depth's, y the decoded velocity's;
                                  // z: measure the depth's orientation; w: the depth is reversed (far is 0)
@@ -61,13 +66,21 @@ cbuffer Frame : register(b0)
                                  // w, with fill.x 1: bit 0 the fit reads FlowCS's places where the game wrote nothing,
                                  // bit 1 what the game left empty is filled however near (FilledAt); with fill.x 2:
                                  // bit 2 marks of what stays put on the screen are kept, bit 3 carried on from t7 (StayCS)
-    float4 gameCamera[3];        // the game's own ClipToPrevClip's 11 coefficients (GameCameraCS), FeedFrame::camera's
+    float4 gameCamera[3];        // the game's own ClipToPrevClip's 11 coefficients (GameCameraCS), FeedFrame::camera's but for
+                                 // the depth's, which is in nearness (Column)
     uint4 origins;           // depth and motion offsets in allocation texels
     uint4 pictureRect;       // left, top, active width, active height
-    float4 pictureScale;     // xy: inverse allocation size; z: luma texels to a tile of the picture's layers, 0 without
+    float4 pictureScale;     // xy: inverse allocation size; z: luma texels to a tile of the picture's layers, 0 without;
+                             // w: the last column and row of the scene's targets were left undrawn (Drawn)
+    float4 lens;             // camerasolve.1: xy the focal lengths of the scene's lens in NDC (1 / tan of half its angle), 0
+                             // where it is not known; z: 1 the game's own turn is known (turnStep)
+    float4 turnStep;         // xyz: that turn from this frame's view to the last one's, its axis times its angle
+    uint4 truth;             // x: vectors of the game's that were hidden and are measured against (HiddenAt): 1 all of them,
+                             // 2 every other tile's; 0 none; y: movers.1, 1 + the reading AuditCS measures beside
+                             // the game's own camera (gameCamera and the scene's depth are there), 0 none
     float4 hypothesis[MAX_HYPOTHESES];       // bias x, y; scale x, y to luma texels
     uint4 hypothesisFlags[MAX_HYPOTHESES];   // x: a stored x of exactly 0 is "no data"; y: the rows are mirrored;
-                                             // z: the values are on a square-root curve (Moved)
+                                             // z: the curve the values are on (Moved)
 };
 Texture2D<float> sceneDepth : register(t0);
 Texture2D<float4> sceneVelocity : register(t1);
@@ -227,22 +240,43 @@ bool HasDetail(int2 centre)
 #define VETO_FRAMES 8u
 #define VETO_RUN ((LAST_WORD + 15u) * 4u)
 
+// jitteredge.1: a texel of the scene's own target of `size`, as stored. With the feed's own jitter the target's last column
+// and row may hold what it was cleared to (Inputs::edgeLines): the texel beside is read for them.
+uint2 Drawn(uint2 source, uint2 size)
+{
+    return pictureScale.w != 0.0 ? min(source, max(size, 2u) - 2u) : source;
+}
+
 // The scene's depth under output texel `at` (with modes.x).
 float SceneDepthAt(uint2 at)
 {
     uint2 source = Matching(at, sizes.xy, sizes.zw);
     if (flips.x != 0u)
         source.y = sizes.w - 1u - source.y;
-    return sceneDepth.Load(int3(source + origins.xy, 0));
+    return sceneDepth.Load(int3(Drawn(source, sizes.zw) + origins.xy, 0));
 }
 
 // What the game's velocity texture stores under output texel `at` (with modes.y).
-float2 StoredAt(uint2 at)
+float2 StoredAsWritten(uint2 at)
 {
     uint2 source = Matching(at, sizes.xy, sources.xy);
     if (flips.y != 0u)
         source.y = sources.y - 1u - source.y;
-    return sceneVelocity.Load(int3(source + origins.zw, 0)).xy;
+    return sceneVelocity.Load(int3(Drawn(source, sources.xy) + origins.zw, 0)).xy;
+}
+
+// camerasolve.1, a diagnostic ([SceneFeed] IgnoreVelocity): whether the game's vector at output texel `at` is hidden from the
+// feed, to measure what is made up in its place. With truth.x 2 it is in every other tile of the picture, as if the game had
+// left holes there; the rest of its vectors are used.
+#define HIDDEN_TILE 64u
+bool HiddenAt(uint2 at)
+{
+    return truth.x == 1u || (truth.x == 2u && ((at.x / HIDDEN_TILE + at.y / HIDDEN_TILE) & 1u) != 0u);
+}
+
+float2 StoredAt(uint2 at)
+{
+    return HiddenAt(at) ? float2(0.0, 0.0) : StoredAsWritten(at);
 }
 
 // The game wrote nothing here: both values exactly 0, or an x of exactly 0 under the marker rule.
@@ -252,12 +286,18 @@ bool StoredEmpty(float2 stored)
 }
 
 // The move a stored value stands for. Unreal Engine 5 stores the square root of it (live_policy::Bias::eUnreal5): squared
-// again with its sign kept, before the scale.
-float2 Moved(float2 stored, float2 bias, float2 scale, bool curved)
+// again with its sign kept, before the scale (curve 1). Dunia stores the fourth root of small moves and a straight line for
+// the rest (curve 2, live_policy::DuniaMove).
+float2 Moved(float2 stored, float2 bias, float2 scale, uint curve)
 {
     float2 value = stored - bias;
-    if (curved)
+    if (curve == 1u)
         value *= abs(value);
+    else if (curve == 2u)
+    {
+        const float2 size = abs(value), squared = 4.0 * size * size;
+        value = sign(value) * lerp(size * 4.830047 - 1.415024, squared * squared, step(size, 0.33437));
+    }
     return value * scale;
 }
 
@@ -275,6 +315,16 @@ float NearnessOf(float depth)
     if (blank.w == 0.0)
         return 0.0;
     return flips.w != 0u ? depth : 1.0 - depth;
+}
+
+// camerasolve.1: the depth as the camera's models take it: how near the point is, 0 at the far plane, whichever way the game's
+// depth runs. A standard depth lies next to 1 over the whole scene, 0.97 to 0.99 for a room, and beside the constant 1 the fit
+// could hardly tell the two apart: the camera's move was lost in FIT_RIDGE (in a float32 port of these passes a walk came out 3
+// pixels off on half the picture and 30 near its edges; a hundredth of that in nearness). And the matrix's own term, 1, sat at
+// the near plane, which a camera going back by as much in a frame turns to nothing or below: at the far plane it cannot.
+float Column(float depth)
+{
+    return blank.w != 0.0 && flips.w == 0u ? 1.0 - depth : depth;
 }
 
 bool ModelHolds(uint fit)
@@ -307,11 +357,12 @@ bool Predict(uint fit, float2 ndc, float depth, out float2 motion)
     float m[11];
     [unroll] for (uint k = 0u; k < 11u; ++k)
         m[k] = asfloat(fillState.Load((fit * MODEL_WORDS + k) * 4u));
-    const float w = m[8] * ndc.x + m[9] * ndc.y + m[10] * depth + 1.0;
+    const float column = Column(depth);
+    const float w = m[8] * ndc.x + m[9] * ndc.y + m[10] * column + 1.0;
     if (!(w > 1e-4))
         return false;
-    const float2 previous = float2(m[0] * ndc.x + m[1] * ndc.y + m[2] * depth + m[3],
-        m[4] * ndc.x + m[5] * ndc.y + m[6] * depth + m[7]) / w;
+    const float2 previous = float2(m[0] * ndc.x + m[1] * ndc.y + m[2] * column + m[3],
+        m[4] * ndc.x + m[5] * ndc.y + m[6] * column + m[7]) / w;
     motion = float2(previous.x - ndc.x, ndc.y - previous.y) * float2(sizes.xy) * 0.5;
     return abs(motion.x) < float(sizes.x) && abs(motion.y) < float(sizes.y);
 }
@@ -637,6 +688,95 @@ float2 LayeredMotion(uint2 at, out uint choice)
 groupshared uint composeFilled, composeEmpty, composeCarried, composeOff, composeReplaced, composeBacked, composeStayed;
 groupshared uint composeLayered;
 
+// ---- the measurement (camerasolve.1, truth.x)
+// The game's proven vectors, hidden from the feed, against what the feed made up in their place, over every other texel each
+// way: how far off it is, in output pixels, as a count for each of TRUTH_BINS steps (under a quarter of a pixel, a half, 1, 2,
+// 4, 8, 16, and over). Three counts over the texels that moved by a pixel or more: what was written; the free fit's camera
+// alone, on frames a fit was solved (the solve the feed had before camerasolve.1, on the same points); and nothing at all, how
+// far the texel moved. Texels that stood still are counted apart, and those of them that were given a pixel of motion or more.
+#define TRUTH_TEXELS ((TRUTH_WORD + 0u) * 4u)
+#define TRUTH_MOVING ((TRUTH_WORD + 1u) * 4u)
+#define TRUTH_STIRRED ((TRUTH_WORD + 2u) * 4u)
+#define TRUTH_MISS ((TRUTH_WORD + 3u) * 4u)     // in eighths of a pixel, each no more than TRUTH_MOST pixels
+#define TRUTH_FREE_MISS ((TRUTH_WORD + 4u) * 4u)
+#define TRUTH_NONE_MISS ((TRUTH_WORD + 5u) * 4u)
+#define TRUTH_WRITTEN_WORD (TRUTH_WORD + 8u)
+#define TRUTH_FREE_WORD (TRUTH_WRITTEN_WORD + TRUTH_BINS)
+#define TRUTH_NONE_WORD (TRUTH_FREE_WORD + TRUTH_BINS)
+#define TRUTH_MOST 32.0
+// What the last round's solve came to: SOLVE_WORD's first words are the free fit as one more model (ModelHolds, Predict).
+#define SOLVE_FREE (SOLVE_WORD / MODEL_WORDS)
+#define SOLVE_TOOK ((SOLVE_WORD + 16u) * 4u)      // the frame's model: 0 the free fit, 1 the camera's six numbers, 2 its move alone
+#define SOLVE_MET ((SOLVE_WORD + 17u) * 4u)       // both solves held, and could be compared
+#define SOLVE_REFUSED ((SOLVE_WORD + 18u) * 4u)   // of those, the free fit was taken: the lens or the turn does not fit the points
+#define SOLVE_EXCESS ((SOLVE_WORD + 19u) * 4u)    // how far apart the two put the points, in output pixels
+#define SOLVE_RAN ((SOLVE_WORD + 20u) * 4u)       // a camera was solved this frame at all
+// tracedturns.1: the game's vectors against its own camera (FillReport::along), in quarters of a pixel squared.
+#define ALONG_PLACES ((SOLVE_WORD + 24u) * 4u)
+#define ALONG_BOTH ((SOLVE_WORD + 25u) * 4u)      // signed
+#define ALONG_CAMERA ((SOLVE_WORD + 26u) * 4u)
+#define ALONG_GAME ((SOLVE_WORD + 27u) * 4u)
+#define ALONG_BOTH_X ((SOLVE_WORD + 28u) * 4u)    // of ALONG_BOTH and ALONG_CAMERA, the part across the picture
+#define ALONG_CAMERA_X ((SOLVE_WORD + 29u) * 4u)
+#define ALONG_LEAST 2.0
+#define ALONG_MOST 32.0
+void CompareWithCamera(uint2 at, float depth)
+{
+    const float2 stored = StoredAsWritten(at);
+    float2 camera;
+    if (StoredEmpty(stored) || !Predict(FIT_ROUNDS - 1u, Ndc(at), depth, camera))
+        return;
+    const float2 game = Moved(stored, decode.xy, decode.zw, modes.z >> 1u);
+    if (!(length(camera) >= ALONG_LEAST && length(camera) <= ALONG_MOST && length(game) <= ALONG_MOST))
+        return;
+    uint was;
+    fillState.InterlockedAdd(ALONG_PLACES, 1u, was);
+    fillState.InterlockedAdd(ALONG_BOTH, asuint(int(round(dot(game, camera) * 4.0))), was);
+    fillState.InterlockedAdd(ALONG_CAMERA, uint(dot(camera, camera) * 4.0 + 0.5), was);
+    fillState.InterlockedAdd(ALONG_GAME, uint(dot(game, game) * 4.0 + 0.5), was);
+    fillState.InterlockedAdd(ALONG_BOTH_X, asuint(int(round(game.x * camera.x * 4.0))), was);
+    fillState.InterlockedAdd(ALONG_CAMERA_X, uint(camera.x * camera.x * 4.0 + 0.5), was);
+}
+groupshared uint truthTexels, truthMoving, truthStirred, truthMiss, truthFreeMiss, truthNoneMiss;
+groupshared uint truthBins[3u * TRUTH_BINS];
+void CountTruth(uint set, float miss)
+{
+    uint bin = 0u, was;
+    [unroll] for (uint step_ = 0u; step_ < TRUTH_BINS - 1u; ++step_)
+        bin += miss >= 0.25 * float(1u << step_) ? 1u : 0u;
+    InterlockedAdd(truthBins[set * TRUTH_BINS + bin], 1u, was);
+}
+void MeasureAgainstTruth(uint2 at, float depth, float2 written)
+{
+    const float2 stored = StoredAsWritten(at);
+    const float2 game = Moved(stored, decode.xy, decode.zw, modes.z >> 1u);
+    if (StoredEmpty(stored) || !(abs(game.x) < float(sizes.x) && abs(game.y) < float(sizes.y)))
+        return;
+    uint was;
+    InterlockedAdd(truthTexels, 1u, was);
+    const float miss = distance(written, game), moved = length(game);
+    if (moved < 1.0)
+    {
+        if (miss >= 1.0)
+            InterlockedAdd(truthStirred, 1u, was);
+        return;
+    }
+    InterlockedAdd(truthMoving, 1u, was);
+    InterlockedAdd(truthMiss, uint(min(miss, TRUTH_MOST) * 8.0 + 0.5), was);
+    CountTruth(0u, miss);
+    if (fillState.Load(SOLVE_RAN) != 0u)
+    {
+        float2 fitted = float2(0.0, 0.0);
+        if (!ModelHolds(SOLVE_FREE) || !Predict(SOLVE_FREE, Ndc(at), depth, fitted))
+            fitted = float2(0.0, 0.0);
+        const float freeMiss = distance(fitted, game);
+        InterlockedAdd(truthFreeMiss, uint(min(freeMiss, TRUTH_MOST) * 8.0 + 0.5), was);
+        CountTruth(1u, freeMiss);
+    }
+    InterlockedAdd(truthNoneMiss, uint(min(moved, TRUTH_MOST) * 8.0 + 0.5), was);
+    CountTruth(2u, moved);
+}
+
 [numthreads(8, 8, 1)]
 void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
 {
@@ -650,6 +790,9 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
         composeBacked = 0u;
         composeLayered = 0u;
         composeStayed = 0u;
+        truthTexels = truthMoving = truthStirred = truthMiss = truthFreeMiss = truthNoneMiss = 0u;
+        [unroll] for (uint bin = 0u; bin < 3u * TRUTH_BINS; ++bin)
+            truthBins[bin] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     if (id.x < sizes.x && id.y < sizes.y)
@@ -665,9 +808,10 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
         if (modes.y != 0u)
         {
             const float2 stored = StoredAt(id.xy);
-            const float2 pixels = Moved(stored, decode.xy, decode.zw, (modes.z & 2u) != 0u);
+            const float2 pixels = Moved(stored, decode.xy, decode.zw, modes.z >> 1u);
             // A vector as long as the screen, or one that is not a number, is nothing a generator can use.
-            if (((modes.z & 1u) == 0u || stored.x != 0.0) && abs(pixels.x) < float(sizes.x) && abs(pixels.y) < float(sizes.y))
+            if (((modes.z & 1u) == 0u || stored.x != 0.0) && abs(pixels.x) < float(sizes.x) && abs(pixels.y) < float(sizes.y)
+                && !HiddenAt(id.xy))
                 motion = pixels;
             // Where the game wrote nothing: the camera's fitted motion, when DecideCS took it this frame, on surfaces
             // no nearer than the nearest point the fit kept. Nearer than that is what the camera carries (a cockpit,
@@ -701,8 +845,12 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
                 && fade >= 1.0 && NearnessOf(depth) <= asfloat(fillState.Load(FILL_NEAREST)))
             {
                 float2 fitted;
-                if (Predict(FIT_ROUNDS - 1u, Ndc(id.xy), depth, fitted)
-                    && distance(motion, fitted) >= max(1.5 * fillTuning.x, 0.08 * length(fitted)))
+                const bool known = Predict(FIT_ROUNDS - 1u, Ndc(id.xy), depth, fitted);
+                // temporalvectors.1: Dunia keeps eight bits of each direction and one vector for four pixels, up to a
+                // twentieth off. Within that it says what the camera's motion says, which is exact.
+                if (known && (modes.z >> 1u) == 2u && distance(motion, fitted) <= max(0.35 * fillTuning.x, 0.06 * length(fitted)))
+                    motion = fitted;
+                else if (known && distance(motion, fitted) >= max(1.5 * fillTuning.x, 0.08 * length(fitted)))
                 {
                     uint was;
                     InterlockedAdd(composeOff, 1u, was);
@@ -758,6 +906,10 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
             }
         }
         motionOut[id.xy] = motion;
+        if (modes.y != 0u && fill.x != 0u && ((id.x | id.y) & 7u) == 0u && fillState.Load(FILL_GAME) != 0u)
+            CompareWithCamera(id.xy, depth);
+        if (truth.x != 0u && ((id.x | id.y) & 1u) == 0u && HiddenAt(id.xy))
+            MeasureAgainstTruth(id.xy, depth, motion);
         // The presented image's way up: this row is that image's mirrored row, and a vector down there points up.
         if (blank.y != 0.0)
         {
@@ -779,6 +931,18 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
         if (pictureScale.z != 0.0)
             fillState.InterlockedAdd(FILL_LAYERED, composeLayered, was);
         fillState.InterlockedAdd(FILL_STAYED, composeStayed, was);
+    }
+    if (index == 0u && truth.x != 0u)
+    {
+        uint was;
+        fillState.InterlockedAdd(TRUTH_TEXELS, truthTexels, was);
+        fillState.InterlockedAdd(TRUTH_MOVING, truthMoving, was);
+        fillState.InterlockedAdd(TRUTH_STIRRED, truthStirred, was);
+        fillState.InterlockedAdd(TRUTH_MISS, truthMiss, was);
+        fillState.InterlockedAdd(TRUTH_FREE_MISS, truthFreeMiss, was);
+        fillState.InterlockedAdd(TRUTH_NONE_MISS, truthNoneMiss, was);
+        [unroll] for (uint bin = 0u; bin < 3u * TRUTH_BINS; ++bin)
+            fillState.InterlockedAdd((TRUTH_WRITTEN_WORD + bin) * 4u, truthBins[bin], was);
     }
 }
 
@@ -818,9 +982,30 @@ bool DepthEdge(float one, float other)
     return abs(one - other) > ORIENT_EDGE * max(max(one, other), 1e-7);
 }
 
+// movers.1: how far the picture at luma texel `texel`, `now` in 8-bit steps, is from the one before where the game's own camera
+// says the surface there was, had it stood still. `same` where that is nowhere on the picture.
+uint CameraCost(uint2 texel, float now, uint same)
+{
+    const float2 size = float2(sources.zw), centre = float2(texel) + 0.5;
+    const float2 ndc = float2(centre.x / size.x * 2.0 - 1.0, 1.0 - centre.y / size.y * 2.0);
+    const float4 here = float4(ndc, Column(SceneDepthAt(Matching(texel, sources.zw, sizes.xy))), 1.0);
+    const float w = dot(gameCamera[2].xyz, here.xyz) + 1.0;
+    if (!(w > 1e-4))
+        return same;
+    const float2 previous = float2(dot(gameCamera[0], here), dot(gameCamera[1], here)) / w;
+    const float2 source = centre + float2(previous.x - ndc.x, ndc.y - previous.y) * size * 0.5 + JitterStep();
+    if (!(source.x >= 0.0 && source.y >= 0.0 && source.x <= size.x && source.y <= size.y))
+        return same;
+    return uint(abs(now - lumaBefore.SampleLevel(linearClamp, source / size, 0.0) * 255.0) + 0.5);
+}
+
 // One thread takes a block of AUDIT_BLOCK x AUDIT_BLOCK sample points and adds its sums to the buffer once.
+// Its sums for the hypotheses lie in the group's shared memory, each thread's by themselves: an array of the thread's own whose index is
+// not known when this is compiled is local memory on NVIDIA cards, and a pass that needs more of it than the one before waits until
+// everything else on the card is through, frame generation as well (movers.hlsl, 27 Dec 2026). LayerCostCS had one too.
+groupshared uint warpedShared[64 * MAX_HYPOTHESES];
 [numthreads(8, 8, 1)]
-void AuditCS(uint3 id : SV_DispatchThreadID)
+void AuditCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
 {
     const uint2 first = id.xy * AUDIT_BLOCK;
     if (first.x >= grid.x || first.y >= grid.y)
@@ -832,12 +1017,13 @@ void AuditCS(uint3 id : SV_DispatchThreadID)
     uint samples = 0u;
     uint noData = 0u;
     uint still = 0u;
-    uint edges[2] = {0u, 0u};
-    uint steps[2] = {0u, 0u};
+    uint2 edges = uint2(0u, 0u);
+    uint2 steps = uint2(0u, 0u);
     uint varied = 0u;
-    uint warped[MAX_HYPOTHESES];
+    uint4 movers = uint4(0u, 0u, 0u, 0u);
+    const uint warped = index * uint(MAX_HYPOTHESES);
     [loop] for (uint zero = 0u; zero < uint(MAX_HYPOTHESES); ++zero)
-        warped[zero] = 0u;
+        warpedShared[warped + zero] = 0u;
     [loop] for (uint gy = first.y; gy < last.y; ++gy)
     {
         [loop] for (uint gx = first.x; gx < last.x; ++gx)
@@ -885,6 +1071,7 @@ void AuditCS(uint3 id : SV_DispatchThreadID)
                     samples += 1u;
                     still += same;
                     const float2 centre = float2(texel) + 0.5;
+                    uint read = same;
                     [loop] for (uint h = 0u; h < count; ++h)
                     {
                         const float2 stored = hypothesisFlags[h].y != 0u ? mirrored : upright;
@@ -892,12 +1079,16 @@ void AuditCS(uint3 id : SV_DispatchThreadID)
                         if (stored.x != 0.0 || hypothesisFlags[h].x == 0u)
                         {
                             const float2 source = centre
-                                + Moved(stored, hypothesis[h].xy, hypothesis[h].zw, hypothesisFlags[h].z != 0u) + JitterStep();
+                                + Moved(stored, hypothesis[h].xy, hypothesis[h].zw, hypothesisFlags[h].z) + JitterStep();
                             if (source.x >= 0.0 && source.y >= 0.0 && source.x <= lumaSize.x && source.y <= lumaSize.y)
                                 cost = uint(abs(now - lumaBefore.SampleLevel(linearClamp, source / lumaSize, 0.0) * 255.0) + 0.5);
                         }
-                        warped[h] += cost;
+                        warpedShared[warped + h] += cost;
+                        if (h + 1u == truth.y)
+                            read = cost;
                     }
+                    if (truth.y != 0u && !(hypothesisFlags[truth.y - 1u].y != 0u ? mirroredEmpty : uprightEmpty))
+                        movers += uint4(1u, same, read, CameraCost(texel, now, same));
                 }
             }
         }
@@ -915,7 +1106,12 @@ void AuditCS(uint3 id : SV_DispatchThreadID)
         sums.InterlockedAdd(28u, steps[1], was);
     }
     [loop] for (uint slot = 0u; slot < count; ++slot)
-        sums.InterlockedAdd(HYPOTHESIS_WORD * 4u + slot * 4u, warped[slot], was);
+        sums.InterlockedAdd(HYPOTHESIS_WORD * 4u + slot * 4u, warpedShared[warped + slot], was);
+    if (truth.y != 0u)
+    {
+        [unroll] for (uint part = 0u; part < 4u; ++part)
+            sums.InterlockedAdd((MOVER_WORD + part) * 4u, movers[part], was);
+    }
 }
 
 // ---- the picture camera (floor.1): how the picture itself moved
@@ -1149,6 +1345,12 @@ bool FlowPlace(uint2 id, out uint2 at, out float2 ndc, out float2 motion, out fl
     return (id.x & 1u) == 0u && (id.y & 1u) == 0u && fillState.Load(word + 8u) != 0u;
 }
 
+void ClearSolveWords()
+{
+    [unroll] for (uint word = 0u; word < LAST_WORD - SOLVE_WORD; ++word)
+        fillState.Store((SOLVE_WORD + word) * 4u, 0u);
+}
+
 [numthreads(8, 8, 1)]
 void FitCS(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint index : SV_GroupIndex)
 {
@@ -1167,6 +1369,7 @@ void FitCS(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint index :
         fillState.Store(FILL_SEEN, 0u);
         fillState.Store(FILL_VECTORS, 0u);
         fillState.Store(FILL_PICTURE, fill.x == 2u ? 1u : 0u);
+        ClearSolveWords();
     }
     [unroll] for (uint clear = 0u; clear < uint(FIT_WORDS); ++clear)
         fitSums[index][clear] = 0.0;
@@ -1183,7 +1386,7 @@ void FitCS(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint index :
     else
     {
         const float2 stored = StoredAt(at);
-        motion = Moved(stored, decode.xy, decode.zw, (modes.z & 2u) != 0u);
+        motion = Moved(stored, decode.xy, decode.zw, modes.z >> 1u);
         keep = !StoredEmpty(stored);
         // motionkeep.1: where the game wrote nothing, how the picture moved there.
         if (!keep && (flow.w & 1u) != 0u)
@@ -1220,10 +1423,11 @@ void FitCS(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint index :
     {
         // Where the point was a frame ago, in NDC.
         const float2 previous = ndc + float2(motion.x, -motion.y) * 2.0 / float2(sizes.xy);
-        const float rowX[11] = {ndc.x, ndc.y, depth, 1.0, 0.0, 0.0, 0.0, 0.0, -previous.x * ndc.x, -previous.x * ndc.y,
-            -previous.x * depth};
-        const float rowY[11] = {0.0, 0.0, 0.0, 0.0, ndc.x, ndc.y, depth, 1.0, -previous.y * ndc.x, -previous.y * ndc.y,
-            -previous.y * depth};
+        const float column = blank.z != 0.0 ? Column(depth) : 0.0;
+        const float rowX[11] = {ndc.x, ndc.y, column, 1.0, 0.0, 0.0, 0.0, 0.0, -previous.x * ndc.x, -previous.x * ndc.y,
+            -previous.x * column};
+        const float rowY[11] = {0.0, 0.0, 0.0, 0.0, ndc.x, ndc.y, column, 1.0, -previous.y * ndc.x, -previous.y * ndc.y,
+            -previous.y * column};
         uint k = 0u;
         [unroll] for (uint i = 0u; i < 11u; ++i)
         {
@@ -1267,6 +1471,178 @@ void FitCS(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint index :
 // ---- SolveCS, JudgeCS and DecideCS
 groupshared float solveTotals[FIT_WORDS];
 
+// ---- the camera's own six numbers (camerasolve.1)
+// The free fit above finds eleven numbers, and a camera's motion has six once its lens is known: three of a turn R and three of
+// a move t. A point at NDC (x, y) lies along the ray r = (x / fx, y / fy, 1), and with how near it is, n (Column), it lay at
+//     (x' / fx, y' / fy, 1) w' = R r + t n
+// a frame ago: the fit's matrix, its eleven numbers made of the six (t in units of the near plane's distance). The free fit has
+// five more than there is anything to find. Where the points cover the picture they cost nothing; where they do not, the free fit
+// bends to what it has, and the rest of the picture gets whatever follows from that: points in one corner put it 8 pixels off at
+// the other end, against 0.04 for the six (the same port). And six numbers can be told by fewer points.
+// Both are solved from the same sums. The matrix is no sum of its six numbers, so they are found in RIGID_STEPS steps, each
+// from the sums again (Gauss-Newton: every step is the least squares of what the one before left).
+// The six are taken where they put the points where the free fit puts them, within half of what the points miss by; the lens
+// was wrong where they do not (a zoom, an estimate that is off), and the free fit stands as before. On the first two rounds,
+// where things that move of themselves are still among the points and pull the free fit along, they may be as far apart as the
+// third round lets a point miss. Not further: a wrong turn taken there leaves the third round only the few points that happen to
+// suit it, too few for a free fit that could speak against it (the port: 28 of 1920, and the picture 19 pixels off).
+// With the game's own turn (lens.z; a camera whose matrix holds no place, as one kept at the origin does) R is that turn,
+// and only t is solved.
+#define RIGID_STEPS 4u
+#define RIGID_RIDGE 1e-5
+#define RIGID_MIN_POINTS 24.0
+#define RIGID_MIN_SPREAD 0.004
+#define RIGID_APART_FIRST 4.0     // pixels of a 3840-wide output the two may be apart on the first two rounds
+#define RIGID_APART 0.35          // and on the others, always
+#define RIGID_APART_SHARE 0.5     // and of the points' own miss
+groupshared float freeDelta[11], rigidDelta[11];          // less the matrix of a camera that did not move
+groupshared float rigidSteps[66], rigidSums[66];          // what each of the six does to the eleven, and the sums times that
+groupshared float rigidSide[11], rigidNormal[42];
+groupshared float rigidTurn[9], rigidMove[3];             // R less the identity, row after row, and t
+groupshared uint freeHolds, rigidHolds;
+
+// The points' normal matrix, both triangles.
+float PointSum(uint row, uint column)
+{
+    const uint low = min(row, column), high = max(row, column);
+    return solveTotals[low * 11u - (low * (low - 1u)) / 2u + high - low];
+}
+
+// The turn by `turn` (its axis times its angle) less the identity: exact for small ones too.
+float3x3 TurnBy(float3 turn)
+{
+    const float square = dot(turn, turn);
+    const float angle = max(sqrt(square), 1e-4);
+    const bool slight = square < 1e-6;
+    const float along = slight ? 1.0 - square / 6.0 : sin(angle) / angle;
+    const float half_ = slight ? 1.0 - square / 24.0 : sin(0.5 * angle) / (0.5 * angle);
+    const float3x3 axis = float3x3(0.0, -turn.z, turn.y, turn.z, 0.0, -turn.x, -turn.y, turn.x, 0.0);
+    return along * axis + 0.5 * half_ * half_ * mul(axis, axis);
+}
+
+// The eleven numbers of rigidTurn and rigidMove, over the w row's own.
+void TakeRigidDelta()
+{
+    const float3 scale = float3(lens.xy, 1.0);
+    const float own = rigidTurn[8];
+    [loop] for (uint i = 0u; i < 11u; ++i)
+    {
+        const uint row = i >> 2u, place = i & 3u;
+        const uint column = place == 3u ? 2u : place;
+        const float value = place == 2u ? scale[row] * rigidMove[row] : rigidTurn[row * 3u + column] * scale[row] / scale[column];
+        rigidDelta[i] = (value - (i == 0u || i == 5u ? own : 0.0)) / (1.0 + own);
+    }
+}
+
+// How number `i` of the eleven changes with number `which` of the six: a further turn about the view's x, y or z, or a move.
+float RigidStep(uint i, uint which)
+{
+    if (which < 3u ? lens.z != 0.0 : blank.z == 0.0)
+        return 0.0;   // the turn is the game's; or no depth to tell a move by
+    const float3 scale = float3(lens.xy, 1.0);
+    const uint row = i >> 2u, place = i & 3u;
+    float change = 0.0, ownChange = 0.0;
+    if (which < 3u)
+    {
+        const float3 axis = float3(which == 0u ? 1.0 : 0.0, which == 1u ? 1.0 : 0.0, which == 2u ? 1.0 : 0.0);
+        ownChange = cross(axis, float3(rigidTurn[2], rigidTurn[5], 1.0 + rigidTurn[8])).z;
+        if (place != 2u)
+        {
+            const uint column = place == 3u ? 2u : place;
+            const float3 before = float3(rigidTurn[column], rigidTurn[3u + column], rigidTurn[6u + column])
+                + float3(column == 0u ? 1.0 : 0.0, column == 1u ? 1.0 : 0.0, column == 2u ? 1.0 : 0.0);
+            change = cross(axis, before)[row] * scale[row] / scale[column];
+        }
+    }
+    else if (place == 2u && row == which - 3u)
+        change = scale[row];
+    return (change - (rigidDelta[i] + (i == 0u || i == 5u ? 1.0 : 0.0)) * ownChange) / (1.0 + rigidTurn[8]);
+}
+
+// One step from rigidNormal, the six's own normal matrix and right side. What nothing tells (a number held, no depth) stays.
+void TakeRigidStep(float points)
+{
+    float a[6][6], b[6], scale[6];
+    [unroll] for (uint i = 0u; i < 6u; ++i)
+    {
+        [unroll] for (uint j = 0u; j < 6u; ++j)
+            a[i][j] = rigidNormal[i * 6u + j];
+        b[i] = rigidNormal[36u + i];
+    }
+    [unroll] for (uint free_ = 0u; free_ < 6u; ++free_)
+    {
+        const bool told = a[free_][free_] > 1e-14 * points;
+        [unroll] for (uint other = 0u; other < 6u; ++other)
+        {
+            if (!told && other != free_)
+                a[free_][other] = a[other][free_] = 0.0;
+        }
+        if (!told)
+        {
+            a[free_][free_] = 1.0;
+            b[free_] = 0.0;
+        }
+    }
+    [unroll] for (uint s = 0u; s < 6u; ++s)
+        scale[s] = rsqrt(a[s][s]);
+    [unroll] for (uint i2 = 0u; i2 < 6u; ++i2)
+    {
+        [unroll] for (uint j2 = 0u; j2 < 6u; ++j2)
+            a[i2][j2] *= scale[i2] * scale[j2];
+        a[i2][i2] += RIGID_RIDGE;
+        b[i2] *= scale[i2];
+    }
+    [unroll] for (uint c = 0u; c < 6u; ++c)
+    {
+        float pivot = a[c][c];
+        [unroll] for (uint p = 0u; p < c; ++p)
+            pivot -= a[c][p] * a[c][p];
+        if (!(pivot > 1e-9))
+        {
+            rigidHolds = 0u;
+            pivot = 1.0;
+        }
+        const float diagonal = sqrt(pivot);
+        a[c][c] = diagonal;
+        [unroll] for (uint below = c + 1u; below < 6u; ++below)
+        {
+            float value = a[below][c];
+            [unroll] for (uint p2 = 0u; p2 < c; ++p2)
+                value -= a[below][p2] * a[c][p2];
+            a[below][c] = value / diagonal;
+        }
+    }
+    float z[6], q[6];
+    [unroll] for (uint zero = 0u; zero < 6u; ++zero)
+    {
+        z[zero] = 0.0;
+        q[zero] = 0.0;
+    }
+    [unroll] for (uint f = 0u; f < 6u; ++f)
+    {
+        float value = b[f];
+        [unroll] for (uint p3 = 0u; p3 < f; ++p3)
+            value -= a[f][p3] * z[p3];
+        z[f] = value / a[f][f];
+    }
+    [unroll] for (int g = 5; g >= 0; --g)
+    {
+        float value = z[g];
+        [unroll] for (int p4 = g + 1; p4 < 6; ++p4)
+            value -= a[p4][g] * q[p4];
+        q[g] = value / a[g][g];
+    }
+    const float3x3 step_ = TurnBy(float3(q[0] * scale[0], q[1] * scale[1], q[2] * scale[2]));
+    const float3x3 before = float3x3(rigidTurn[0], rigidTurn[1], rigidTurn[2], rigidTurn[3], rigidTurn[4], rigidTurn[5],
+        rigidTurn[6], rigidTurn[7], rigidTurn[8]);
+    const float3x3 after = before + step_ + mul(step_, before);
+    [unroll] for (uint k = 0u; k < 9u; ++k)
+        rigidTurn[k] = after[k / 3u][k % 3u];
+    rigidMove[0] += q[3] * scale[3];
+    rigidMove[1] += q[4] * scale[4];
+    rigidMove[2] += q[5] * scale[5];
+}
+
 [numthreads(64, 1, 1)]
 void SolveCS(uint index : SV_GroupIndex)
 {
@@ -1278,6 +1654,72 @@ void SolveCS(uint index : SV_GroupIndex)
         solveTotals[word] = total;
     }
     GroupMemoryBarrierWithGroupSync();
+    // The camera's six numbers, where its lens is known.
+    if (lens.x > 0.0 && lens.y > 0.0)
+    {
+        if (index == 0u)
+        {
+            const float3x3 first = lens.z != 0.0 ? TurnBy(turnStep.xyz) : (float3x3)0.0;
+            [unroll] for (uint k0 = 0u; k0 < 9u; ++k0)
+                rigidTurn[k0] = first[k0 / 3u][k0 % 3u];
+            rigidMove[0] = rigidMove[1] = rigidMove[2] = 0.0;
+            const float many = max(solveTotals[77], 1.0);
+            const float acrossX = solveTotals[3] / many, acrossY = solveTotals[13] / many;
+            rigidHolds = solveTotals[77] >= RIGID_MIN_POINTS && (lens.z != 0.0
+                || (solveTotals[0] / many - acrossX * acrossX >= RIGID_MIN_SPREAD
+                    && solveTotals[11] / many - acrossY * acrossY >= RIGID_MIN_SPREAD)) ? 1u : 0u;
+            TakeRigidDelta();
+        }
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (uint turn = 0u; turn < RIGID_STEPS; ++turn)
+        {
+            {
+                [unroll] for (uint e = 0u; e < 2u; ++e)
+                {
+                    const uint entry = index + e * 64u;
+                    if (entry < 66u)
+                        rigidSteps[entry] = RigidStep(entry / 6u, entry % 6u);
+                }
+                if (index < 11u)
+                {
+                    float left = solveTotals[66u + index];
+                    [loop] for (uint j3 = 0u; j3 < 11u; ++j3)
+                        left -= PointSum(index, j3) * rigidDelta[j3];
+                    rigidSide[index] = left;
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+            {
+                [unroll] for (uint e2 = 0u; e2 < 2u; ++e2)
+                {
+                    const uint entry = index + e2 * 64u;
+                    if (entry < 66u)
+                    {
+                        float total = 0.0;
+                        [loop] for (uint j4 = 0u; j4 < 11u; ++j4)
+                            total += PointSum(entry / 6u, j4) * rigidSteps[j4 * 6u + entry % 6u];
+                        rigidSums[entry] = total;
+                    }
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (index < 42u)
+            {
+                float total = 0.0;
+                [loop] for (uint j5 = 0u; j5 < 11u; ++j5)
+                    total += index < 36u ? rigidSteps[j5 * 6u + index / 6u] * rigidSums[j5 * 6u + index % 6u]
+                        : rigidSteps[j5 * 6u + index - 36u] * rigidSide[j5];
+                rigidNormal[index] = total;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (index == 0u)
+            {
+                TakeRigidStep(max(solveTotals[77], 1.0));
+                TakeRigidDelta();
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
     if (index != 0u)
         return;
     float a[11][11];
@@ -1357,12 +1799,50 @@ void SolveCS(uint index : SV_GroupIndex)
             value -= a[p4][g] * t[p4];
         t[g] = value / a[g][g];
     }
-    const uint model = iteration * MODEL_WORDS * 4u;
     [unroll] for (uint m = 0u; m < 11u; ++m)
     {
-        const float coefficient = t[m] * scale[m] + (m == 0u || m == 5u ? 1.0 : 0.0);
-        holds = holds && abs(coefficient) < 1e6;   // a number fails
-        fillState.Store(model + m * 4u, asuint(coefficient));
+        freeDelta[m] = t[m] * scale[m];
+        holds = holds && abs(freeDelta[m]) < 1e6;   // a number fails
+    }
+    freeHolds = holds ? 1u : 0u;
+    // Which of the two the round goes on with (above).
+    bool rigid = lens.x > 0.0 && lens.y > 0.0 && rigidHolds != 0u;
+    if (rigid)
+    {
+        [loop] for (uint check = 0u; check < 11u; ++check)
+            rigid = rigid && abs(rigidDelta[check]) < 1e6;
+    }
+    const bool met = rigid && holds;
+    float apart = 0.0;
+    if (met)
+    {
+        // The free fit is the least the sums can come to, so what the six come to over it is their difference squared by them.
+        [loop] for (uint i3 = 0u; i3 < 11u; ++i3)
+        {
+            float row = 0.0;
+            [loop] for (uint j6 = 0u; j6 < 11u; ++j6)
+                row += PointSum(i3, j6) * (rigidDelta[j6] - freeDelta[j6]);
+            apart += row * (rigidDelta[i3] - freeDelta[i3]);
+        }
+        apart = sqrt(max(apart, 0.0) / points) * 0.5 * float(sizes.x);
+        rigid = apart <= (iteration < 2u ? RIGID_APART_FIRST * fillTuning.x
+            : max(RIGID_APART * fillTuning.x, RIGID_APART_SHARE * sqrt(solveTotals[78] / points)));
+    }
+    holds = holds || rigid;
+    const uint model = iteration * MODEL_WORDS * 4u;
+    [loop] for (uint taken = 0u; taken < 11u; ++taken)
+        fillState.Store(model + taken * 4u,
+            asuint((rigid ? rigidDelta[taken] : freeDelta[taken]) + (taken == 0u || taken == 5u ? 1.0 : 0.0)));
+    if (iteration == FIT_ROUNDS - 1u)
+    {
+        [loop] for (uint kept = 0u; kept < 11u; ++kept)
+            fillState.Store((SOLVE_WORD + kept) * 4u, asuint(freeDelta[kept] + (kept == 0u || kept == 5u ? 1.0 : 0.0)));
+        fillState.Store((SOLVE_WORD + 11u) * 4u, freeHolds);
+        fillState.Store(SOLVE_TOOK, rigid ? (lens.z != 0.0 ? 2u : 1u) : 0u);
+        fillState.Store(SOLVE_MET, met ? 1u : 0u);
+        fillState.Store(SOLVE_REFUSED, met && !rigid ? 1u : 0u);
+        fillState.Store(SOLVE_EXCESS, asuint(apart));
+        fillState.Store(SOLVE_RAN, 1u);
     }
     const float reach = solveTotals[79] / points;
     fillState.Store(model + 44u, holds ? 1u : 0u);
@@ -1627,10 +2107,10 @@ void LayerCostCS(uint3 id : SV_DispatchThreadID)
     const uint size = uint(pictureScale.z);
     const float2 uv = (float2(id.xy) + 0.5) * float(size) / float2(sources.zw);
     const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    uint costs[LAYER_CHOICES];
+    uint4 evens = uint4(0u, 0u, 0u, 0u), odds = evens;   // choices 0, 2, 4, 6 and 1, 3, 5, 7 (no array: AuditCS)
     [unroll] for (uint choice = 0u; choice < LAYER_CHOICES; ++choice)
     {
-        costs[choice] = LAYER_NEVER;
+        uint costs = LAYER_NEVER;
         float2 motion;
         if (ChoiceMotion(choice, ndc, motion))
         {
@@ -1640,11 +2120,15 @@ void LayerCostCS(uint3 id : SV_DispatchThreadID)
                 const uint2 inside = (uint2(point_ & 3u, point_ >> 2u) * 2u + 1u) * size / 8u;
                 cost += LayerMiss(int2(min(id.xy * size + inside, sources.zw - 1u)), motion);
             }
-            costs[choice] = min(uint(cost + 0.5), LAYER_NEVER - 1u);
+            costs = min(uint(cost + 0.5), LAYER_NEVER - 1u);
         }
+        if ((choice & 1u) == 0u)
+            evens[choice >> 1u] = costs;
+        else
+            odds[choice >> 1u] = costs;
     }
     fillState.Store4((LAYER_COST_WORD + (id.y * tiles.x + id.x) * (LAYER_CHOICES / 2u)) * 4u,
-        uint4(costs[0] | (costs[1] << 16u), costs[2] | (costs[3] << 16u), costs[4] | (costs[5] << 16u), costs[6] | (costs[7] << 16u)));
+        evens | (odds << 16u));
 }
 
 // Round 0: each tile's choice, on its costs averaged with the eight tiles around it, and a quarter of the mean of eight
@@ -1737,6 +2221,7 @@ void GameCameraCS()
     fillState.Store(FILL_SEEN, 0u);
     fillState.Store(FILL_VECTORS, 0u);
     fillState.Store(FILL_PICTURE, fill.x == 2u ? 1u : 0u);
+    ClearSolveWords();
     // Every surface: a nearness above any the depth gives (NearnessOf runs from 0 to 1).
     fillState.Store(FILL_NEAREST, asuint(GAME_NEAREST));
     [unroll] for (uint fit = 0u; fit < FIT_ROUNDS; ++fit)

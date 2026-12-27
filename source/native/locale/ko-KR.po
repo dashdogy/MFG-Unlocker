@@ -192,21 +192,6 @@ msgstr "프리셋 선택을 저장하지 못했습니다."
 msgid "Original preset"
 msgstr "기본 프리셋"
 
-msgid "Performance"
-msgstr "성능"
-
-msgid "Balanced"
-msgstr "균형"
-
-msgid "Quality"
-msgstr "품질"
-
-msgid "Ultra Performance"
-msgstr "울트라 성능"
-
-msgid "Ultra Quality"
-msgstr "울트라 품질"
-
 msgid "DLSS RR"
 msgstr "DLSS RR"
 
@@ -348,6 +333,15 @@ msgstr "DLSS 입력 사용 불가"
 msgid "Hook method unavailable"
 msgstr "후킹 방식 사용 불가"
 
+msgid "Blocked by another hook"
+msgstr "다른 후킹에 의해 차단됨"
+
+msgid "Could not start in this game"
+msgstr "이 게임에서 시작할 수 없음"
+
+msgid "The log file says what stopped DLSS 5."
+msgstr "DLSS 5가 중단된 이유는 로그 파일에 있습니다."
+
 msgid "Waiting for DLSS"
 msgstr "DLSS 대기 중"
 
@@ -403,12 +397,14 @@ msgid ""
 "How the network draws its look. All three cost the same.\n"
 "Neutral changes the game's image the least.\n"
 "Rich keeps skin warm and colourful, and deepens bright areas such as sky.\n"
-"Soft gives a flatter, softer image."
+"Soft gives a flatter, softer image.\n"
+"Some other mods name them differently: Neutral = Default, Rich = Natural, Soft = Cinematic."
 msgstr ""
 "네트워크가 화면을 표현하는 방식입니다. 세 가지 모두 성능 부하는 같습니다.\n"
 "중립: 게임 원본 이미지를 가장 적게 변경합니다.\n"
 "풍부함: 피부톤을 따뜻하고 생동감 있게 유지하며 하늘 같은 밝은 영역을 깊게 표현합니다.\n"
-"부드러움: 더 평탄하고 부드러운 이미지를 제공합니다."
+"부드러움: 더 평탄하고 부드러운 이미지를 제공합니다.\n"
+"일부 다른 모드에서는 이름이 다릅니다: 중립 = Default, 풍부함 = Natural, 부드러움 = Cinematic."
 
 msgid ""
 "Which of the provider's two networks runs.\n"
@@ -534,6 +530,9 @@ msgstr ""
 msgid "Subtle"
 msgstr "은은함"
 
+msgid "Balanced"
+msgstr "균형"
+
 msgid "Strong"
 msgstr "강함"
 
@@ -651,6 +650,9 @@ msgstr "스타일"
 msgid "Faces & skin"
 msgstr "얼굴 및 피부"
 
+msgid "Performance"
+msgstr "성능"
+
 msgid "Resolution Scale"
 msgstr "해상도 배율"
 
@@ -681,6 +683,9 @@ msgstr "느슨함"
 
 msgid "Default"
 msgstr "기본값"
+
+msgid "Quality"
+msgstr "품질"
 
 msgid "Fast"
 msgstr "빠름"
@@ -1586,11 +1591,20 @@ msgstr "게임에서 설정"
 msgid "DLSS takes the frame the game hands its own upscaler, so the game decides the resolution DLSS upscales from: pick its quality (Quality, Balanced, Performance) in the game's graphics options. This setting comes back when the game's upscaler is off."
 msgstr "DLSS는 게임이 자체 업스케일러에 전달하는 프레임을 사용하므로 입력 해상도는 게임이 결정합니다. 게임의 그래픽 옵션에서 품질 모드(품질, 균형, 성능)를 선택하세요. 게임 자체의 업스케일러를 끄면 이 설정이 다시 나타납니다."
 
+msgid "Ultra Performance"
+msgstr "울트라 성능"
+
 msgid "The resolution DLSS upscales from, for a game with no DLSS setting of its own. A Unity game in full screen on the DirectX 11 route is set to it by the mod, and keeps it after the mod is removed: pick DLAA to go back to the window's size. Other games pick their own resolution: set the one shown here in the game's options. A DirectX 12 game in full screen at a lower resolution than its display is upscaled to the display's resolution."
 msgstr "자체 DLSS 설정이 없는 게임에서 DLSS가 업스케일할 원본 해상도입니다. DirectX 11 경로를 사용하는 전체 화면 Unity 게임에서는 모드가 이 해상도를 설정하며, 모드를 제거해도 설정이 유지됩니다. 창 크기로 되돌리려면 DLAA를 선택하세요. 다른 게임에서는 게임이 직접 해상도를 결정하므로 게임 옵션에서 여기에 표시된 해상도를 설정하세요. DirectX 12 게임을 디스플레이보다 낮은 해상도로 전체 화면에서 실행하면 디스플레이 해상도까지 업스케일합니다."
 
 msgid "Set the game's resolution to %s"
 msgstr "게임 해상도를 %s로 설정하세요"
+
+msgid "This game pauses for a moment at every new resolution, so Dynamic changes it seldom and in large steps."
+msgstr "이 게임은 해상도가 바뀔 때마다 잠시 멈추므로 동적은 해상도를 드물게, 큰 단계로 바꿉니다."
+
+msgid "The mod cannot change this game's resolution, so Dynamic has no effect here."
+msgstr "모드가 이 게임의 해상도를 바꿀 수 없으므로 여기서는 동적이 효과가 없습니다."
 
 msgid "this game picks its own resolution"
 msgstr "이 게임은 자체적으로 해상도를 결정함"
@@ -1655,8 +1669,8 @@ msgstr "60 FPS로 유지"
 msgid "Follows the frame rate"
 msgstr "프레임 속도를 따름"
 
-msgid "DirectX 12: textures the game set up before DLSS started upscaling keep their own mip bias until the game sets them up again, for example after loading a save."
-msgstr "DirectX 12: DLSS가 업스케일링을 시작하기 전에 게임이 준비한 텍스처는 게임이 다시 준비할 때까지(예: 저장 파일을 불러온 뒤) 자체 밉 바이어스를 유지합니다."
+msgid "DirectX 12: this game has some texture settings built into its shaders. Those textures keep their own mip bias while DLSS upscales."
+msgstr "DirectX 12: 이 게임은 일부 텍스처 설정이 셰이더에 내장되어 있습니다. 해당 텍스처는 DLSS가 업스케일링하는 동안에도 자체 밉 바이어스를 유지합니다."
 
 msgid "DLSS is off: this picture is 2D and has no depth, which DLSS needs. Frame generation still works. In a 3D game, DLSS starts once the 3D scene is on screen."
 msgstr "DLSS가 꺼져 있습니다. 이 화면은 2D라서 DLSS에 필요한 깊이 정보가 없습니다. 프레임 생성은 계속 작동합니다. 3D 게임에서는 3D 장면이 화면에 나오면 DLSS가 시작됩니다."
@@ -1672,6 +1686,60 @@ msgstr "NVIDIA 드라이버가 DLSS에 필요한 파일을 다운로드했습니
 
 msgid "DLSS uses files that NVIDIA's driver downloads, and this PC could not get them. Update the NVIDIA driver, check the internet connection, then restart the game."
 msgstr "DLSS에는 NVIDIA 드라이버가 다운로드하는 파일이 필요한데, 이 PC에서 해당 파일을 받지 못했습니다. NVIDIA 드라이버를 업데이트하고 인터넷 연결을 확인한 다음 게임을 다시 시작하세요."
+
+msgid "The frame rate on screen to hold, the same target as Dynamic MFG's. With frame generation the multiplier comes first: the resolution only drops when the highest multiplier cannot reach the target, or when the game itself renders fewer than 24 frames per second. It comes back first as well. With a fixed multiplier only the resolution changes."
+msgstr "유지할 화면 프레임 속도로, 동적 MFG와 같은 목표를 사용합니다. 프레임 생성을 사용할 때는 배율이 먼저 조정됩니다. 가장 높은 배율로도 목표에 도달하지 못하거나 게임 자체가 초당 24프레임 미만으로 렌더링할 때만 해상도가 낮아집니다. 여유가 생기면 해상도가 먼저 올라갑니다. 배율을 고정하면 해상도만 바뀝니다."
+
+msgid "Lowest resolution"
+msgstr "최저 해상도"
+
+msgid "Highest resolution"
+msgstr "최고 해상도"
+
+msgid "The most the game renders, as a share of the output's width and height. Above two thirds, DLSS presets L and M need much more graphics memory."
+msgstr "게임이 렌더링하는 최대 비율로, 출력 너비와 높이를 기준으로 합니다. 3분의 2를 넘으면 DLSS 프리셋 L과 M에 훨씬 더 많은 그래픽 메모리가 필요합니다."
+
+msgid "The least the game renders, as a share of the output's width and height. Sizes below Performance are the last resort: the resolution only goes there when Performance stays too slow for a few seconds."
+msgstr "게임이 렌더링하는 최소 비율로, 출력 너비와 높이를 기준으로 합니다. 성능보다 낮은 크기는 최후의 수단으로, 성능에서도 몇 초 동안 계속 너무 느릴 때만 해상도가 그 아래로 내려갑니다."
+
+msgid "The slider catches on the sizes of DLSS's own modes and shows their names. Ctrl+click it to type any other size."
+msgstr "슬라이더는 DLSS 자체 모드의 크기에 맞춰지며 그 이름을 표시합니다. 다른 크기를 입력하려면 Ctrl을 누른 채 클릭하세요."
+
+msgid "The resolution this game renders at for DLSS. The mod answers when the game asks DLSS for its render size, so the game's own menu keeps showing its own choice. Some games take a change at once, others when a graphics setting changes or at the next start. Game leaves the choice to the game."
+msgstr "이 게임이 DLSS를 위해 렌더링하는 해상도입니다. 게임이 DLSS에 렌더링 크기를 물을 때 모드가 대신 답하므로, 게임 메뉴에는 게임에서 고른 값이 그대로 표시됩니다. 바로 적용되는 게임도 있고, 그래픽 설정을 바꾸거나 다시 시작할 때 적용되는 게임도 있습니다. 게임을 고르면 게임의 선택을 따릅니다."
+
+msgid "Render resolution"
+msgstr "렌더링 해상도"
+
+msgid "The share of the output's width and height that the game renders."
+msgstr "출력 너비와 높이 가운데 게임이 렌더링하는 비율입니다."
+
+msgid "The DLSS quality could not be saved."
+msgstr "DLSS 품질을 저장하지 못했습니다."
+
+msgid "The game takes this quality the next time it asks DLSS for its render size. If nothing changes, change the DLSS quality in the game's options once, or restart the game."
+msgstr "게임이 다음에 DLSS에 렌더링 크기를 물을 때 이 품질이 적용됩니다. 바뀌지 않으면 게임 옵션에서 DLSS 품질을 한 번 바꾸거나 게임을 다시 시작하세요."
+
+msgid "This game sets its render size by itself, so the DLSS quality here does not change it."
+msgstr "이 게임은 렌더링 크기를 스스로 정하므로 여기서 고른 DLSS 품질로는 바뀌지 않습니다."
+
+msgid "DLSS does not offer this quality at this resolution. The game keeps its own."
+msgstr "이 해상도에서는 DLSS가 이 품질을 제공하지 않습니다. 게임의 품질이 유지됩니다."
+
+msgid "Every frame"
+msgstr "매 프레임"
+
+msgid "Regularly"
+msgstr "주기적으로"
+
+msgid "On a settings change"
+msgstr "설정이 바뀔 때"
+
+msgid "%u of %u frames"
+msgstr "%u / %u 프레임"
+
+msgid "Size requests"
+msgstr "크기 요청"
 
 msgid "works with DLSS Frame Generation only"
 msgstr "DLSS 프레임 생성에서만 작동"
@@ -1789,6 +1857,9 @@ msgstr "DLSS 프레임 생성으로 대체"
 
 msgid "Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame Generation of its own, move that file out of the folder and restart the game."
 msgstr "게임 폴더에 있는 파일 때문에 장면 입력이 꺼져 있습니다: %s. 이 게임에 자체 DLSS 프레임 생성이 없다면 해당 파일을 폴더 밖으로 옮긴 다음 게임을 다시 시작하세요."
+
+msgid "Another mod changes this game's picture format, as RenoDX does for HDR, so scene feed stays off. Remove that mod to use DLSS and frame generation in this game."
+msgstr "다른 모드가 이 게임의 화면 형식을 변경하여(RenoDX의 HDR 등) 장면 입력이 꺼져 있습니다. 이 게임에서 DLSS와 프레임 생성을 사용하려면 해당 모드를 제거하세요."
 
 msgid "NVIDIA's driver is downloading the files DLSS Frame Generation needs. Restart the game in a minute or two."
 msgstr "NVIDIA 드라이버가 DLSS 프레임 생성에 필요한 파일을 다운로드하고 있습니다. 1~2분 후에 게임을 다시 시작하세요."

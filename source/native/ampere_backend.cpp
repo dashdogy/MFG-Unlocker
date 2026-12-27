@@ -20,6 +20,8 @@
 #include "ngx_capability_policy.h"
 #include "dlssg_preset.h"
 #include "dlss_sr.h"
+#include "dlss_memory.h"
+#include "dlss_quality.h"
 #include "dlss5.h"
 #include "dlss5_d3d11.h"
 #include "dlss5_vulkan.h"
@@ -377,6 +379,8 @@ struct Route
     entry_detour::ForwardPreCall vkBeforeCreate{}, vkBeforeCreate1{}, vkBeforeEvaluate{};
     // dx11nr.1: the runtime's D3D11 Create, Evaluate and Release (DLSS 5 on DirectX 11 games, dlss5_d3d11.h).
     entry_detour::Handle d3d11Create{}, d3d11Evaluate{}, d3d11Release{};
+    // dlssquality.1: the runtime's functions that hand out capability parameters, but for the two above (kMoreParameters).
+    std::array<entry_detour::Handle, 5> moreParameters{};
     Patch availability{};
     std::array<ampere_policy::Feature, 16> features{};
     uint64_t nextFeatureLifetime = 0;
@@ -1443,11 +1447,104 @@ struct OptiScalerDlss5Scope
     OptiScalerDlss5Scope& operator=(const OptiScalerDlss5Scope&) = delete;
 };
 
+// dlssquality.2: the menu's DLSS quality on the game's evaluation, and a feature made for the size it renders at now.
+dlss_quality::Remake FollowDlssQuality(size_t route, dlss_quality::Api api, const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Parameter* parameters, bool ahead = false) noexcept
+{
+    dlss_memory::Want(dlss_quality::Requested().mode == dlss_quality::Mode::eDynamic);   // stock.1
+    const auto remake = dlss_quality::Evaluated(api, handle, parameters, ahead, ahead && dlss_sr::PresetPending(route, handle));
+    if (remake.purge) dlss_sr::Purge(route, handle, remake.size.width, remake.size.height, remake.quality, remake.first);
+    else if (remake.wanted) dlss_sr::Reshape(route, handle, remake.size.width, remake.size.height, remake.quality);
+    if (remake.marks) dlss_sr::Marks(route, handle);
+    if (remake.trims) dlss_sr::Trim(route, handle);
+    return remake;
+}
+
+// calm.1: into the output that the feature in use writes right after.
+void EvaluateUnseen(size_t route, EvaluateFn original, ID3D12GraphicsCommandList* command, const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Handle* target, const NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback callback) noexcept
+{
+    const NVSDK_NGX_Handle* const unseen = dlss_sr::Unseen(route, handle);
+    if (!unseen || !target || unseen == target || !command) return;
+    {
+        dlss_memory::Scope memory(parameters, reinterpret_cast<uintptr_t>(unseen));
+        memory.Done(!NVSDK_NGX_FAILED(original(command, unseen, parameters, callback)));
+    }
+    D3D12_RESOURCE_BARRIER written{};
+    written.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    command->ResourceBarrier(1, &written);
+}
+
+gpu_pass_timer::Timer gGpuPasses;   // dlssquality.9
+struct GenerationGap { std::atomic<uint64_t> offUs{0}, onUs{0}, createUs{0}; };
+GenerationGap gGenerationGap;
+uint64_t GapNowUs() noexcept
+{
+    LARGE_INTEGER now{}, frequency{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    return frequency.QuadPart ? static_cast<uint64_t>(now.QuadPart) / static_cast<uint64_t>(frequency.QuadPart) * 1'000'000
+        + static_cast<uint64_t>(now.QuadPart) % static_cast<uint64_t>(frequency.QuadPart) * 1'000'000
+            / static_cast<uint64_t>(frequency.QuadPart) : 0;
+}
+void GenerationRan() noexcept
+{
+    if (gGenerationGap.onUs.load(std::memory_order_acquire) == 0) return;
+    const uint64_t on = gGenerationGap.onUs.exchange(0), off = gGenerationGap.offUs.load(), now = GapNowUs();
+    if (!on) return;
+    wchar_t message[240]{};
+    swprintf_s(message, L"DLSS-G is back %.0f ms after it went off: the old one was gone after %.0f ms, the new one was made in "
+        L"%.0f ms and generated its first frame %.0f ms after it was asked for", static_cast<double>(now - off) / 1000.0,
+        static_cast<double>(on - off) / 1000.0, static_cast<double>(gGenerationGap.createUs.load()) / 1000.0,
+        static_cast<double>(now - on) / 1000.0);
+    Report(message);
+}
+
+// dlssquality.6: after the game's DLSS call, the feature for the next size is made on the mod's thread. D3D12 on RTX 40
+// and RTX 50, whose tables hold no slot per Create.
+void DlssPrepared(size_t, const NVSDK_NGX_Handle* handle, uint32_t width, uint32_t height, int32_t quality, bool ready) noexcept
+{ dlss_quality::Prepared(dlss_quality::Api::eD3D12, handle, {width, height}, quality, ready); }
+void PrepareDlss(size_t route, const dlss5::Api& api, ID3D12GraphicsCommandList* command, const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Parameter* parameters) noexcept
+{
+    if (dlss_sr::Preparing() || process_exit::Underway()) return;   // one at a time: the next call looks again
+    dlss_quality::Remake ahead{};
+    // A new size is made with the picked preset; without one, a new preset is made for the size there is.
+    const bool size = dlss_quality::TakePreparation(dlss_quality::Api::eD3D12, handle, ahead);
+    if (!size && !dlss_sr::TakePreset(route, handle, ahead.size.width, ahead.size.height, ahead.quality)) return;
+    dlss_sr::PrepareCall call{};
+    call.create = api.create;
+    call.release = api.release;
+    call.allocate = api.allocate;
+    call.evaluate = api.evaluate;
+    call.command = command;
+    if (dlss_sr::Prepare(route, call, handle, ahead.size.width, ahead.size.height, ahead.quality, parameters,
+            size ? &DlssPrepared : nullptr)) return;
+    if (size) dlss_quality::Prepared(dlss_quality::Api::eD3D12, handle, ahead.size, ahead.quality, false);
+    else dlss_sr::NotAhead(route, handle);
+}
+
+// dlssquality.4: the feature the game has already, for a Create it does not need (dlss_quality::Share).
+bool ShareDlss(size_t route, dlss_quality::Api api, NVSDK_NGX_Feature feature, const NVSDK_NGX_Parameter* parameters,
+    NVSDK_NGX_Handle** output) noexcept
+{
+    if (!output || gpu_dispatch::UsesTranslatedProgram()) return false;
+    NVSDK_NGX_Handle* const shared = dlss_quality::Share(api, feature, parameters);
+    if (!shared) return false;
+    dlss_sr::Shared(route, shared, parameters);
+    *output = shared;
+    return true;
+}
+
 NVSDK_NGX_Result CreateDlssSource(size_t route,CreateFn original,ID3D12GraphicsCommandList* command,
     NVSDK_NGX_Feature feature,const NVSDK_NGX_Parameter* parameters,NVSDK_NGX_Handle** output) noexcept
 {
+    if(ShareDlss(route,dlss_quality::Api::eD3D12,feature,parameters,output))return NVSDK_NGX_Result_Success;
+    dlss_memory::Want(dlss_quality::Requested().mode==dlss_quality::Mode::eDynamic);   // stock.1
+    const dlss_sr::GameCall held(true);
     const auto keys=dlss5::ReadCreate(parameters);
-    const auto result=dlss_sr::Create(route,original,command,feature,parameters,output);
+    const auto result=dlss_quality::Create(dlss_quality::Api::eD3D12,feature,parameters,output,[&]() noexcept
+        {return dlss_sr::Create(route,original,command,feature,parameters,output,!gpu_dispatch::UsesTranslatedProgram());});
     const auto handle=CreatedHandle(result,output);
     if(handle && !tOptiScalerDlss5)dlss5::GameCreated(route,reinterpret_cast<const NVSDK_NGX_Handle*>(handle),keys);
     return result;
@@ -1502,6 +1599,7 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Create(ID3D12GraphicsCommandList*
             const bool xemfg = frameGeneration
                 && xess_streamline_provider::Offer(xess_streamline_provider::Wanted(), runtimeRoute, gpu_dispatch::UsesNativeProgram())
                 && xess_streamline_provider::TryCreate(command, parameters, output, xemfgResult);
+            const uint64_t began = trackedRoute ? GapNowUs() : 0;
             // DLSS SR/RR on the runtime route: detection and the SR preset selection.
             const auto result = xemfg ? static_cast<NVSDK_NGX_Result>(xemfgResult)
                 : runtimeOther
@@ -1509,6 +1607,7 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Create(ID3D12GraphicsCommandList*
                 : original(command, feature, parameters, output);
             if(runtimeRoute && static_cast<uint32_t>(feature)==dlss5::kFeature && CreatedHandle(result,output))dlss5::ForeignCreated(_ReturnAddress(),routeModule);
             call.Complete(static_cast<uint32_t>(result), reinterpret_cast<void* const*>(output));
+            if (trackedRoute) gGenerationGap.createUs.store(GapNowUs() - began);
             if (trackedRoute) gFgLifetime.Created(I, CreatedHandle(result, output));
             return result;
         }
@@ -1787,6 +1886,32 @@ bool RuntimeDlss5Api(dlss5::Api& api) noexcept
     return false;
 }
 
+// feeddlss5.1: DLSS 5 on a DLSS feature that was made inside an OptiScaler call, evaluated past that call. OptiScalerCreate
+// keeps the runtime route from taking such a feature, as DLSS 5 belongs around OptiScaler's whole call; where
+// OptiScalerEvaluate then lets the call through (it does not own the handle, or the runtime's entries are not all ours
+// there), neither side had it, and DLSS 5 waited for DLSS for good: every scene feed session with OptiScaler's upscaler
+// (Middle-earth: Shadow of Mordor, 22 Dec 2026). The runtime route takes it here, at its first evaluation, with the keys it
+// was made with; DLSS 5 then runs inside OptiScaler's upscaling, before its sharpening. Never once OptiScaler's own route
+// has run: that one frees this thread's evaluations of DLSS 5 while it does (OptiScalerDlss5Scope).
+void AdoptForDlss5(size_t route, const NVSDK_NGX_Handle* handle) noexcept
+{
+    if (!gOptiScalerNgx.create || gOptiScalerNgxReported.load(std::memory_order_relaxed)) return;
+    dlss_sr::CreateKeys keys{};
+    if (!handle || dlss5::Owns(route, handle) || !dlss_sr::KeysOf(route, handle, keys)) return;
+    dlss5::GameCreated(route, handle, keys);
+    static std::atomic<bool> reported{false};
+    if (reported.exchange(true, std::memory_order_relaxed)) return;
+    const auto current = [](entry_detour::Handle entry) { return entry_detour::ReadSnapshot(entry).current ? 1 : 0; };
+    dlss5::Api api{};
+    const int runtime = RuntimeDlss5Api(api) ? 1 : 0;
+    wchar_t text[320]{};
+    swprintf_s(text, L"DLSS 5 runs on NVIDIA's DLSS inside OptiScaler's upscaling (OptiScaler's own calls did not carry it: "
+        L"create=%d evaluate=%d release=%d still ours, runtime entries ready=%d; %ux%u -> %ux%u)", current(gOptiScalerNgx.create),
+        current(gOptiScalerNgx.evaluate), current(gOptiScalerNgx.release), runtime, keys.width, keys.height, keys.outWidth,
+        keys.outHeight);
+    Report(text);
+}
+
 // nvngxcap.1: an FG feature leaves the set before OptiScaler releases it. NVIDIA's own feature ends inside that call,
 // and the outer handle must not outlive it in the set, or it would look like another generator's for a moment.
 struct HostFgRelease
@@ -1945,6 +2070,7 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Create(ID3D11DeviceContext* 
     const bool covered = D3D11RouteCurrent(gRoutes[I]);
     lock.unlock();
     if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    if (ShareDlss(I + dlss_sr::kD3D11Routes, dlss_quality::Api::eD3D11, feature, parameters, output)) return NVSDK_NGX_Result_Success;
     // Keys read before NVIDIA's call, as on D3D12 (CreateDlssSource).
     const bool reconstruction = covered && dlss_sr::Handles(feature);
     const auto keys = reconstruction ? dlss5::ReadCreate(parameters) : dlss_sr::CreateKeys{};
@@ -1953,8 +2079,9 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Create(ID3D11DeviceContext* 
     sr.api = dlss_sr::CreateApi::eD3D11;
     sr.d3d11 = original;
     sr.command = context;
-    const auto result = reconstruction ? dlss_sr::Create(I + dlss_sr::kD3D11Routes, sr, feature, parameters, output)
-        : original(context, feature, parameters, output);
+    const auto result = dlss_quality::Create(dlss_quality::Api::eD3D11, feature, parameters, output, [&]() noexcept
+        { return reconstruction ? dlss_sr::Create(I + dlss_sr::kD3D11Routes, sr, feature, parameters, output)
+            : original(context, feature, parameters, output); });
     const uintptr_t created = CreatedHandle(result, output);
     // Another caller's DLSSNR stops DLSS 5, as on the D3D12 route.
     if (static_cast<uint32_t>(feature) == dlss5::kFeature && created) dlss5::ForeignCreated(_ReturnAddress(), routeModule);
@@ -1964,6 +2091,8 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Create(ID3D11DeviceContext* 
     else if (!covered && dlss_sr::Handles(feature) && created) dlss5::d3d11::UntrackedCreate();
     return result;
 }
+
+template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Release(NVSDK_NGX_Handle* handle);
 
 template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Evaluate(ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback callback)
@@ -1987,12 +2116,24 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Evaluate(ID3D11DeviceContext
     lock.unlock();
     if (!api.evaluate) return NVSDK_NGX_Result_FAIL_NotInitialized;
     game_inputs::OnDlssEvaluate11(context, parameters);   // dlss11input.1: the scene feed reads the call, and the call goes on as it is
+    // The menu's DLSS quality; with dlss11preset.1 a new size gets its feature here as well, in the frame.
+    FollowDlssQuality(I + dlss_sr::kD3D11Routes, dlss_quality::Api::eD3D11, handle, parameters);
     if (dlss_sr::Active())
     {
         if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) sr.command = context;
         api.target = dlss_sr::Evaluate(I + dlss_sr::kD3D11Routes, sr, release11, handle, parameters);
     }
-    return dlss5::d3d11::Evaluate(api, context, handle, parameters, callback);
+    const auto result = [&]
+    {
+        const NVSDK_NGX_Handle* const target = api.target ? api.target : handle;
+        const dlss_sr::Restart over(parameters, dlss_sr::Tracked(I + dlss_sr::kD3D11Routes, handle)
+            && dlss_sr::StartsOver(I + dlss_sr::kD3D11Routes, target));
+        return dlss5::d3d11::Evaluate(api, context, handle, parameters, callback);
+    }();
+    dlss_quality::Finished(dlss_quality::Api::eD3D11, handle, result);
+    // lightsetup.1: a feature kept for another size, when its time is over. Here DLSS may be made and released.
+    if (NVSDK_NGX_Handle* const spare = dlss_quality::TakeSpare(dlss_quality::Api::eD3D11)) D3D11Release<I>(spare);
+    return result;
 }
 
 template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Release(NVSDK_NGX_Handle* handle)
@@ -2002,6 +2143,8 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Release(NVSDK_NGX_Handle* ha
     const auto original = D3D11Original<ReleaseFn>(gRoutes[I], gRoutes[I].d3d11Release);
     lock.unlock();
     if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    if (dlss_quality::ReleaseShared(dlss_quality::Api::eD3D11, handle)) return NVSDK_NGX_Result_Success;
+    dlss_quality::Released(dlss_quality::Api::eD3D11, handle);
     const bool owned = dlss5::d3d11::BeforeRelease(handle);
     dlss_sr::BeforeRelease(I + dlss_sr::kD3D11Routes, original, handle);
     const auto result = original(handle);
@@ -2030,22 +2173,48 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
         lock.unlock();
         if (before) before(command, reinterpret_cast<uintptr_t>(handle), parameters,
             reinterpret_cast<void*>(callback), 0, 0, entry, _ReturnAddress());
+        const bool dlss = runtime && dlss_sr::Tracked(I, handle);
+        const dlss_sr::GameCall held(dlss);
+        const auto quality = runtime ? FollowDlssQuality(I, dlss_quality::Api::eD3D12, handle, parameters, dlss && nrApi.allocate)
+            : dlss_quality::Remake{};
         // A DLSS SR feature of the game may be evaluated through our replacement.
         const NVSDK_NGX_Handle* target = runtime
-            ? dlss_sr::Evaluate(I, create, release, command, handle, parameters) : handle;
+            ? dlss_sr::Evaluate(I, create, release, command, handle, parameters, dlss && nrApi.allocate) : handle;
         // XeMFG standalone's DLSS inputs, tagged on this list before DLSS reads them.
         if (gRoutes[I].runtime) xess_d3d12::CaptureDlssEvaluate(command, parameters);
         // DLSS 5 Render stage: our processed copy is the input for this call only.
         // Under an OptiScaler call that owns DLSS 5, that call runs it instead (nrouter.1).
         const bool nr = runtime && !tOptiScalerDlss5;
+        if (nr) AdoptForDlss5(I, handle);
         const auto nrInput = nr ? dlss5::BeforeEvaluate(I,nrApi,command,handle,parameters) : dlss5::Substitution{};
         fault_capture::NgxCall call(entry, _ReturnAddress(), command,
             reinterpret_cast<uintptr_t>(handle), parameters);
         // slprov.1: a feature XeFG took at Create never reaches NVIDIA's runtime.
         int32_t xemfgResult = 0;
         const bool xemfg = gRoutes[I].runtime && xess_streamline_provider::TryEvaluate(command, handle, parameters, xemfgResult);
-        const auto result = xemfg ? static_cast<NVSDK_NGX_Result>(xemfgResult) : original(command, target, parameters, callback);
+        const bool generates = gRoutes[I].runtime && !dlss && !xemfg && gFgLifetime.Holds(I, reinterpret_cast<uintptr_t>(handle));
+        // The feature made ahead has this frame first.
+        if (quality.unseen && dlss && !xemfg) EvaluateUnseen(I, original, command, handle, target, parameters, callback);
+        const uint32_t timed = dlss ? gGpuPasses.Begin(command, gpu_pass_timer::Pass::eDlss)
+            : generates ? gGpuPasses.Begin(command, gpu_pass_timer::Pass::eGeneration) : gpu_pass_timer::Timer::kNone;
+        // No target: every DLSS feature was released for its memory and none could be made since (dlss_sr::Purge).
+        const auto result = [&]
+        {
+            if (xemfg) return static_cast<NVSDK_NGX_Result>(xemfgResult);
+            if (!target && handle) return static_cast<NVSDK_NGX_Result>(kRejected);
+            const bool idle = dlss && dlss_sr::StartsOver(I, target), handed = dlss && dlss_sr::HandedOver(target);
+            const dlss_sr::Restart over(parameters, !handed && (idle || quality.over));
+            dlss_memory::Scope memory(parameters, dlss ? reinterpret_cast<uintptr_t>(target) : 0);
+            const auto evaluated = original(command, target, parameters, callback);
+            memory.Done(!NVSDK_NGX_FAILED(evaluated));
+            return evaluated;
+        }();
+        gGpuPasses.End(command, timed);
+        if (generates) GenerationRan();
+        if (runtime) dlss_quality::Finished(dlss_quality::Api::eD3D12, handle, result);
         if(nr)dlss5::AfterEvaluate(I,nrApi,command,handle,parameters,result,nrInput);
+        if (dlss) dlss_sr::AfterEvaluate(I, handle, command);
+        if (dlss) PrepareDlss(I, nrApi, command, handle, parameters);
         call.Complete(static_cast<uint32_t>(result));
         return result;
     }
@@ -2096,11 +2265,14 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
             const auto release = RouteRelease(gRoutes[I], gRoutes[I].release);
             const auto nrApi=Dlss5Api(gRoutes[I],create,original,release);
             lock.unlock();
+            FollowDlssQuality(I, dlss_quality::Api::eD3D12, handle, parameters);
             const NVSDK_NGX_Handle* target = dlss_sr::Evaluate(I, create, release, command, handle, parameters);
             xess_d3d12::CaptureDlssEvaluate(command, parameters);   // as above
             const bool nr = !tOptiScalerDlss5;   // as above
+            if (nr) AdoptForDlss5(I, handle);
             const auto nrInput = nr ? dlss5::BeforeEvaluate(I,nrApi,command,handle,parameters) : dlss5::Substitution{};
             const auto result = original(command, target, parameters, callback);
+            dlss_quality::Finished(dlss_quality::Api::eD3D12, handle, result);
             if (nr) dlss5::AfterEvaluate(I,nrApi,command,handle,parameters,result,nrInput);
             lock.lock();
             if (auto* current = CurrentOtherFeature(lease);
@@ -2126,9 +2298,13 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
     const auto delivery = ampere_flip_metering::gPresentation.BeginEvaluation(
         PresentationKey(*found), input.frame, input.count, input.index, repeatedOutput);
     // The successful Present must belong to the output we are about to overwrite.
-    const bool flipMetered = delivery.reuse && found->batch.submitted
+    const bool proven = delivery.reuse && found->batch.submitted
         && found->batch.submitted <= found->batch.outputs.size()
         && found->batch.outputs[found->batch.submitted - 1] == reinterpret_cast<uintptr_t>(input.output);
+    // nopresenter.1: no layer of the mod's on this output to order it against (OptiScaler's own Streamline).
+    const bool unobserved = repeatedOutput && !proven && ampere_flip_metering::AdmitsUnobserved(
+        ampere_flip_metering::gPresentation.Bound(), ampere_flip_metering::Active());
+    const bool flipMetered = proven || unobserved;
     const uint32_t rejected = ((gCreateDepth || gEvaluateDepth || gReleaseDepth) ? 0x01u : 0)
         | (!Ready() ? 0x02u : 0)
         | (!inputsValid ? 0x04u : 0)
@@ -2187,7 +2363,7 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
     found->outputWidth = desc.Width; found->outputHeight = desc.Height; found->outputFormat = desc.Format;
     if (route.beforeEvaluate) route.beforeEvaluate(command, reinterpret_cast<uintptr_t>(handle), parameters,
         reinterpret_cast<void*>(callback), 0, 0, route.evaluate, _ReturnAddress());
-    if (flipMetered && !ampere_flip_metering::gPresentation.StillCurrent(delivery))
+    if (proven && !ampere_flip_metering::gPresentation.StillCurrent(delivery))
     { found->batch.Fail(input.frame, input.count, input.index); Reject(131); return kRejected; }
     bool providerExecuted = false;
     gEvaluationInput = input;
@@ -2216,10 +2392,12 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
         found->evaluated = true; gEvaluations.fetch_add(1);
         if (repeatedOutput && gFlipMeteredRepeats.fetch_add(1, std::memory_order_relaxed) == 0)
         {
-            wchar_t detail[192]{};
+            wchar_t detail[256]{};
             swprintf_s(detail, L"Ampere flip-metered batch admitted: index %d reused an earlier output "
-                L"(count=%d frame=%llu); matching metered queue returned S_OK",
-                input.index, input.count, static_cast<unsigned long long>(input.frame));
+                L"(count=%d frame=%llu); %ls",
+                input.index, input.count, static_cast<unsigned long long>(input.frame),
+                unobserved ? L"no output layer to observe here, SetFlipConfig reports metering"
+                    : L"matching metered queue returned S_OK");
             Report(detail);
         }
         gCertifiedMaximum.store(found->outputReuseLatched ? 1u : found->createdGeneratedFrames,
@@ -2284,6 +2462,8 @@ NVSDK_NGX_Result AmpereRelease(size_t I, std::unique_lock<std::recursive_mutex>&
     // No reference or iterator into the growable table crosses this native
     // boundary. A concurrent Create can safely grow it or reuse the number.
     lock.unlock();
+    dlss_quality::Released(dlss_quality::Api::eD3D12, handle);
+    dlss_quality::Released(dlss_quality::Api::eVulkan, handle);
     dlss5::BeforeRelease(I,handle);
     dlss5::vulkan::BeforeRelease(I, handle);
     dlss_sr::BeforeRelease(I, original, handle);
@@ -2308,6 +2488,7 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Release(NVSDK_NGX_Handle* handle)
     std::unique_lock lock(gCalls);
     const auto original = RouteRelease(gRoutes[I], gRoutes[I].release);
     if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    if (gRoutes[I].runtime && dlss_quality::ReleaseShared(dlss_quality::Api::eD3D12, handle)) return NVSDK_NGX_Result_Success;
     const uintptr_t handleValue = reinterpret_cast<uintptr_t>(handle);
     if (!gpu_dispatch::UsesTranslatedProgram())
     {
@@ -2324,12 +2505,16 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Release(NVSDK_NGX_Handle* handle)
         }
         const bool runtimeRoute = gRoutes[I].runtime;
         lock.unlock();
+        const dlss_sr::GameCall held(runtimeRoute && dlss_sr::Tracked(I, handle));
+        if (runtimeRoute) dlss_quality::Released(dlss_quality::Api::eD3D12, handle);
         if (runtimeRoute) {dlss5::BeforeRelease(I,handle);dlss_sr::BeforeRelease(I, original, handle);}
         fault_capture::NgxCall call(entry, _ReturnAddress(), nullptr, handleValue, nullptr);
         // slprov.1: a feature XeFG took at Create is released there (the lifetime tracker below counts it the same).
         int32_t xemfgResult = 0;
         const bool xemfg = runtimeRoute && xess_streamline_provider::TryRelease(handle, xemfgResult);
-        const auto result = xemfg ? static_cast<NVSDK_NGX_Result>(xemfgResult) : original(handle);
+        const bool gone = runtimeRoute && dlss_sr::NativeGone(I, handle);   // released before the game did
+        const auto result = xemfg ? static_cast<NVSDK_NGX_Result>(xemfgResult)
+            : gone ? NVSDK_NGX_Result_Success : original(handle);
         call.Complete(static_cast<uint32_t>(result));
         if (runtimeRoute) {dlss_sr::AfterRelease(I, handle, result);dlss5::AfterRelease(I,handle,result);}
         if (runtimeRoute && result == NVSDK_NGX_Result_Success) gFgLifetime.Released(I, handleValue);
@@ -2859,6 +3044,7 @@ template<size_t I, bool Vulkan = false> NVSDK_NGX_Result NVSDK_CONV Parameters(N
         lock.unlock();
         const auto result = original(output);
         if (!Vulkan) ObserveCapabilities(result, output);
+        dlss_quality::WrapParameters(Vulkan ? dlss_quality::Api::eVulkan : dlss_quality::Api::eD3D12, result, output);
         return result;
     }
     const auto result = original(output);
@@ -2873,8 +3059,39 @@ template<size_t I, bool Vulkan = false> NVSDK_NGX_Result NVSDK_CONV Parameters(N
     }
     lock.unlock();
     if (!Vulkan) ObserveCapabilities(result, output);
+    dlss_quality::WrapParameters(Vulkan ? dlss_quality::Api::eVulkan : dlss_quality::Api::eD3D12, result, output);
     return result;
 }
+
+// dlssquality.1: the runtime's other functions that hand out the optimal-settings functions: DirectX 11's, the older
+// GetParameters of each API, and Vulkan's capability parameters on RTX 40/50, where the entry above is not installed.
+// They only pass the call on; an entry that another hook covers still reaches NVIDIA's code.
+struct MoreParametersEntry
+{
+    const char* name;
+    dlss_quality::Api api;
+};
+constexpr std::array<MoreParametersEntry, 5> kMoreParameters{{
+    {"NVSDK_NGX_D3D11_GetCapabilityParameters", dlss_quality::Api::eD3D11},
+    {"NVSDK_NGX_D3D11_GetParameters", dlss_quality::Api::eD3D11},
+    {"NVSDK_NGX_D3D12_GetParameters", dlss_quality::Api::eD3D12},
+    {"NVSDK_NGX_VULKAN_GetParameters", dlss_quality::Api::eVulkan},
+    {"NVSDK_NGX_VULKAN_GetCapabilityParameters", dlss_quality::Api::eVulkan},
+}};
+constexpr size_t kVulkanCapabilityEntry = 4;
+
+template<size_t I, size_t P> NVSDK_NGX_Result NVSDK_CONV MoreParameters(NVSDK_NGX_Parameter** output)
+{
+    std::unique_lock lock(gCalls);
+    const auto original = D3D11Original<ParametersFn>(gRoutes[I], gRoutes[I].moreParameters[P]);
+    lock.unlock();
+    if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    const auto result = original(output);
+    dlss_quality::WrapParameters(kMoreParameters[P].api, result, output);
+    return result;
+}
+template<size_t I> constexpr std::array<ParametersFn, 5> kMoreParametersOf{&MoreParameters<I, 0>, &MoreParameters<I, 1>,
+    &MoreParameters<I, 2>, &MoreParameters<I, 3>, &MoreParameters<I, 4>};
 
 // RTX 30 Vulkan route. The runtime's NGX Vulkan Create/Create1/Evaluate are the
 // patcher's forwarding entries; on RTX 30 its gate diverts every call to these
@@ -2997,7 +3214,8 @@ NVSDK_NGX_Result VulkanCreate(size_t I, VulkanCreateCall call, bool create1, con
         const auto nrKeys = reconstruction ? dlss5::ReadCreate(call.parameters) : dlss_sr::CreateKeys{};
         // DLSS SR/RR detection and the preset selection, as on D3D12.
         const auto result = reconstruction
-            ? dlss_sr::Create(I, SrCreateCall(call), call.feature, call.parameters, call.output)
+            ? dlss_quality::Create(dlss_quality::Api::eVulkan, call.feature, call.parameters, call.output, [&]() noexcept
+                { return dlss_sr::Create(I, SrCreateCall(call), call.feature, call.parameters, call.output); })
             : call.Forward();
         const uintptr_t created = CreatedHandle(result, call.output);
         if (reconstruction && created)
@@ -3162,11 +3380,13 @@ NVSDK_NGX_Result VulkanEvaluate(size_t I, void* command, const NVSDK_NGX_Handle*
             const auto release = RouteRelease(gRoutes[I], gRoutes[I].vkRelease);
             const auto nrApi = Dlss5VulkanApi(gRoutes[I], original, release);
             lock.unlock();
+            FollowDlssQuality(I, dlss_quality::Api::eVulkan, handle, parameters);
             const NVSDK_NGX_Handle* target = dlss_sr::Evaluate(I, create, release, handle, parameters);
             // The XeMFG Vulkan host's inputs, copied on this command buffer before DLSS reads them.
             xess_vulkan::CaptureDlssEvaluate(command, parameters);
             scene_feed::vulkan_inputs::OnDlssEvaluate(command, parameters);   // V1.8.1: and the scene feed's
             const auto result = original(command, target, parameters, callback);
+            dlss_quality::Finished(dlss_quality::Api::eVulkan, handle, result);
             dlss5::vulkan::AfterEvaluate(I, nrApi, command, handle, parameters, result);
             lock.lock();
             if (auto* current = CurrentOtherFeature(lease);
@@ -3311,9 +3531,15 @@ NVSDK_NGX_Result NativeVulkanCreate(size_t I, VulkanCreateCall call, bool create
     // before diverting (its entries carry no pre-call).
     fault_capture::NgxCall ngx(entry, caller, call.command, static_cast<uintptr_t>(call.feature), call.parameters);
     const bool reconstruction = dlss_sr::Handles(call.feature);
+    if (reconstruction && ShareDlss(I, dlss_quality::Api::eVulkan, call.feature, call.parameters, call.output))
+    {
+        ngx.Complete(static_cast<uint32_t>(NVSDK_NGX_Result_Success), reinterpret_cast<void* const*>(call.output));
+        return NVSDK_NGX_Result_Success;
+    }
     const auto nrKeys = reconstruction ? dlss5::ReadCreate(call.parameters) : dlss_sr::CreateKeys{};
     const auto result = reconstruction
-        ? dlss_sr::Create(I, SrCreateCall(call), call.feature, call.parameters, call.output)
+        ? dlss_quality::Create(dlss_quality::Api::eVulkan, call.feature, call.parameters, call.output, [&]() noexcept
+            { return dlss_sr::Create(I, SrCreateCall(call), call.feature, call.parameters, call.output); })
         : call.Forward();
     ngx.Complete(static_cast<uint32_t>(result), reinterpret_cast<void* const*>(call.output));
     if (frameGeneration) gFgLifetime.Created(I, CreatedHandle(result, call.output));
@@ -3343,12 +3569,14 @@ NVSDK_NGX_Result NativeVulkanEvaluate(size_t I, void* command, const NVSDK_NGX_H
     lock.unlock();
     if (before) before(command, reinterpret_cast<uintptr_t>(handle), parameters,
         reinterpret_cast<void*>(callback), 0, 0, entry, caller);
+    FollowDlssQuality(I, dlss_quality::Api::eVulkan, handle, parameters);
     const NVSDK_NGX_Handle* target = dlss_sr::Evaluate(I, create, release, handle, parameters);
     xess_vulkan::CaptureDlssEvaluate(command, parameters);
     scene_feed::vulkan_inputs::OnDlssEvaluate(command, parameters);   // V1.8.1: and the scene feed's
     fault_capture::NgxCall ngx(entry, caller, command, reinterpret_cast<uintptr_t>(handle), parameters);
     const auto result = original(command, target, parameters, callback);
     ngx.Complete(static_cast<uint32_t>(result));
+    dlss_quality::Finished(dlss_quality::Api::eVulkan, handle, result);
     dlss5::vulkan::AfterEvaluate(I, nrApi, command, handle, parameters, result);
     return result;
 }
@@ -3392,12 +3620,14 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV VkRelease(NVSDK_NGX_Handle* handl
     std::unique_lock lock(gCalls);
     const auto original = RouteRelease(gRoutes[I], gRoutes[I].vkRelease);
     if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    if (gRoutes[I].runtime && dlss_quality::ReleaseShared(dlss_quality::Api::eVulkan, handle)) return NVSDK_NGX_Result_Success;
     if (!gpu_dispatch::UsesTranslatedProgram())
     {
         const auto entry = gRoutes[I].vkRelease;
         const bool runtimeRoute = gRoutes[I].runtime;
         lock.unlock();
         const uintptr_t handleValue = reinterpret_cast<uintptr_t>(handle);
+        if (runtimeRoute) dlss_quality::Released(dlss_quality::Api::eVulkan, handle);
         if (runtimeRoute) { dlss5::vulkan::BeforeRelease(I, handle); dlss_sr::BeforeRelease(I, original, handle); }
         fault_capture::NgxCall call(entry, _ReturnAddress(), nullptr, handleValue, nullptr);
         const auto result = original(handle);
@@ -3461,6 +3691,7 @@ constexpr std::array<PresetFn, kRoutes> kPresets{AMPERE_THUNKS(Preset)};
 constexpr std::array<dlss5::d3d11::CreateFn, kRoutes> kD3D11Creates{AMPERE_THUNKS(D3D11Create)};
 constexpr std::array<dlss5::d3d11::EvaluateFn, kRoutes> kD3D11Evaluates{AMPERE_THUNKS(D3D11Evaluate)};
 constexpr std::array<ReleaseFn, kRoutes> kD3D11Releases{AMPERE_THUNKS(D3D11Release)};
+constexpr std::array<std::array<ParametersFn, 5>, kRoutes> kMoreParametersThunks{AMPERE_THUNKS(kMoreParametersOf)};
 #undef AMPERE_THUNKS
 
 Route* FindRoute(HMODULE module, uint64_t generation) noexcept
@@ -3537,6 +3768,30 @@ bool InstallD3D11Route(Route& route, size_t index) noexcept
         Report(detail);
     }
     return installed;
+}
+
+// dlssquality.1: optional, like DLSS 5's DirectX 11 entries: a runtime without one, or a failed install, only leaves the
+// game's DLSS quality to the game there.
+void InstallMoreParameters(Route& route, size_t index) noexcept
+{
+    bool complete = true, first = false;
+    uint32_t installed = 0;
+    for (size_t i = 0; i != kMoreParameters.size(); ++i)
+    {
+        // RTX 30/20 have their own Vulkan capability entry (InstallVulkanRuntime).
+        if (i == kVulkanCapabilityEntry && (route.vkParameters || !gpu_dispatch::UsesNativeProgram())) continue;
+        if (route.moreParameters[i]) { installed |= 1u << i; continue; }
+        first = true;
+        if (InstallExport(route, kMoreParameters[i].name, entry_detour::Kind::eNgxRuntimeParameters,
+                reinterpret_cast<void*>(kMoreParametersThunks[index][i]), route.moreParameters[i])) installed |= 1u << i;
+        else complete = false;
+    }
+    static std::atomic<uint32_t> reported{UINT32_MAX};
+    if (!first || reported.exchange(installed, std::memory_order_relaxed) == installed) return;
+    wchar_t detail[200]{};
+    swprintf_s(detail, L"DLSS quality: the NGX runtime's further parameter entries hooked=0x%X complete=%d "
+        L"(D3D11 capability, D3D11, D3D12, Vulkan, Vulkan capability)", installed, complete ? 1 : 0);
+    Report(detail);
 }
 
 bool ReadOnlyImageSpan(const Image& image, uintptr_t address, size_t bytes) noexcept
@@ -4235,6 +4490,15 @@ HMODULE PresetProvider() noexcept
 fg_lifetime::Snapshot ReadFrameGenerationLiveness() noexcept { return gFgLifetime.Read(); }
 bool FrameGenerationQuiescent() noexcept { return gFgLifetime.Quiescent(); }
 bool AnotherGeneratorLive() noexcept { return host_fg_features::AnotherGeneratorLive(gHostFgFeatures, gFgLifetime); }
+void TimeGpuPasses(bool on) noexcept { gGpuPasses.Enable(on); }
+gpu_pass_timer::Totals TakeGpuPasses() noexcept { return gGpuPasses.Take(); }
+void GenerationOff() noexcept
+{
+    gGenerationGap.onUs.store(0);
+    gGenerationGap.createUs.store(0);
+    gGenerationGap.offUs.store(GapNowUs());
+}
+void GenerationOn() noexcept { gGenerationGap.onUs.store(GapNowUs(), std::memory_order_release); }
 bool LegacySinglePreset() noexcept
 {
     if (gFatal.load()) return false;
@@ -4672,6 +4936,7 @@ bool InstallRoute(HMODULE module, const wchar_t* path, uint64_t generation, bool
         reinterpret_cast<void*>(kCreates[i]), route->create);
     // dx11nr.1: the D3D11 entries once the D3D12 ones are ours (the bridge runs DLSS 5 through their trampolines).
     if (runtime && created) InstallD3D11Route(*route, i);
+    if (runtime && created) InstallMoreParameters(*route, i);
     return created;
 }
 
@@ -4771,6 +5036,7 @@ bool InstallVulkanRoute(HMODULE module, const wchar_t* path, uint64_t generation
         auto* route = FindRoute(module, generation);
         if (!route) return false;
         route->runtime = true;
+        InstallMoreParameters(*route, static_cast<size_t>(route - gRoutes.data()));
         return !GetProcAddress(module, "NVSDK_NGX_VULKAN_ReleaseFeature")
             || InstallExport(*route, "NVSDK_NGX_VULKAN_ReleaseFeature", entry_detour::Kind::eAmpereVulkanRelease,
                 reinterpret_cast<void*>(kVkReleases[route - gRoutes.data()]), route->vkRelease);

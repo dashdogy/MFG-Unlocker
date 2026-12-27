@@ -157,8 +157,29 @@ loads and starts it, as `KingdomCome.exe` does with `WHGame.dll` (GitHub issue 2
 The log must show `renderer-imports result=armed (engine)`. `engine-lookup` checks
 the rule behind it without a window: such a DLL gets the menu's gateways as soon as
 the executable resolves an entry from it. One the executable never uses keeps the
-native entries, and so do one named as a Windows DLL, a known library, a DLL that
-exports a factory itself, and one that only links `D3D11CreateDevice`.
+native entries, and so do one named as a Windows DLL, a known library, and a DLL
+that exports a factory itself.
+
+`menu-input-hooks` runs the menu's input gate itself (`menu_input_gate.cpp`) on
+user32, and `menu-input-hooks-overlay` runs it beside a stand-in for EA's overlay,
+which compares the entries it hooked with its own bytes at every call and returns 0
+without data once they differ. The gate must hold the pointer and its clip while the
+menu is open, a failed raw input read must still answer -1, and the stand-in must
+find its bytes in place at every call (Titanfall 2). Like EA's, the stand-in follows
+user32's jump to the kernel call once, when its hook is placed;
+`menu-input-hooks-overlay-through` has one that reads it at every call. The gate's
+own count says that it held the pointer. Where its hooks stand is as on Windows 11. Windows refuses to move the pointer for a
+program with low rights, as one is that runs from a folder with a low integrity
+label: the test then says `NOT CHECKED` for that one move, and `run.py` repeats it
+at the end. From a normal folder nothing is left out.
+
+`d3d11-linked-engine-menu` takes the adapter route from `EngineLinkedFixture.dll`,
+which links `D3D11CreateDevice` as any program does, like Titanfall 2's
+`materialsystem_dx11.dll`. Its import must hold the menu's gateway as soon as
+`LoadLibrary` returns, because another DLL of the game's may call it at once, and
+the game gets real pixels under Windows' display scaling with it. `engine-lookup`
+checks both, and that a known library or a DLL named as one of Windows' own that
+links it stays native. Its own lookups stay native in every case.
 
 Two cases cover D3D12 applications. `d3d11-after-d3d12` creates a D3D12 device
 first through `D3D12CreateDevice` (the default adapter, else WARP).

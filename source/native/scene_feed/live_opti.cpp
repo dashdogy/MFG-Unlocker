@@ -357,11 +357,19 @@ void Translate(Interop& interop) noexcept
     out.jitterMixed = in.jitterMixed;
     out.taaLeftOut = in.taaLeftOut;
     out.taaKept = in.taaKept;
+    out.taaHidden = in.taaHidden;
+    out.taaRecorded = in.taaRecorded;
     out.gameJitterX = in.gameJitterX;
     out.gameJitterY = in.gameJitterY;
     out.gameJitterPeriod = in.gameJitterPeriod;
+    out.vectorOffsetX = in.vectorOffsetX;
+    out.vectorOffsetY = in.vectorOffsetY;
     out.gameCameraKnown = in.cameraKnown;
     if (in.cameraKnown) std::memcpy(out.gameCamera, in.camera, sizeof(out.gameCamera));
+    out.gameLensKnown = in.lensKnown;
+    out.gameTurnKnown = in.turnKnown;
+    std::memcpy(out.gameLens, in.lens, sizeof(out.gameLens));
+    std::memcpy(out.gameTurn, in.turn, sizeof(out.gameTurn));
     out.depthTargets = in.depthTargets;
     out.velocityCandidates = in.velocityCandidates;
 }
@@ -1012,6 +1020,7 @@ static bool ScaleRead(Interop& interop, DXGI_FORMAT format) noexcept
 
 // The pass either replaces TAA with a typed result, or supplies one shader
 // read for the game's own final draw. The latter never writes the back buffer.
+// optistretch.1: or it supplies that read for a pass the game draws itself (ColourPass::stretched), as behind the bridge.
 static bool RunPass11(const live11::ColourPass& pass, SceneHandler handler, ID3D11ShaderResourceView** scaled) noexcept
 {
     Interop& interop = gInterop;
@@ -1028,10 +1037,13 @@ static bool RunPass11(const live11::ColourPass& pass, SceneHandler handler, ID3D
         if (!interop.gameChain || FAILED(interop.gameChain->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return skip("back_buffer");
         D3D11_TEXTURE2D_DESC backDesc{};
         back->GetDesc(&backDesc);
+        // optistretch.1: `scaled` is Unity's scaling draw, or a stretched pass of any engine's: nothing of Unity's holds for that
+        // one, and the observer puts the image where it belongs (live_d3d11.cpp StretchReads).
+        const bool unity = scaled && !pass.stretched;
         // DLSS's image is made at the size of the pass's output, the game's back buffer's.
-        const bool intermediate = scaled && back.Get() != pass.output;
+        const bool intermediate = unity && back.Get() != pass.output;
         if (intermediate && !live11::ScaleIntermediate(pass.output, back.Get())) return skip("scale_offscreen");
-        if (scaled && (pass.x || pass.y || pass.width >= backDesc.Width || pass.height >= backDesc.Height
+        if (unity && (pass.x || pass.y || pass.width >= backDesc.Width || pass.height >= backDesc.Height
             || !WindowShaped(pass.width, pass.height, backDesc.Width, backDesc.Height))) return skip("scale_shape");
         ++interop.sceneEvents;
         if (pass.outputWidth != backDesc.Width || pass.outputHeight != backDesc.Height) return skip("taa_output_size");
@@ -1047,23 +1059,29 @@ static bool RunPass11(const live11::ColourPass& pass, SceneHandler handler, ID3D
         bool wrapped = false;
         if (!OnAttachedDevice(interop, pass.picture, wrapped) || !OnAttachedDevice(interop, pass.output, wrapped))
             return skip("pass_device");
-        if (output.Width != pass.outputWidth || output.Height != pass.outputHeight || output.SampleDesc.Count != 1
-            || output.ArraySize != 1 || input.ArraySize != 1 || pass.outputFormat != output.Format)
+        // A stretched pass's output is the game's to write: it may be typeless (Titanfall 2), and it is smaller than the screen
+        // where a draw after the pass does the stretching (Dunia).
+        const bool screenSized = !pass.stretched || pass.corner || pass.beside;
+        const bool sameFormat = pass.stretched
+            ? live_policy::TypedColour(pass.outputFormat) == live_policy::TypedColour(output.Format)
+            : pass.outputFormat == output.Format;
+        if ((screenSized && (output.Width != pass.outputWidth || output.Height != pass.outputHeight)) || output.SampleDesc.Count != 1
+            || output.ArraySize != 1 || input.ArraySize != 1 || !sameFormat)
             return skip("pass_resource");
         if (wrapped && !interop.wrapperLogged) {
             Log(L"the game's textures name a wrapper of its DirectX 11 device (as ReShade's): the same device, the pass is taken");
             interop.wrapperLogged = true;
         }
         const DXGI_FORMAT targetFormat = scaled ? format : UnormTwin(live_policy::TypedColour(pass.outputFormat));
-        if (scaled && (input.Width != pass.width || input.Height != pass.height
+        if (unity && (input.Width != pass.width || input.Height != pass.height
             || !live_policy::CopiesTo(input.Format, format))) return skip("scale_input_format");
-        if (!scaled && (UnormTwin(live_policy::TypedColour(input.Format)) != format || (targetFormat != format
+        if (!unity && (UnormTwin(live_policy::TypedColour(input.Format)) != format || (targetFormat != format
             && !((live11::SeparateTaaOutput(format, targetFormat) || live_policy::ToneOutput(format, targetFormat))
                 && pass.width == pass.outputWidth && pass.height == pass.outputHeight && !pass.x && !pass.y))))
             return skip("taa_output_format");
         if (!EnsureSceneTexture(interop, pass.width, pass.height, format)) return skip("texture");
         if (!EnsureUpscaledTexture(interop, pass.outputWidth, pass.outputHeight, targetFormat)) return skip("texture");
-        if (scaled && !ScaleRead(interop, pass.format)) return skip("scale_view");
+        if (scaled && !ScaleRead(interop, unity ? pass.format : pass.imageFormat)) return skip("scale_view");
         CollectRetired(interop);
 
         // DirectX 11: the frame's depth and vectors finished, the scene's part of the picture across, the fence the
@@ -1088,7 +1106,8 @@ static bool RunPass11(const live11::ColourPass& pass, SceneHandler handler, ID3D
         scene.width = pass.width;
         scene.height = pass.height;
         scene.format = format;
-        scene.upsideDown = scaled != nullptr;
+        scene.display = pass.corner && pass.outputFormat != DXGI_FORMAT_R16G16B16A16_FLOAT;
+        scene.upsideDown = unity;
         scene.decodeOutput = !scaled && targetFormat != format && pass.decodedOutput;
         interop.inScene = true;
         const bool upscaled = handler(scene, interop.upscaled12.Get());
@@ -1105,12 +1124,12 @@ static bool RunPass11(const live11::ColourPass& pass, SceneHandler handler, ID3D
                 const Unpredicated unpredicated(interop.context.Get());
                 interop.context->CopyResource(interop.scaleSrgb.Get(), interop.upscaled11.Get());
             }
-            if (!interop.scaleLogged) {
+            if (unity && !interop.scaleLogged) {
                 Log(L"Unity final scale draw: substituting %ux%u -> %ux%u, read format %u, native intermediate=%d",
                     pass.width, pass.height, pass.outputWidth, pass.outputHeight, unsigned(pass.format), int(intermediate));
                 interop.scaleLogged = true;
             }
-            interop.sceneWhy = "unity_scale_draw";
+            interop.sceneWhy = unity ? "unity_scale_draw" : "taa_stretched";
             return SUCCEEDED(interop.scaleRead.CopyTo(scaled));
         }
         if (targetFormat != format && !interop.hdrLogged) {
@@ -1132,7 +1151,11 @@ static bool RunPass11(const live11::ColourPass& pass, SceneHandler handler, ID3D
 
 bool TaaEvent11(const live11::TaaPass& pass, SceneHandler handler) noexcept
 {
-    return RunPass11(pass, handler, nullptr);
+    if (pass.stretched && !pass.image) {
+        gInterop.sceneWhy = "stretched";
+        return false;
+    }
+    return RunPass11(pass, handler, pass.stretched ? pass.image : nullptr);
 }
 
 bool ScaleEvent11(const live11::ColourPass& pass, SceneHandler handler, ID3D11ShaderResourceView** view) noexcept

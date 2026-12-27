@@ -42,6 +42,9 @@
 //                        or select a fixed mode below, without changing the host's global override.
 //   OptiUpscaleOnly=0    set to 1 before launch to send SceneFeed to OptiScaler's NGX input with FG input/output None.
 //                        Auto uses DlssMode on this route. A selected Plugin FG input still takes precedence.
+//   DlssMode=dynamic     feeddynamic.1: the size that holds a frame rate on screen, where the mod can set the game's
+//                        (dynamic_size.h); quality elsewhere. Its range and target are the menu's, shared with games
+//                        that have DLSS of their own
 //   DlssMode=game        game | dlaa | quality | balanced | performance | ultra_performance. game: the game's own
 //                        resolution decides (DLAA at its window's size, upscaling below it). The others: a DirectX 11
 //                        game behind the bridge is asked for the mode's share of its window where the feed knows how
@@ -67,6 +70,7 @@
 //                        game's own bias on the samplers scene_feed/mip_bias_policy.h takes for a material's. DirectX 11:
 //                        at each sampler's next bind; DirectX 12: as the game makes or copies its samplers
 // The census ([SceneFeed] Census=1) and the live feed never run together; the census wins.
+#include "dynamic_size.h"
 #include "live_policy.h"
 #include "live_types.h"
 #include <dxgi1_6.h>
@@ -82,6 +86,11 @@ struct OptiFgFrame;
 namespace scene_feed::live
 {
 const live_policy::Settings& Config() noexcept;
+// feeddynamic.1: the dynamic DLSS mode is picked and the feed has a chain; then the frame rate to hold, about once a second,
+// and how busy the graphics card is (0 to 1, 0: not known), five times a second. From any thread.
+bool WantsDynamic() noexcept;
+void SetDynamicGoal(const dynamic_size::Goal& goal) noexcept;
+void SetGpuLoad(double load) noexcept;
 // Whether the feed may act in this process. A verified OptiScaler plugin uses
 // either the selected FG input or explicitly requested NGX-only upscaling.
 bool Wanted() noexcept;
@@ -219,18 +228,23 @@ struct Status
     bool dlssSwitch = true;              // [SceneFeed] Dlss as last read
     bool jitterSwitch = true;            // [SceneFeed] Jitter as last read
     bool jitter = false;                 // the frame's depth was drawn with an offset
+    bool gameJitter = false;             // the game moves its picture itself, and DLSS is told by how much
     bool jitterGivenUp = false;          // frames kept arriving drawn with two offsets: DLSS runs without jitter
     // mipbias.1: the texture mip bias ([SceneFeed] MipBias as last read), in hundredths of a mip level: the one the
     // observer holds and the one wanted this frame (they differ while a change settles), why (mip_bias::WhyName),
-    // whether the game is a DirectX 12 one (its samplers take a new bias only as it writes them), and whether the
-    // observer's sampler hooks are placed.
+    // whether a DirectX 12 game draws its scene with samplers built into its root signatures (mipbias.2: those keep their own
+    // bias), and whether the observer's sampler hooks are placed.
     mip_bias::Setting mipBiasSetting;
     int32_t mipBiasCenti = 0, mipBiasWanted = 0;
     const char* mipBiasWhy = "";
-    bool mipBiasD3D12 = false;
+    bool mipBiasFixed = false;
     bool mipBiasHooked = false;
     // The DLSS mode the menu picked ([SceneFeed] DlssMode) and where it stands (live_policy::PlanResolution).
     live_policy::DlssMode dlssMode = live_policy::kDefaultDlssMode;
+    // feeddynamic.1: how a new size reaches this game (eNone: the mod does not set it, or does not know yet), and the
+    // dynamic mode's now (0: it does not run).
+    dynamic_size::Route sizeRoute = dynamic_size::Route::eNone;
+    uint32_t dynamicPercent = 0;
     // gameprofile.7: the frame rate this game's speed is right up to (0: it has none), [SceneFeed] GameSpeed as last read,
     // and the mod that sees to the speed already ("": none).
     uint32_t gameSpeedFps = 0;

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <iterator>
 
 namespace engine_module
 {
@@ -77,9 +78,18 @@ bool NamesEntry(HMODULE image, const uint8_t* data, size_t size, const char* con
     return false;
 }
 
+// Exactly these protections: PAGE_GUARD and the other modifiers make the value another one.
+inline bool ReadableProtection(DWORD protection, bool executable) noexcept
+{
+    return protection == PAGE_READONLY || protection == PAGE_READWRITE || protection == PAGE_WRITECOPY
+        || (executable && (protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE
+            || protection == PAGE_EXECUTE_WRITECOPY));
+}
+
 // The image's initialized data: committed, readable pages outside its code. A guarded page is a protector's and is not
-// touched. Resources and relocations hold no lookup strings.
-inline bool DataNamesEntry(HMODULE image) noexcept
+// touched. Resources and relocations hold no lookup strings. `visit(data, size)` ends the walk with true, the result
+// then. `executable`: data pages that a protector made executable count as well.
+template<class Visit> bool DataRegions(HMODULE image, bool executable, Visit visit) noexcept
 {
     const auto base = reinterpret_cast<const uint8_t*>(image);
     const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
@@ -101,15 +111,19 @@ inline bool DataNamesEntry(HMODULE image) noexcept
             if (VirtualQuery(at, &memory, sizeof(memory)) != sizeof(memory) || !memory.RegionSize) return false;
             const uint8_t* const region = static_cast<const uint8_t*>(memory.BaseAddress) + memory.RegionSize;
             const uint8_t* const stop = (std::min)(region, end);
-            // Exactly these protections: PAGE_GUARD and the other modifiers make the value another one.
-            const bool readable = memory.State == MEM_COMMIT && memory.AllocationBase == image
-                && (memory.Protect == PAGE_READONLY || memory.Protect == PAGE_READWRITE || memory.Protect == PAGE_WRITECOPY);
-            if (readable && (NamesEntry(image, at, size_t(stop - at), kFactoryEntries)
-                    || NamesEntry(image, at, size_t(stop - at), kDeviceEntries))) return true;
+            if (memory.State == MEM_COMMIT && memory.AllocationBase == image
+                && ReadableProtection(memory.Protect, executable) && visit(at, size_t(stop - at))) return true;
             at = stop;
         }
     }
     return false;
+}
+
+inline bool DataNamesEntry(HMODULE image) noexcept
+{
+    return DataRegions(image, false, [&](const uint8_t* data, size_t size) {
+        return NamesEntry(image, data, size, kFactoryEntries) || NamesEntry(image, data, size, kDeviceEntries);
+    });
 }
 
 inline bool Check(HMODULE image) noexcept
@@ -124,6 +138,160 @@ inline bool Check(HMODULE image) noexcept
 }
 }
 
+// hiddenimports.1: a protected engine DLL. The protector gives the PE header an import directory of its own, with
+// GetProcAddress and little else, and fills the engine's table itself before the engine runs. That table is still in the
+// image, but no header names it: Far Cry 5's FC_m64.dll calls CreateDXGIFactory1 and D3D11CreateDevice through it, and
+// the menu never saw a swap chain.
+namespace detail
+{
+// Reads of an image that may hold anything: every byte is checked to be readable, one query for each run of pages.
+class ImageReader
+{
+public:
+    explicit ImageReader(HMODULE image) noexcept : mImage(image), mBase(reinterpret_cast<const uint8_t*>(image))
+    {
+        const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(mBase);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x100000) return;
+        const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(mBase + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+        mSize = nt->OptionalHeader.SizeOfImage;
+        mListed = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    }
+    const uint8_t* At(size_t rva, size_t bytes) noexcept
+    {
+        if (!rva || rva >= mSize || bytes > mSize - rva) return nullptr;
+        for (const uint8_t* at = mBase + rva; bytes;)
+        {
+            if (at < mBegin || at >= mEnd)
+            {
+                MEMORY_BASIC_INFORMATION memory{};
+                if (VirtualQuery(at, &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT
+                    || memory.AllocationBase != mImage || !ReadableProtection(memory.Protect, true)) return nullptr;
+                mBegin = static_cast<const uint8_t*>(memory.BaseAddress);
+                mEnd = mBegin + memory.RegionSize;
+            }
+            const size_t here = (std::min)(bytes, size_t(mEnd - at));
+            at += here;
+            bytes -= here;
+        }
+        return mBase + rva;
+    }
+    // A name: printable, not empty, closed within `limit` characters.
+    const char* Text(size_t rva, size_t limit) noexcept
+    {
+        for (size_t i = 0; i < limit; ++i)
+        {
+            const uint8_t* const at = At(rva + i, 1);
+            if (!at) return nullptr;
+            if (!*at) return i ? reinterpret_cast<const char*>(mBase + rva) : nullptr;
+            if (*at < 0x21 || *at > 0x7E) return nullptr;
+        }
+        return nullptr;
+    }
+    // One entry of a table of names. False at its end, and where it is none.
+    bool Name(size_t rva, const char*& name) noexcept
+    {
+        uint64_t value = 0;
+        name = nullptr;
+        const uint8_t* const at = At(rva, sizeof(value));
+        if (!at) return false;
+        memcpy(&value, at, sizeof(value));
+        if (IMAGE_SNAP_BY_ORDINAL64(value)) return true;   // bound by number: no name
+        name = value && value < mSize ? Text(size_t(value) + 2, 4096) : nullptr;
+        return name != nullptr;
+    }
+    // A DLL's row of an import table: the DLL's name, and names and slots of the same image.
+    bool Descriptor(size_t rva, IMAGE_IMPORT_DESCRIPTOR& row) noexcept
+    {
+        const uint8_t* const at = At(rva, sizeof(row));
+        if (!at) return false;
+        memcpy(&row, at, sizeof(row));
+        if (!row.OriginalFirstThunk || !row.FirstThunk || row.OriginalFirstThunk % 4 || row.FirstThunk % 4) return false;
+        const char* const library = Text(row.Name, MAX_PATH);
+        const char* entry = nullptr;
+        return library && strchr(library, '.') && At(row.FirstThunk, sizeof(void*)) && Name(row.OriginalFirstThunk, entry);
+    }
+    // Windows filled that table itself; slots::VisitImports reads it.
+    bool Listed(size_t rva) const noexcept
+    {
+        return mListed.VirtualAddress && rva >= mListed.VirtualAddress && rva - mListed.VirtualAddress < mListed.Size;
+    }
+    const uint8_t* Base() const noexcept { return mBase; }
+
+private:
+    HMODULE mImage;
+    const uint8_t* mBase;
+    const uint8_t* mBegin = nullptr;
+    const uint8_t* mEnd = nullptr;
+    size_t mSize = 0;
+    IMAGE_DATA_DIRECTORY mListed{};
+};
+}
+
+// Every named entry of the import tables that hold dxgi.dll or d3d11.dll and that the PE header does not name:
+// `visit(name, slot)`. What a slot holds is the caller's to check, since only the protector knows whether it filled it.
+// Returns the number of tables. For a DLL LooksUpDirectX took, never under the loader lock, inside the caller's __try.
+template<class Visitor> size_t VisitUnlistedImports(HMODULE image, Visitor visit) noexcept
+{
+    constexpr size_t kRow = sizeof(IMAGE_IMPORT_DESCRIPTOR), kRows = 1024;
+    if (!image) return 0;
+    detail::ImageReader reader(image);
+    size_t names[32]{}, nameCount = 0, lowest = SIZE_MAX, highest = 0;
+    for (const char* library : {"dxgi.dll", "d3d11.dll"})
+        detail::DataRegions(image, true, [&](const uint8_t* data, size_t size) {
+            const size_t bytes = strlen(library) + 1;
+            for (size_t at = Find(data, size, 0, library); at < size; at = Find(data, size, at + 1, library))
+            {
+                if (bytes > size - at || data[at + bytes - 1] || !StartsString(data, at)) continue;
+                if (nameCount == std::size(names)) return true;
+                const size_t rva = size_t(data + at - reader.Base());
+                lowest = (std::min)(lowest, rva);
+                highest = (std::max)(highest, rva);
+                names[nameCount++] = rva;
+            }
+            return false;
+        });
+    if (!nameCount) return 0;
+
+    // A row points at the DLL's name. Its table starts where the rows before it end.
+    size_t tables[4]{}, tableCount = 0;
+    detail::DataRegions(image, true, [&](const uint8_t* data, size_t size) {
+        for (size_t at = 0; size - at >= sizeof(uint32_t); at += sizeof(uint32_t))
+        {
+            uint32_t value = 0;
+            memcpy(&value, data + at, sizeof(value));
+            if (value < lowest || value > highest || std::find(names, names + nameCount, value) == names + nameCount) continue;
+            const size_t field = size_t(data + at - reader.Base());
+            if (field < offsetof(IMAGE_IMPORT_DESCRIPTOR, Name)) continue;
+            size_t start = field - offsetof(IMAGE_IMPORT_DESCRIPTOR, Name);
+            IMAGE_IMPORT_DESCRIPTOR row{};
+            if (reader.Listed(start) || !reader.Descriptor(start, row)) continue;
+            for (size_t i = 0; i < kRows && start > kRow && !reader.Listed(start - kRow)
+                && reader.Descriptor(start - kRow, row); ++i) start -= kRow;
+            if (std::find(tables, tables + tableCount, start) != tables + tableCount) continue;
+            tables[tableCount++] = start;
+            if (tableCount == std::size(tables)) return true;
+        }
+        return false;
+    });
+
+    for (size_t table = 0; table < tableCount; ++table)
+    {
+        IMAGE_IMPORT_DESCRIPTOR row{};
+        for (size_t i = 0; i < kRows && reader.Descriptor(tables[table] + i * kRow, row); ++i)
+        {
+            const char* name = nullptr;
+            for (size_t j = 0; j < 4096 && reader.Name(size_t(row.OriginalFirstThunk) + j * sizeof(uint64_t), name); ++j)
+            {
+                const uint8_t* const slot = reader.At(size_t(row.FirstThunk) + j * sizeof(void*), sizeof(void*));
+                if (!slot) break;
+                if (name) visit(name, reinterpret_cast<void**>(const_cast<uint8_t*>(slot)));
+            }
+        }
+    }
+    return tableCount;
+}
+
 // Whether `image` looks up a DXGI factory or D3D11 device creation entry with its own GetProcAddress import. False for
 // one that imports a factory entry: that import is the way to its swap chain and has a rule of its own. Reads the
 // image's data pages, which may come from disk, so never under the loader lock; the caller holds a reference to it.
@@ -131,6 +299,30 @@ inline bool LooksUpDirectX(HMODULE image) noexcept
 {
     if (!image) return false;
     __try { return detail::Check(image); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+namespace detail
+{
+inline bool CheckLinked(HMODULE image) noexcept
+{
+    bool device = false, factory = false;
+    single_overlay::slots::VisitImports(image, [&](const char* name, void**) {
+        for (const char* entry : kDeviceEntries) device = device || !strcmp(name, entry);
+        for (const char* entry : kFactoryEntries) factory = factory || !strcmp(name, entry);
+        return !factory;
+    });
+    return device && !factory;
+}
+}
+
+// linkeddx11.1: whether `image` links D3D11 device creation in its import table and no DXGI factory. Such a DLL takes the
+// factory from its device's adapter, so nothing of it is seen until its device creation is. Reads the import table alone,
+// so it may run under the loader lock; the caller holds a reference, or the loader does.
+inline bool LinksD3D11(HMODULE image) noexcept
+{
+    if (!image) return false;
+    __try { return detail::CheckLinked(image); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 

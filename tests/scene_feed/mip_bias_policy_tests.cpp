@@ -290,6 +290,40 @@ void Samplers()
         && !std::strcmp(VerdictName(Verdict::eUnknown), "unknown_shape"), "verdicts have log names");
 }
 
+// mipbias.2: when what the game set up before a change is looked at.
+void Renewing()
+{
+    Renewal renewal;
+    int looks = 0;
+    for (int frame = 0; frame < 1000; ++frame) looks += renewal.Frame() ? 1 : 0;
+    Check(!looks && !renewal.Due(), "nothing changed: never looked at");
+    const auto framesUntil = [&renewal](int limit) {
+        for (int frame = 1; frame <= limit; ++frame) if (renewal.Frame()) return frame;
+        return 0;
+    };
+    renewal.Changed();
+    Check(framesUntil(1000) == int(Renewal::kWaitFrames) + 1, "a change: looked at once the game had its frames");
+    renewal.Done(false);
+    Check(!framesUntil(1000), "nothing was left: done");
+    renewal.Changed();
+    for (int frame = 0; frame < 10; ++frame) renewal.Frame();
+    renewal.Changed();
+    Check(framesUntil(1000) == int(Renewal::kWaitFrames) + 1, "another change starts the frames again");
+    renewal.Done(true);
+    renewal.Changed();
+    Check(framesUntil(1000) == int(Renewal::kRestFrames), "not again soon after the GPU was waited for");
+    renewal.Failed();
+    int tries = 1;
+    while (const int frames = framesUntil(1000)) {
+        Check(frames == int(Renewal::kRetryFrames) + 1, "a wait that failed is tried again later");
+        ++tries;
+        renewal.Failed();
+    }
+    Check(tries == int(Renewal::kTries) && !renewal.Due(), "and given up in the end");
+    renewal.Changed();
+    Check(framesUntil(1000) == int(Renewal::kWaitFrames) + 1, "until the next change");
+}
+
 void Bias()
 {
     Check(Biased(0.0f, -58) == -0.58f, "no game bias: ours");
@@ -307,6 +341,7 @@ int main()
     NotApplied();
     Settling();
     Samplers();
+    Renewing();
     Bias();
     std::printf("%s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;

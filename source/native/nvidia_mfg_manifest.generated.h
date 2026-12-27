@@ -7,7 +7,7 @@ struct ManifestEntry { std::string_view key; Tier tier; };
 
 // Source: https://www.nvidia.com/content/dam/en-zz/Solutions/geforce/news/nvidia-rtx-games-engines-apps/dlss-rt-games-apps-overrides.json
 // NoMfgOverride: native FG listed, MFG cell blank; 2x is the mod fallback, not a published maximum.
-inline constexpr char kManifestFetchedDate[] = "2026-12-22";
+inline constexpr char kManifestFetchedDate[] = "2026-12-27";
 inline constexpr char kManifestSha256[] = "0456C9CC33C3D6449D10AEF4FD7512899665A551F8D1F2A9752C2B43404A9279";
 inline constexpr std::array<ManifestEntry, 420> kManifest = {{
     {"007firstlight", Tier::eSixX}, // 007 First Light

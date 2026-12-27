@@ -8,6 +8,16 @@
 // detours on the code bodies, found in System32 dinput8.dll through the tables of a mouse and a keyboard device of
 // our own, and on user32's two raw input reads. They call the original first, then neutralize what it returned only
 // while the menu holds input. They take no lock, so a game's input thread never waits for the menu.
+//
+// overlayhooks.1: on user32's entries another overlay's hook may stand already, and it may check that it is the first
+// thing there. EA's (IGO64.dll) compares the entry's bytes at every call and, once they are not its own, returns 0 without
+// the data. Titanfall 2 takes that for a read that worked and adds the last movement it saw again: the mouse was dead and
+// the view crept from the first time the menu had been opened. So the entries keep their bytes: the gate stands beneath
+// them, in user32's own import of the kernel call each of them makes.
+// overlayhooks.2: beside another overlay's hook that is not deep enough. EA's hook library follows the entry's jump through that
+// import once, when it puts its hook there (at launch), and goes straight to win32u.dll from then on, past anything put into the
+// import later. The gate held nothing: Titanfall 2 pulled the pointer back to the middle for as long as the menu was open. So
+// where somebody else's hook stands on an entry, the gate goes onto the kernel call itself, where every way ends.
 #include "menu_input_gate.h"
 #include "optiscaler_host.h"
 #include "overlay_slots.h"
@@ -19,7 +29,10 @@
 #include <array>
 #include <atomic>
 #include <cstdarg>
+#include <cstring>
 #include <cwchar>
+#include <memory>
+#include <new>
 
 namespace menu_input_gate
 {
@@ -210,6 +223,61 @@ const std::array<void*, kBodies> kDataDetours{reinterpret_cast<void*>(&DeviceDat
     reinterpret_cast<void*>(&DeviceData<1>), reinterpret_cast<void*>(&DeviceData<2>),
     reinterpret_cast<void*>(&DeviceData<3>)};
 
+// Whether the entry is nothing but a jump through its module's own import table, as user32's GetRawInputData is.
+bool OnlyForwards(HMODULE owner, const void* entry) noexcept
+{
+    const auto* const code = static_cast<const unsigned char*>(entry);
+    if (code[0] != 0xFF || code[1] != 0x25) return false;
+    int32_t displacement = 0;
+    std::memcpy(&displacement, code + 2, sizeof(displacement));
+    return single_overlay::slots::ImageSlot(owner,
+        reinterpret_cast<void**>(const_cast<unsigned char*>(code + 6 + displacement)));
+}
+
+// Whether another module's hook stands on this entry: it starts with a jump that leads out of the module.
+bool HookedByAnother(HMODULE owner, const void* entry) noexcept
+{
+    const auto* const code = static_cast<const unsigned char*>(entry);
+    if (code[0] == 0xE9)
+    {
+        int32_t displacement = 0;
+        std::memcpy(&displacement, code + 1, sizeof(displacement));
+        return !single_overlay::slots::ImageEntry(owner, const_cast<unsigned char*>(code + 5 + displacement));
+    }
+    if (code[0] == 0xFF && code[1] == 0x25) return !OnlyForwards(owner, entry);
+    return code[0] == 0x48 && code[1] == 0xB8 && code[10] == 0xFF && code[11] == 0xE0; // mov rax, address; jmp rax
+}
+
+// The kernel call itself, win32u.dll's entry of this name: `mov r10, rcx; mov eax, number`, as Windows has it. Null where there is
+// none, or where somebody's hook stands on that as well.
+void* KernelCall(const char* name) noexcept
+{
+    const HMODULE win32u = GetModuleHandleW(L"win32u.dll");
+    void* const call = win32u ? reinterpret_cast<void*>(GetProcAddress(win32u, name)) : nullptr;
+    return single_overlay::slots::ImageEntry(win32u, call) && !std::memcmp(call, "\x4C\x8B\xD1\xB8", 4) ? call : nullptr;
+}
+
+// Puts `detour` beneath the user32 entry that makes the kernel call `name` (win32u.dll), in user32's import of it. False
+// where user32 makes the call some other way (Windows before that import), or the slot does not hold win32u's own entry.
+bool Beneath(HMODULE user32, const char* name, void* detour, std::atomic<void*>& original) noexcept
+{
+    const HMODULE win32u = GetModuleHandleW(L"win32u.dll");
+    void* const call = win32u ? reinterpret_cast<void*>(GetProcAddress(win32u, name)) : nullptr;
+    if (!single_overlay::slots::ImageEntry(win32u, call)) return false;
+    void** slot = nullptr;
+    single_overlay::slots::VisitImports<true>(user32, [&](const char* library, const char* symbol, void** at) {
+        if (_stricmp(library, "win32u.dll") || std::strcmp(symbol, name)) return true;
+        slot = at;
+        return false;
+    });
+    if (!slot || protected_pointer::ReadPointer(reinterpret_cast<uintptr_t>(slot)) != call) return false;
+    const std::unique_ptr<single_overlay::slots::Batch> batch(new (std::nothrow) single_overlay::slots::Batch);
+    if (!batch) return false;
+    // Published before the slot is: a call may come through at once. It stays valid if the slot is taken back.
+    original.store(call, std::memory_order_release);
+    return batch->Add(user32, slot, call, detour, name) && batch->Publish();
+}
+
 struct Queued
 {
     void* target = nullptr;
@@ -255,17 +323,33 @@ void ArmUser32() noexcept
     void* const position = entry("SetCursorPos");
     void* const clip = entry("ClipCursor");
     Queued hooks[4]{};
-    size_t count = 0;
-    const auto queue = [&](void* target, void* detour, std::atomic<void*>& original) {
-        if (target && Queue(target, detour, original)) hooks[count++] = {target, detour};
+    void* beneath[4]{};
+    void* asked[4]{};       // the entry each of `hooks` is for
+    size_t count = 0, under = 0, others = 0, kernel = 0;
+    // Where user32 does more than the kernel call (GetRawInputBuffer), OptiScaler's own read could not be told from the
+    // game's beneath it (FromOptiScaler): hooked on the entry while nobody else is there.
+    const auto queue = [&](void* target, void* at, void* detour, std::atomic<void*>& original) {
+        if (!at || !Queue(at, detour, original)) return false;
+        asked[count] = target;
+        hooks[count++] = {at, detour};
+        return true;
     };
-    queue(data, reinterpret_cast<void*>(&RawData), gRawDataOriginal);
-    queue(buffer, reinterpret_cast<void*>(&RawBuffer), gRawBufferOriginal);
-    queue(position, reinterpret_cast<void*>(&CursorPosition), gCursorPositionOriginal);
-    queue(clip, reinterpret_cast<void*>(&Clip), gClipOriginal);
+    const auto place = [&](void* target, const char* call, void* detour, std::atomic<void*>& original) {
+        if (!target) return;
+        const bool foreign = HookedByAnother(user32, target);
+        others += foreign ? 1 : 0;
+        if (foreign && queue(target, KernelCall(call), detour, original)) ++kernel;
+        else if ((foreign || OnlyForwards(user32, target)) && Beneath(user32, call, detour, original)) beneath[under++] = target;
+        else if (!foreign) queue(target, target, detour, original);
+    };
+    place(data, "NtUserGetRawInputData", reinterpret_cast<void*>(&RawData), gRawDataOriginal);
+    place(buffer, "NtUserGetRawInputBuffer", reinterpret_cast<void*>(&RawBuffer), gRawBufferOriginal);
+    place(position, "NtUserSetCursorPos", reinterpret_cast<void*>(&CursorPosition), gCursorPositionOriginal);
+    place(clip, "NtUserClipCursor", reinterpret_cast<void*>(&Clip), gClipOriginal);
     Apply(hooks, count);
     const auto on = [&](void* target) {
-        for (size_t index = 0; index < count; ++index) if (hooks[index].target == target) return hooks[index].verified;
+        for (size_t index = 0; index < under; ++index) if (beneath[index] == target) return target != nullptr;
+        for (size_t index = 0; index < count; ++index) if (asked[index] == target) return hooks[index].verified;
         return false;
     };
     gRawArmed.store(on(data) && on(buffer), std::memory_order_release);
@@ -275,6 +359,8 @@ void ArmUser32() noexcept
         gRawArmed.load() ? L"held while the menu holds input" : L"not held", on(data) ? 1 : 0, on(buffer) ? 1 : 0,
         gPointerArmed.load() ? L"kept for the menu while it holds the mouse" : L"not kept", on(position) ? 1 : 0,
         on(clip) ? 1 : 0);
+    Log(L"MFG_PROXY_UI menu input gate: %zu of 4 stand on the kernel call, %zu beneath user32's entries, %zu on them; another "
+        L"overlay's hook on %zu", kernel, under, count - kernel, others);
 }
 
 // Adds a table's bodies of GetDeviceState and GetDeviceData that are System32 dinput8's and not seen before.
@@ -334,14 +420,18 @@ bool ArmDirectInput() noexcept
     Queued hooks[2 * kBodies]{};
     size_t count = 0;
     uint32_t stateHooks = 0, dataHooks = 0;
+    // overlayhooks.1: a body another overlay hooked is left to it. There is nothing to stand beneath, and one that checks
+    // its hook would stop reading the mouse for the game.
+    uint32_t others = 0;
+    const auto foreign = [&](void* body) { const bool hooked = HookedByAnother(dinput, body); others += hooked ? 1 : 0; return hooked; };
     for (uint32_t index = 0; index < stateCount; ++index)
-        if (Queue(states[index], kStateDetours[index], gStateOriginals[index]))
+        if (!foreign(states[index]) && Queue(states[index], kStateDetours[index], gStateOriginals[index]))
         {
             hooks[count++] = {states[index], kStateDetours[index]};
             ++stateHooks;
         }
     for (uint32_t index = 0; index < dataCount; ++index)
-        if (Queue(datas[index], kDataDetours[index], gDataOriginals[index]))
+        if (!foreign(datas[index]) && Queue(datas[index], kDataDetours[index], gDataOriginals[index]))
         {
             hooks[count++] = {datas[index], kDataDetours[index]};
             ++dataHooks;
@@ -358,9 +448,9 @@ bool ArmDirectInput() noexcept
     const bool armed = stateHooks && dataHooks;
     gDirectInputArmed.store(armed, std::memory_order_release);
     Log(L"MFG_PROXY_UI menu input gate: DirectInput %ls (GetDeviceState %u of %u bodies, GetDeviceData %u of %u; "
-        L"mouse and keyboard tables, ANSI and Unicode)",
+        L"mouse and keyboard tables, ANSI and Unicode; another overlay's hook on %u)",
         armed ? L"mouse and keyboard held while the menu holds input" : L"not held",
-        stateHooks, stateCount, dataHooks, dataCount);
+        stateHooks, stateCount, dataHooks, dataCount, others);
     return true;
 }
 

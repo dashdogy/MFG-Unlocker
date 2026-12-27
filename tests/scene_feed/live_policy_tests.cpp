@@ -3,6 +3,9 @@
 #include "scene_feed/live_policy.h"
 #include "scene_feed/engine_motion.h"
 #include "scene_feed/creation_policy.h"
+#include "scene_feed/dunia_policy.h"
+#include "scene_feed/respawn_policy.h"
+#include "scene_feed/dynamic_size.h"
 #include "scene_feed/game_clock.h"
 #include "scene_feed/fullscreen_policy.h"
 #include "scene_feed/fromsoft_policy.h"
@@ -416,6 +419,32 @@ void TestDepthPicker()
             CHECK(quiet.Update(dim, 2) == kA);
     }
 
+    // temporaldepth.1: Far Cry 5 at 2560x1440 of 3840x2160, 26 Dec: the scene's depth, another of its size with a dozen draws,
+    // and one of the size the scene had before. The graph named one of the others.
+    {
+        const DepthUse seen[] = {{kC, 25, 1280, 720}, {kA, 192, 2560, 1440}, {kB, kMinSceneDraws, 2560, 1440}};
+        for (const uint64_t named : {kB, kC})
+        {
+            DepthPicker led, sized;
+            CHECK(led.Update(seen, 3) == kA && sized.Update(seen, 3) == kA);
+            CHECK(led.Update(seen, 3, named) == named);      // what cost DLSS its depth
+            DepthUse uses[3] = {seen[0], seen[1], seen[2]};
+            uint64_t preferred = named;
+            CHECK(KeepSceneSized(uses, 3, 2560, 1440, preferred) == 2u && !preferred && uses[0].key == kA && uses[1].key == kB);
+            CHECK(sized.Update(uses, 2, preferred) == kA);
+            // Had it been led there, it is back as soon as the other counts as left.
+            for (uint32_t frame = 1; frame < kDepthVanishFrames; ++frame) CHECK(led.Update(uses, 2) == named);
+            CHECK(led.Update(uses, 2) == kA);
+        }
+        // No depth of that size draws a scene: everything stays as it was.
+        DepthUse uses[3] = {seen[0], seen[1], seen[2]};
+        uint64_t preferred = kB;
+        CHECK(KeepSceneSized(uses, 3, 1920, 1080, preferred) == 3u && preferred == kB && uses[0].key == kC && uses[2].key == kB);
+        uses[1].draws = uses[2].draws = kMinSceneDraws - 1;
+        CHECK(KeepSceneSized(uses, 3, 2560, 1440, preferred) == 3u && preferred == kB);
+        CHECK(KeepSceneSized(nullptr, 0, 2560, 1440, preferred) == 0u && preferred == kB);
+    }
+
     // A destroyed texture is forgotten: the next frame's busiest is taken without a wait.
     picker.Forget(kA);
     CHECK(picker.Main() == 0u);
@@ -587,16 +616,16 @@ void TestHypotheses()
     static_assert(kMaxHypotheses == 32);
     Hypothesis list[kMaxHypotheses];
 
-    // Float and signed formats: three units, four sign pairs; then the same twelve with the rows mirrored.
+    // Float and signed formats: four units, four sign pairs; then the same sixteen with the rows mirrored.
     for (const DXGI_FORMAT format : {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_SNORM, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R8G8_SNORM})
     {
-        CHECK(BuildHypotheses(format, list) == 24u);
-        for (uint32_t index = 0; index < 24; ++index)
+        CHECK(BuildHypotheses(format, list) == 32u);
+        for (uint32_t index = 0; index < 32; ++index)
         {
-            const uint32_t place = index % 12;
+            const uint32_t place = index % 16;
             CHECK(list[index].bias == Bias::eNone);
-            CHECK(list[index].units == (place < 4 ? Units::eUv : place < 8 ? Units::eNdc : Units::ePixels));
-            CHECK(list[index].flipped == (index >= 12));
+            CHECK(list[index].units == (place < 4 ? Units::eUv : place < 8 ? Units::eNdc : place < 12 ? Units::ePixels : Units::eHeight));
+            CHECK(list[index].flipped == (index >= 16));
             CHECK(list[index].signX == list[place].signX && list[index].signY == list[place].signY);
             for (uint32_t earlier = 0; earlier < index; ++earlier)
                 CHECK(!SameHypothesis(list[earlier], list[index]));
@@ -605,12 +634,16 @@ void TestHypotheses()
 
     // The readings that take the texture the other way up, with the same units and X sign: one for each Y sign.
     uint32_t partners[2]{99, 99};
-    CHECK(FlipPartners(list, 24, 3, partners) == 2u && partners[0] == 13u && partners[1] == 15u);    // of plain/uv/x-/y+
-    CHECK(FlipPartners(list, 24, 15, partners) == 2u && partners[0] == 1u && partners[1] == 3u);     // and back
-    CHECK(FlipPartners(list, 24, 8, partners) == 2u && partners[0] == 20u && partners[1] == 22u);    // of plain/pixels/x+/y+
-    CHECK(FlipPartners(list, 12, 3, partners) == 0u);     // a set without mirrored readings
-    CHECK(FlipPartners(list, 24, 24, partners) == 0u);
-    CHECK(FlipPartners(nullptr, 24, 3, partners) == 0u);
+    CHECK(FlipPartners(list, 32, 3, partners) == 2u && partners[0] == 17u && partners[1] == 19u);    // of plain/uv/x-/y+
+    CHECK(FlipPartners(list, 32, 19, partners) == 2u && partners[0] == 1u && partners[1] == 3u);     // and back
+    CHECK(FlipPartners(list, 32, 8, partners) == 2u && partners[0] == 24u && partners[1] == 26u);    // of plain/pixels/x+/y+
+    CHECK(FlipPartners(list, 16, 3, partners) == 0u);     // a set without mirrored readings
+    CHECK(FlipPartners(list, 32, 32, partners) == 0u);
+    CHECK(FlipPartners(nullptr, 32, 3, partners) == 0u);
+    // heightunits.1: NDC and heights stand beside each other, sign by sign; the others beside none.
+    CHECK(UnitCousin(list, 32, 5) == 13u && UnitCousin(list, 32, 13) == 5u && UnitCousin(list, 32, 23) == 31u);
+    CHECK(UnitCousin(list, 32, 1) == UINT32_MAX && UnitCousin(list, 32, 9) == UINT32_MAX && UnitCousin(list, 12, 5) == UINT32_MAX);
+    CHECK(UnitCousin(nullptr, 32, 5) == UINT32_MAX && UnitCousin(list, 32, 32) == UINT32_MAX);
     CHECK(list[0].signX == 1 && list[0].signY == 1);
     CHECK(list[1].signX == -1 && list[1].signY == -1);
     CHECK(list[2].signX == 1 && list[2].signY == -1);
@@ -631,6 +664,34 @@ void TestHypotheses()
                 CHECK(!SameHypothesis(list[earlier], list[index]));
         }
     }
+
+    // dunia.1: in a Dunia game its own encoding stands first, in uv, in the place of Unreal Engine 5's.
+    for (const DXGI_FORMAT format : {DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R8G8_UNORM})
+    {
+        CHECK(BuildHypotheses(format, list, Bias::eDunia) == 32u);
+        for (uint32_t index = 0; index < 32; ++index)
+        {
+            const uint32_t place = index % 16;
+            CHECK(list[index].bias == (place < 4 ? Bias::eDunia : place < 8 ? Bias::eUnreal : Bias::eHalf));
+            CHECK(list[index].units == (place < 4 ? Units::eUv : place < 12 ? Units::eNdc : Units::ePixels));
+            CHECK(list[index].flipped == (index >= 16));
+        }
+        uint32_t turned[kMaxHypotheses]{};
+        CHECK(MirrorMap(list, 32, turned) && turned[0] == 18u && turned[18] == 0u);
+    }
+    CHECK(BuildHypotheses(DXGI_FORMAT_R16G16_FLOAT, list, Bias::eDunia) == 32u && list[0].bias == Bias::eNone);
+
+    // respawn.1: in a game of Respawn's engine its own encoding stands first, in uv, in the place of heights.
+    CHECK(BuildHypotheses(DXGI_FORMAT_R16G16_FLOAT, list, Bias::eRespawn) == 32u);
+    for (uint32_t index = 0; index < 32; ++index)
+    {
+        const uint32_t place = index % 16;
+        CHECK(list[index].bias == (place < 4 ? Bias::eRespawn : Bias::eNone));
+        CHECK(list[index].units == (place < 8 ? Units::eUv : place < 12 ? Units::eNdc : Units::ePixels));
+        CHECK(list[index].flipped == (index >= 16));
+        CHECK(UnitCousin(list, 32, index) == UINT32_MAX);
+    }
+    CHECK(BuildHypotheses(DXGI_FORMAT_R16G16_UNORM, list, Bias::eRespawn) == 32u && list[0].bias == Bias::eUnreal);
 
     // gameprofile.1: no two readings of a set say the same of every value. With one in it twice, none is ever clearly the
     // best (Dominant): the centred reading in uv stood beside Unreal Engine 4's until V1.8.1.
@@ -669,6 +730,12 @@ void TestHypotheses()
     CHECK(Same(text, "plain/uv/x-/y+/flip"));
     DescribeHypothesis(Hypothesis{Bias::eUnreal, Units::ePixels, -1, -1, true}, text, sizeof(text));
     CHECK(Same(text, "unreal/pixels/x-/y-/flip"));
+    static constexpr const char* kNames[] = {"plain/uv/x+/y+", "half/uv/x+/y+", "unreal/uv/x+/y+", "unreal5/uv/x+/y+", "dunia/uv/x+/y+"};
+    for (uint32_t bias = 0; bias < std::size(kNames); ++bias)
+    {
+        DescribeHypothesis(Hypothesis{Bias(bias), Units::eUv, 1, 1}, text, sizeof(text));
+        CHECK(Same(text, kNames[bias]));
+    }
     DescribeHypothesis(Hypothesis{Bias::eUnreal5, Units::ePixels, -1, -1, true}, text, sizeof(text));
     CHECK(Same(text, "unreal5/pixels/x-/y-/flip"));    // the longest name: it fits the 32 characters the callers give it
     CHECK(DecodeOf(Hypothesis{Bias::eNone, Units::eUv, -1, 1, true}, 1920, 1080).flipped == 1u);
@@ -755,7 +822,50 @@ void TestDecode()
     DecodeValue(DecodeOf(Hypothesis{Bias::eUnreal, Units::eNdc, 1, 1}, 1920, 1080), stored5(1.0f / 960.0f), centre, x, y);
     CHECK(x > 40.0f && x < 48.0f);
     CHECK(DecodeOf(Hypothesis{Bias::eUnreal, Units::eNdc, 1, 1}, 1920, 1080).curve == 0u);
+
+    // Dunia, as Far Cry 5's compute shader stores it: v = the move in tenths of the screen, held within one; its fourth root
+    // up to a fifth, 0.414075 |v| + 0.585925 from there on; halved and put round 127/255.
+    const auto storedDunia = [](float v) {
+        v = (std::max)(-1.0f, (std::min)(1.0f, v));
+        const float size = std::fabs(v), packed = size <= 0.2f ? std::sqrt(std::sqrt(size)) : 0.414075f * size + 0.585925f;
+        return std::round(((v < 0.0f ? -packed : packed) * 0.5f + 127.0f / 255.0f) * 65535.0f) / 65535.0f;
+    };
+    decode = DecodeOf(Hypothesis{Bias::eDunia, Units::eUv, 1, 1}, 3840, 2160);
+    CHECK(decode.curve == 2u && decode.marker == 0u && decode.biasX == 127.0f / 255.0f);
+    CHECK(Close(decode.scaleX, 384.0, 0.001) && Close(decode.scaleY, 216.0, 0.001));
+    for (const float pixels : {0.25f, 1.0f, 3.0f, 10.0f, 60.0f, 76.0f, 80.0f, 200.0f, 380.0f})
+    {
+        DecodeValue(decode, storedDunia(pixels / 384.0f), storedDunia(-pixels / 384.0f), x, y);
+        CHECK(Close(x / pixels, 1.0, 0.005) && Close(y / (-pixels * 0.5625f), 1.0, 0.005));
+    }
+    DecodeValue(decode, 127.0f / 255.0f, 127.0f / 255.0f, x, y);
+    CHECK(x == 0.0f && y == 0.0f);
+    // The two parts of the curve meet.
+    CHECK(Close(DuniaMove(kDuniaSmall), DuniaMove(kDuniaSmall + 1e-5f), 0.0005) && DuniaMove(-0.2f) == -DuniaMove(0.2f));
     CHECK(DecodeOf(Hypothesis{Bias::eNone, Units::eUv, 1, 1}, 1920, 1080).curve == 0u);
+
+    // respawn.1: 1024 the whole of the scene's part, from the frame before without its camera offset to where this frame drew the
+    // point with its own. Titanfall 2 at 2560x1440 of 3840x2160: an offset of 0.3 to the right and 0.2 down as stored draws the
+    // point that much to the left and above.
+    {
+        const Hypothesis reading{Bias::eRespawn, Units::eUv, -1, -1};
+        const float offsetX = 0.3f / 2560.0f, offsetY = 0.2f / 1440.0f;
+        const auto stored = [](float now, float before, float offset, float size) { return 1024.0f * ((now - before) / size - offset); };
+        decode = DecodeOf(reading, 2560, 1440, offsetX, offsetY);
+        CHECK(decode.curve == 0u && decode.marker == 0u && Close(decode.scaleX, -2.5, 1e-5) && Close(decode.scaleY, -1.40625, 1e-5));
+        DecodeValue(decode, stored(500.0f, 500.0f, offsetX, 2560.0f), stored(700.0f, 700.0f, offsetY, 1440.0f), x, y);
+        CHECK(Close(x, 0.0, 1e-3) && Close(y, 0.0, 1e-3));      // nothing moved
+        DecodeValue(decode, stored(110.5f, 100.0f, offsetX, 2560.0f), stored(47.0f, 50.0f, offsetY, 1440.0f), x, y);
+        CHECK(Close(x, -10.5, 1e-3) && Close(y, 3.0, 1e-3));    // to where it was
+        decode = DecodeOf(reading, 2560, 1440);
+        DecodeValue(decode, stored(500.0f, 500.0f, offsetX, 2560.0f), 0.0f, x, y);
+        CHECK(Close(x, 0.3, 1e-3));                             // unknown, it stays in
+        CHECK(DecodeOf(reading, 2560, 1440, std::numeric_limits<float>::quiet_NaN(), 0.0f).biasX == 0.0f);
+        CHECK(DecodeOf(Hypothesis{Bias::eNone, Units::eUv, 1, 1}, 1920, 1080, offsetX, offsetY).biasX == 0.0f);
+        char named[32]{};
+        DescribeHypothesis(reading, named, sizeof(named));
+        CHECK(Same(named, "respawn/uv/x-/y-"));
+    }
 }
 
 // A pair over `samples` points: "nothing moved" costs `stillMean` luma steps a point, hypothesis `right` costs
@@ -768,6 +878,76 @@ AuditPair Pair(uint32_t samples, double stillMean, uint32_t right, double rightR
     for (uint32_t index = 0; index < kMaxHypotheses; ++index)
         pair.warped[index] = static_cast<uint64_t>(static_cast<double>(pair.still) * (index == right ? rightRatio : wrongRatio));
     return pair;
+}
+
+// movers.1: a pair of a texture `empty` of which holds nothing, with `movers` points where reading `reading` has a vector: a point
+// costs `still` luma steps if nothing moved, `read` by that reading and `camera` by the camera's motion. Every reading costs
+// what "nothing moved" does over the whole of it.
+AuditPair MoverPair(double empty, uint32_t reading, uint32_t movers, double still, double read, double camera)
+{
+    AuditPair pair = Pair(2 * movers, still, reading, 1.0, 1.0);
+    pair.noData = static_cast<uint32_t>(double(pair.samples) * empty / (1.0 - empty));
+    pair.moverReading = reading;
+    pair.movers = movers;
+    pair.moverStill = static_cast<uint64_t>(still * movers);
+    pair.moverRead = static_cast<uint64_t>(read * movers);
+    pair.moverCamera = static_cast<uint64_t>(camera * movers);
+    return pair;
+}
+
+void TestAuditMovers()
+{
+    // The figure the camera follows: it hardly moves on the screen, and the camera's motion throws it about.
+    const AuditPair figure = MoverPair(0.95, 5, 1500, 6.0, 5.8, 14.0);
+    const auto feed = [](Audit& audit, const AuditPair& pair, uint32_t times) {
+        for (uint32_t i = 0; i < times; ++i) audit.Add(pair, false);
+        return audit.State();
+    };
+    Audit audit;
+    audit.Start(32);
+    CHECK(audit.Measured() == UINT32_MAX);
+    CHECK(feed(audit, figure, 4 * kMaxMoverPairs) == AuditState::eLearning || audit.State() == AuditState::eRejected);   // nothing expected of it
+    audit.Start(32);
+    audit.Hint(5);
+    CHECK(audit.Measured() == 5u);
+    CHECK(feed(audit, figure, kMinMoverPairs - 1) == AuditState::eLearning);
+    CHECK(audit.Add(figure, false) == AuditState::eProven && audit.Best() == 5u && audit.ByMovers() && audit.FlipKnown());
+    CHECK(audit.Measured() == 5u && audit.MoverRatio() > 0.40 && audit.MoverRatio() < 0.43);
+    // Watched against the camera's motion: "nothing moved" costs as little as the reading and says nothing against it, nor does
+    // a figure that stands in the world, or a camera at rest.
+    CHECK(feed(audit, figure, 20 * kWatchWindowPairs) == AuditState::eProven && audit.Losses() == 0u && audit.WatchRatio() < 0.5);
+    CHECK(feed(audit, MoverPair(0.95, 5, 1500, 9.0, 4.0, 3.9), 20 * kWatchWindowPairs) == AuditState::eProven && audit.ByMovers());
+    const uint32_t windows = audit.Windows();
+    CHECK(feed(audit, MoverPair(0.95, 5, 1500, 1.0, 1.0, 1.0), 20 * kWatchWindowPairs) == AuditState::eProven && audit.Windows() == windows);
+    // Vectors that throw the figure about more than the camera does: dropped, and held for the next time.
+    CHECK(feed(audit, MoverPair(0.95, 5, 1500, 4.0, 9.0, 6.0), 2 * kWatchWindowPairs) == AuditState::eLearning);
+    CHECK(audit.Losses() == 1u && !audit.ByMovers() && audit.Held() && audit.Measured() == 5u);
+    CHECK(feed(audit, figure, kMinMoverPairs) == AuditState::eProven && audit.ByMovers());
+
+    // The texture comes to hold the scene: the picture tells the reading as after any proof, its way up included.
+    CHECK(audit.Add(MoverPair(0.6, 5, 1500, 6.0, 5.8, 14.0), false) == AuditState::eProven && audit.ByMovers());   // neither yet
+    CHECK(audit.Add(Pair(4000, 10.0, 5, 0.5)) == AuditState::eProven && !audit.ByMovers());
+    CHECK(feed(audit, Pair(4000, 10.0, 5, 1.2, 1.0), 3 * kWatchWindowPairs) == AuditState::eLearning);
+
+    // Not proven: the reading does no better than the camera; it throws the figure about where nothing moved; too few
+    // points; a camera that told nothing; another reading measured; a texture that is not empty enough.
+    for (const AuditPair& pair : {MoverPair(0.95, 5, 1500, 14.0, 13.0, 14.0), MoverPair(0.95, 5, 1500, 5.0, 8.0, 14.0),
+             MoverPair(0.95, 5, kMinMovers - 1, 6.0, 5.8, 14.0), MoverPair(0.95, 5, 1500, 1.4, 0.2, 1.4), MoverPair(0.95, 6, 1500, 6.0, 5.8, 14.0),
+             MoverPair(0.65, 5, 1500, 6.0, 5.8, 14.0)}) {
+        audit.Start(32);
+        audit.Hint(5);
+        CHECK(feed(audit, pair, 2 * kMaxMoverPairs) != AuditState::eProven);
+    }
+    // Pairs that say otherwise are forgotten after kMaxMoverPairs, not held against the ones that come later.
+    audit.Start(32);
+    audit.Hint(5);
+    feed(audit, MoverPair(0.95, 5, 1500, 14.0, 14.0, 14.0), kMaxMoverPairs);
+    CHECK(audit.State() == AuditState::eLearning && feed(audit, figure, kMinMoverPairs) == AuditState::eProven);
+
+    // Another size of the same texture: watched the same way from its first pair on.
+    Audit carried;
+    carried.Carry(32, nullptr, 5, true, true);
+    CHECK(carried.ByMovers() && feed(carried, figure, 20 * kWatchWindowPairs) == AuditState::eProven && carried.Losses() == 0u);
 }
 
 // gameprofile.1: a reading expected beforehand (Audit::Hint).
@@ -885,6 +1065,21 @@ void TestDirectEffect()
     reads[2].vectors = false;
     CHECK(JudgeDirectEffect(reads, 6, writes, 2, 1, 3840, 2160).effect == GameEffect::eNone);
 
+    // skyrim.1: Skyrim's pass, as its log of 26 Dec 2026 has it, reads one picture of the frame and writes the back buffer
+    // first. The rule for other passes calls it an anti-aliasing too, and has no place for its second target.
+    read(0, 19, 3840, 2160, DXGI_FORMAT_R8G8B8A8_UNORM, true, true, 25);
+    read(1, 20, 3840, 2160, DXGI_FORMAT_R8G8B8A8_UNORM, false, true, 0);
+    reads[2].vectors = true;
+    read(4, 10, 3840, 2160, DXGI_FORMAT_R8G8_UNORM, true, true, 16);
+    read(5, 21, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, false, false, 0);
+    writes[0] = EffectWrite{99, 3840, 2160, DXGI_FORMAT_R8G8B8A8_UNORM};
+    writes[1] = EffectWrite{22, 3840, 2160, DXGI_FORMAT_R8G8B8A8_UNORM};
+    const GameEffect plain = JudgeEffect(reads, 6, writes, 2, 3840, 2160).effect;
+    CHECK(plain == GameEffect::eTemporalAa && AsksDirect(plain, 2) && AsksDirect(GameEffect::eNone, 2));
+    CHECK(!AsksDirect(plain, 1) && !AsksDirect(GameEffect::eMotionBlur, 2) && !AsksDirect(GameEffect::eNone, 3));
+    verdict = JudgeDirectEffect(reads, 6, writes, 2, 0, 3840, 2160);
+    CHECK(verdict.effect == GameEffect::eTemporalAa && verdict.picture == 0 && verdict.pictures == 1 && verdict.histories == 1);
+
     // Smaller only after the pass was filled in for a while, and never on a frame it was not.
     ScaleWhileTaken scale;
     const auto run = [&](uint32_t frames, bool taken, bool upscaled) {
@@ -921,7 +1116,7 @@ void TestGameClock()
     CHECK(pace.Due(1350, 100) == 1350 && pace.Due(1360, 100) == 1450 && pace.Due(1600, 100) == 1600 && pace.Due(1750, 100) == 1750);
     // Let go, and held again: from where it stands. A clock that ran backwards does not hold it for longer than a step.
     CHECK(pace.Due(1755, 0) == 1755 && pace.Due(1760, 100) == 1760 && pace.Due(500, 100) == 500 && pace.Due(510, 100) == 600);
-    CHECK(Settings{}.gameSpeed && scene_feed::creation_policy::kPhysicsFps == 60u);
+    CHECK(Settings{}.gameSpeed && scene_feed::creation_policy::kPhysicsFps == 60u && Settings{}.realPixels);
 }
 
 // gameprofile.4: Creation Engine's resolution override and camera offset, by their shape (creation_policy.h).
@@ -954,6 +1149,55 @@ void TestCreationPolicy()
     CHECK(FindRatioCode(code.data(), code.size(), found) == 0u);
     CHECK(FindRatioCode(nullptr, 0, found) == 0u && FindRatioCode(code.data(), 10, found) == 0u);
     CHECK(RatiosPlausible(1.0f, 1.0f, 0.0f) && !RatiosPlausible(1.0f, 1.0f, 0.5f) && !RatiosPlausible(0.0f, 1.0f, 0.0f));
+
+    // skyrim.2: how a frame starts in Skyrim Special Edition 1.7.104 (0x14101E130), its call and its state's address before that.
+    std::vector<uint8_t> state(0x600, 0xCC);
+    const std::initializer_list<int> kFrameStart = {0x83, 0xB9, 0x28, 0x01, 0, 0, 0, 0x48, 0x8B, 0xD1, 0x0F, 0x85, 0x7F, 0x01, 0, 0,
+        0x80, 0xB9, 0x2E, 0x01, 0, 0, 0, 0xF3, 0x0F, 0x10, 0x99, 0x14, 0x01, 0, 0, 0xF3, 0x0F, 0x10, 0x81, 0x18, 0x01, 0, 0,
+        0xF3, 0x0F, 0x11, 0x99, 0x1C, 0x01, 0, 0, 0xF3, 0x0F, 0x11, 0x81, 0x20, 0x01, 0, 0, 0x0F, 0x85, 0x52, 0x01, 0, 0};
+    const auto putStart = [&](std::vector<uint8_t>& into, size_t at) { for (const int byte : kFrameStart) into[at++] = uint8_t(byte); };
+    putStart(state, 0x400);
+    FrameStartCode start;
+    CHECK(FindFrameStart(state.data(), state.size(), start) == 1u);
+    CHECK(start.at == 0x400u && start.lock == 0x128u && start.held == 0x12Eu && start.width == 0x114u);
+    const uint8_t caller[] = {0x48, 0x8D, 0x0D, 0x00, 0x00, 0x02, 0x00, 0xE8, 0, 0, 0, 0};
+    std::copy(std::begin(caller), std::end(caller), state.begin() + 0x100);
+    const int32_t jump = 0x400 - (0x107 + 5);
+    std::memcpy(&state[0x108], &jump, sizeof(jump));
+    CHECK(FindCalls(state.data(), state.size(), start.at, call) == 1u && call == 0x107u);
+    CHECK(ObjectOfCall(state.data(), call, object) && object == 0x100 + 7 + 0x20000);
+    // Neither engine's code is the other's; twice is no answer; and the frame before's ratios stand right behind.
+    CHECK(FindFrameStart(twice.data(), twice.size(), start) == 0u && FindRatioCode(state.data(), state.size(), found) == 0u);
+    std::vector<uint8_t> again(state);
+    putStart(again, 0x500);
+    CHECK(FindFrameStart(again.data(), again.size(), start) == 2u);
+    for (const size_t wrong : {size_t(2), size_t(18), size_t(35), size_t(43), size_t(51)}) {
+        again = state;
+        again[0x400 + wrong] = 0x08;
+        CHECK(FindFrameStart(again.data(), again.size(), start) == 0u);
+    }
+    CHECK(FindFrameStart(nullptr, 0, start) == 0u && FindFrameStart(state.data(), 56, start) == 0u);
+
+    // skyrim.3: where Skyrim asks whether its depth of field comes after the anti-aliasing (0x1414EDC80), and names its manager.
+    std::vector<uint8_t> order(0x800, 0xCC);
+    const uint8_t asks[] = {0x44, 0x38, 0xA3, 0x10, 0x02, 0x00, 0x00, 0x74, 0x0D, 0x8D, 0x47, 0xFD, 0x83, 0xF8, 0x04, 0x77, 0x05, 0x40,
+        0xB6, 0x01, 0xEB, 0x03, 0x40, 0x32, 0xF6}, names[] = {0x48, 0x8B, 0x0D, 0x18, 0x61, 0xEE, 0x01, 0x41, 0xB1, 0x01, 0x44, 0x8B};
+    std::copy(std::begin(asks), std::end(asks), order.begin() + 0x80);
+    std::copy(std::begin(names), std::end(names), order.begin() + 0x381);
+    BlurOrderCode blur;
+    CHECK(FindBlurOrder(order.data(), order.size(), blur) == 1u && blur.at == 0x80u && blur.flag == 0x210u);
+    CHECK(blur.manager == 0x381 + 7 + 0x01EE6118);
+    // Named twice, not at all or too far away it is no answer; nor is the code itself twice.
+    std::vector<uint8_t> other(order);
+    std::copy(std::begin(names), std::end(names), other.begin() + 0x300);
+    CHECK(FindBlurOrder(other.data(), other.size(), blur) == 0u);
+    other = order;
+    other[0x388] = 0x45;
+    CHECK(FindBlurOrder(other.data(), other.size(), blur) == 0u && FindBlurOrder(order.data(), 0x385, blur) == 0u);
+    other = order;
+    std::copy(std::begin(asks), std::end(asks), other.begin() + 0x180);
+    CHECK(FindBlurOrder(other.data(), other.size(), blur) == 2u);
+    CHECK(FindBlurOrder(nullptr, 0, blur) == 0u && FindBlurOrder(state.data(), state.size(), blur) == 0u);
 
     // Its sizes: as drawn and as shown (22 Dec 2026), and the modes' on a few screens.
     CHECK(WholePart(1279.0f) == 1280.0f && WholePart(719.0f) == 720.0f && WholePart(2223.0f) == 2224.0f && WholePart(1255.0f) == 1256.0f);
@@ -1009,6 +1253,394 @@ void TestCreationPolicy()
         done = hunt.Look(data.data(), data.size(), 3840, 2160, place);
     }
     CHECK(done && place == 1201u);
+
+    // skyrim.1: Skyrim's code (1.7.104, 0x14101E360) writes the pair and, two floats on, a copy of it, which it leaves as it is
+    // while the anti-aliasing is off. The pair is it, also where the copy was seen in more frames.
+    const auto both = [&](uint32_t index, bool off) {
+        OffsetAt(index, 3840, 2160, data[1203], data[1204]);
+        data[1201] = off ? 0.0f : data[1203];
+        data[1202] = off ? 0.0f : data[1204];
+    };
+    for (const bool menu : {false, true}) {
+        hunt.Restart();
+        done = false;
+        for (looks = 0; looks < 20 && !done; ++looks) {
+            both(1 + looks % 8, false);
+            if (menu && looks == 2) data[1201] = data[1202] = 0.0f;
+            done = hunt.Look(data.data(), data.size(), 3840, 2160, place);
+        }
+        CHECK(done && place == 1201u && looks <= 8u);
+    }
+    // Another one that runs with it further away is no copy: nothing is taken.
+    hunt.Restart();
+    done = false;
+    for (looks = 0; looks < 20 && !done; ++looks) {
+        both(1 + looks % 8, false);
+        data[2001] = data[1201];
+        data[2002] = data[1202];
+        done = hunt.Look(data.data(), data.size(), 3840, 2160, place);
+    }
+    CHECK(!done);
+}
+
+// dunia.1: Dunia's resolution scale, by the shape of the code that sets it (dunia_policy.h). The bytes are Far Cry 5's, the
+// places they point at the test's own.
+void TestDuniaPolicy()
+{
+    using namespace scene_feed::dunia_policy;
+    constexpr uint32_t kRva = 0x1000, kSettings = 0x9000;
+    std::vector<uint8_t> code(0x800, 0xCC);
+    const auto put = [&](size_t at, std::initializer_list<int> bytes) { for (const int byte : bytes) code[at++] = uint8_t(byte); };
+    // The four bytes at `at`, pointing at `target` from the end of them.
+    const auto point = [&](size_t at, uint32_t target) {
+        const int32_t value = int32_t(target) - int32_t(kRva + at + 4);
+        std::memcpy(&code[at], &value, sizeof(value));
+    };
+    const Span span{code.data(), code.size(), kRva};
+    const std::initializer_list<int> kSetterCode = {0x31, 0xD2, 0xF3, 0x0F, 0x11, 0x89, 0x30, 0x01, 0, 0, 0x0F, 0x28, 0xC1, 0xF3, 0x0F, 0x11, 0x89, 0xF4,
+        0x0D, 0, 0, 0xF3, 0x0F, 0x5C, 0x05, 1, 2, 3, 4, 0xB8, 0x02, 0, 0, 0, 0xF3, 0x0F, 0x11, 0x89, 0xF8, 0x0D, 0, 0, 0x0F, 0x54, 0x05, 1, 2, 3, 4,
+        0x0F, 0x2F, 0x05, 1, 2, 3, 4, 0x0F, 0x46, 0xC2, 0x89, 0x81, 0xE8, 0x0D, 0, 0, 0xC3};
+    CHECK(kSetterCode.size() == kSetterSize);
+    put(0x100, kSetterCode);
+    Setter setter;
+    CHECK(ReadSetter(&code[0x100], kSetterSize, setter));
+    CHECK(setter.saved == 0x130u && setter.width == 0xDF4u && setter.height == 0xDF8u && setter.mode == 0xDE8u);
+    CHECK(!ReadSetter(&code[0x100], kSetterSize - 1, setter) && !ReadSetter(&code[0x101], kSetterSize, setter) && !ReadSetter(nullptr, 100, setter));
+    code[0x100 + 38] = 0xFC;   // a height that does not stand beside the width
+    CHECK(!ReadSetter(&code[0x100], kSetterSize, setter));
+
+    Apply apply;
+    CHECK(FindApply(span, apply) == 0u);
+    const auto putApply = [&](size_t at, uint32_t second) {
+        put(at, {0x48, 0x83, 0xEC, 0x28, 0xF3, 0x0F, 0x5F, 0x05, 0, 0, 0, 0, 0x48, 0x8B, 0x0D, 0, 0, 0, 0, 0xF3, 0x0F, 0x5D, 0x05, 0, 0, 0, 0,
+            0x0F, 0x28, 0xC8, 0xE8, 0, 0, 0, 0, 0x48, 0x8B, 0x0D, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xE9, 0, 0, 0, 0});
+        point(at + 8, 0x8000);
+        point(at + 15, kSettings);
+        point(at + 23, 0x8004);
+        point(at + 31, kRva + 0x100);
+        point(at + 38, second);
+        point(at + 47, kRva + 0x400);
+    };
+    putApply(0x200, kSettings);
+    CHECK(FindApply(span, apply) == 1u);
+    CHECK(apply.settings == kSettings && apply.setter == kRva + 0x100 && apply.least == 0x8000u && apply.most == 0x8004u
+        && apply.update == kRva + 0x400);
+    putApply(0x300, kSettings + 8);   // another object for the update: not it
+    CHECK(FindApply(span, apply) == 1u);
+    putApply(0x300, kSettings);
+    CHECK(FindApply(span, apply) == 2u);
+
+    // The object's own update: six signals raised one after the other, by one function.
+    const std::initializer_list<int> kUpdateCode = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xF3, 0x48, 0x0F, 0x2C, 0x91, 0x2C, 0x01, 0, 0, 0x48, 0x8B, 0xD9,
+        0x0F, 0x57, 0xC0, 0x8B, 0xD2, 0xF3, 0x48, 0x0F, 0x2A, 0xC2, 0xF3, 0x0F, 0x11, 0x81, 0x2C, 0x01, 0, 0, 0xF3, 0x0F, 0x59, 0x05, 1, 2, 3, 4,
+        0xF3, 0x0F, 0x11, 0x81, 0x28, 0x01, 0, 0, 0x48, 0x81, 0xC1, 0x38, 0x0F, 0, 0, 0xE8, 0, 0, 0, 0, 0x48, 0x8D, 0x8B, 0xF0, 0x0E, 0, 0, 0xE8, 0, 0, 0, 0,
+        0x48, 0x8D, 0x8B, 0x08, 0x0F, 0, 0, 0xE8, 0, 0, 0, 0, 0x48, 0x8D, 0x8B, 0x20, 0x0F, 0, 0, 0xE8, 0, 0, 0, 0,
+        0x48, 0x8D, 0x8B, 0xD8, 0x0E, 0, 0, 0xE8, 0, 0, 0, 0, 0x48, 0x8D, 0x8B, 0x68, 0x0F, 0, 0, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xE9, 0, 0, 0, 0};
+    CHECK(kUpdateCode.size() == kUpdateSize);
+    put(0x400, kUpdateCode);
+    for (const size_t call : {60, 72, 84, 96, 108, 125}) point(0x400 + call, kRva + 0x700);
+    const Span own{&code[0x400], kUpdateSize, kRva + 0x400};
+    Update update;
+    CHECK(ReadUpdate(own, update) && update.raise == kRva + 0x700 && update.signals[0] == 0xF38u && update.signals[4] == 0xED8u
+        && update.signals[5] == 0xF68u);
+    CHECK(!ReadUpdate({&code[0x400], kUpdateSize - 1, kRva + 0x400}, update) && !ReadUpdate({nullptr, kUpdateSize, kRva}, update)
+        && !ReadUpdate({&code[0x401], kUpdateSize, kRva + 0x401}, update));
+    point(0x400 + 84, kRva + 0x710);        // one raised by something else
+    CHECK(!ReadUpdate(own, update));
+    point(0x400 + 84, kRva + 0x700);
+    code[0x400 + 67] = 0x38;                // the same signal twice
+    code[0x400 + 68] = 0x0F;
+    CHECK(!ReadUpdate(own, update));
+
+    // The camera's offsets in turns: two of them, or four; a frame it was not read in has its turn's.
+    for (const uint32_t period : {2u, 4u}) {
+        OffsetTurns turns;
+        const auto offset = [&](uint64_t frame) { return frame % period == 0 ? 0.25f : frame % period == 1 ? -0.25f : frame % period == 2 ? 0.125f : -0.125f; };
+        float x = 0.0f, y = 0.0f;
+        for (uint64_t frame = 100; frame < 108; ++frame) {
+            CHECK(!turns.Recall(frame, x, y));      // one of its turn at most so far
+            turns.Note(frame, offset(frame), -offset(frame));
+        }
+        for (uint64_t frame = 108; frame < 124; ++frame) CHECK(turns.Recall(frame, x, y) && x == offset(frame) && y == -offset(frame));
+        CHECK(turns.At(107) && !turns.At(108) && !turns.At(0) && !turns.Recall(200, x, y));   // too long ago
+        turns.Note(108, offset(109), 0.0f);          // the turns have moved: they say nothing until the old ones are gone
+        CHECK(!turns.Recall(112, x, y));
+        turns.Note(108, offset(109), 0.0f, true);    // unless the pass itself said so
+        CHECK(turns.Recall(112, x, y) && x == offset(109) && y == 0.0f && turns.Of(108, x, y) && x == offset(109));
+        OffsetTurns late;                            // its constants alone, three frames late: one of the turn is enough
+        for (uint64_t frame = 200; frame < 240; ++frame) {
+            CHECK(late.Recall(frame, x, y) == (frame >= 204) && (frame < 204 || x == offset(frame)));
+            CHECK(late.Of(frame, x, y) == (frame >= 204));
+            if (frame >= 202) late.Note(frame - 2, offset(frame - 2), 0.0f, true);
+        }
+    }
+    // The place of the sample in the temporal pass's constants.
+    {
+        float constants[23]{}, x = 9.0f;
+        const auto told = [&](float across, float down, float place) {
+            constants[20] = across;
+            constants[21] = down;
+            constants[22] = place;
+            return SampleOffset(constants, x);
+        };
+        CHECK(told(0.75f, 0.25f, 1.0f) && x == 0.25f && told(0.25f, 0.75f, 0.0f) && x == -0.25f);
+        x = 9.0f;
+        CHECK(!told(0.0f, 0.0f, 0.0f) && !told(0.5f, 0.5f, 0.0f) && !told(0.75f, 0.25f, 0.0f) && !told(0.25f, 0.75f, 1.0f)
+            && !told(0.75f, 0.75f, 1.0f) && !told(std::nanf(""), 0.75f, 0.0f) && x == 9.0f);
+    }
+
+    // The picture's own movement (vertical.1): a square of detail moved by the offset's step, and what it says of up and down.
+    {
+        float now[kShiftSquare * kShiftSquare], before[kShiftSquare * kShiftSquare];
+        const auto draw = [](float* to, double movedX, double movedY, double left, double top) {
+            for (uint32_t row = 0; row < kShiftSquare; ++row)
+                for (uint32_t column = 0; column < kShiftSquare; ++column) {
+                    const double x = left + column - movedX, y = top + row - movedY;
+                    to[row * kShiftSquare + column] = float(std::floor(128.5 + 40.0 * std::sin(0.7 * x + 0.3 * y) + 35.0 * std::sin(0.25 * x - 0.8 * y)));
+                }
+        };
+        // `moveX`, `moveY`: what the camera adds from one frame to the next.
+        const auto watch = [&](int factor, double moveX, double moveY, uint32_t squares) {
+            VerticalOffset offset;
+            for (uint32_t index = 0; index < squares && !offset.Known(); ++index) {
+                const double side = index & 1 ? 0.25 : -0.25;
+                draw(now, -side + moveX, -factor * side + moveY, 37.0 * index, 53.0 * index);
+                draw(before, side, factor * side, 37.0 * index, 53.0 * index);
+                offset.Add(MeasureShift(now, before), float(2.0 * side));
+            }
+            return offset;
+        };
+        for (int factor = -1; factor <= 1; ++factor) {
+            const VerticalOffset told = watch(factor, 0.0, 0.0, 2 * VerticalOffset::kBatch);
+            CHECK(told.Known() && told.Factor() == factor && told.Batches() == 2u && Close(told.Of(0.25f), 0.25 * factor, 1e-6));
+            CHECK(!watch(factor, 0.0, 0.0, 2 * VerticalOffset::kBatch - 1).Known());
+        }
+        const VerticalOffset sinks = watch(0, 0.0, 0.25, 4 * VerticalOffset::kBatch), turns = watch(-1, 0.3, 0.0, 4 * VerticalOffset::kBatch);
+        CHECK(!sinks.Known() && sinks.Batches() == 4u && sinks.Of(0.25f) == 0.0f && !turns.Known() && turns.Batches() == 0u);
+        draw(now, -0.25, 0.25, 0.0, 0.0);
+        draw(before, 0.25, -0.25, 0.0, 0.0);
+        const Shift shift = MeasureShift(now, before);
+        CHECK(shift.found && Close(shift.x, -0.5, 0.05) && Close(shift.y, 0.5, 0.05));
+        // All from one side: a drift would look the same.
+        VerticalOffset oneSided;
+        for (uint32_t index = 0; index < 4 * VerticalOffset::kBatch; ++index) oneSided.Add(shift, 0.5f);
+        CHECK(!oneSided.Known() && oneSided.Batches() == 4u);
+        // Nothing to see, and lines along one direction, which slide along themselves unseen.
+        std::fill(std::begin(now), std::end(now), 90.0f);
+        CHECK(!MeasureShift(now, now).found && !MeasureShift(nullptr, now).found);
+        for (uint32_t at = 0; at < std::size(now); ++at)
+            now[at] = float(std::floor(128.5 + 60.0 * std::sin(0.5 * double(at % kShiftSquare) + 0.5 * double(at / kShiftSquare))));
+        CHECK(!MeasureShift(now, now).found);
+    }
+
+    // The main thread is asked once at a time, again when it is late, and no more once the engine's side refused three times.
+    AskGate gate;
+    CHECK(!gate.Due(false, 1000) && gate.Due(true, 1000) && !gate.Due(true, 1100) && !gate.Due(true, 1000 + AskGate::kWaitMs - 1));
+    gate.Done(true);
+    CHECK(!gate.Due(true, 1000 + AskGate::kApartMs - 1) && !gate.Due(false, 9000) && gate.Due(true, 9000));
+    for (uint32_t turn = 1; turn <= 10; ++turn) CHECK(gate.Due(true, 9000 + turn * AskGate::kWaitMs) && gate.late == turn && !gate.Over());
+    for (uint32_t miss = 1; miss <= AskGate::kMisses; ++miss) {
+        gate.Done(false);
+        CHECK(gate.Over() == (miss == AskGate::kMisses));
+        CHECK(gate.Due(true, 100000 + miss * 1000) == (miss < AskGate::kMisses));
+    }
+
+    CHECK(Plausible(1.0f, 1.0f, 1.0f, 0) && Plausible(0.7f, 0.7f, 0.7f, 2) && Plausible(1.0f, 0.5f, 0.5f, 2));
+    CHECK(!Plausible(1.0f, 1.0f, 1.0f, 2) && !Plausible(1.0f, 0.5f, 0.6f, 2) && !Plausible(1.0f, 0.5f, 0.5f, 1) && !Plausible(0.0f, 1.0f, 1.0f, 0)
+        && !Plausible(1.0f, 40.0f, 40.0f, 2));
+    CHECK(ModeOf(1.0f) == 0u && ModeOf(2.0f / 3.0f) == 2u);
+
+    ScaleLatch latch;
+    for (uint32_t frame = 1; frame < ScaleLatch::kTaken; ++frame) CHECK(!latch.Update(true, true, true));
+    CHECK(latch.Update(true, true, true));
+    for (uint32_t frame = 0; frame < 2000; ++frame) CHECK(latch.Update(true, false, false));   // a menu, a loading screen
+    for (uint32_t frame = 0; frame < ScaleLatch::kIdle; ++frame) CHECK(latch.Update(true, true, false));   // the new size settles
+    CHECK(latch.Update(true, true, true) && latch.idle == 0u);
+    for (uint32_t frame = 0; frame < ScaleLatch::kIdle; ++frame) latch.Update(true, true, false);
+    CHECK(latch.on && !latch.Update(true, true, false));    // the scene is there and DLSS does not take the pass
+    uint32_t waited = 0;
+    while (!latch.Update(true, true, true) && waited < 2000) ++waited;
+    CHECK(waited + 2 >= ScaleLatch::kRest && waited < ScaleLatch::kRest + 2);
+    CHECK(!latch.Update(false, true, true) && !latch.on && latch.run == 0u);
+}
+
+// tsaamask.1: Titanfall 2's anti-aliasing as its log of 26 Dec 2026 lists it: the picture and its history, a mask of 8 bits and its
+// history, the vectors and the depth in; a picture and a mask out.
+void TestMaskBesidePicture()
+{
+    EffectRead reads[6]{};
+    const auto read = [&](uint32_t at, uintptr_t id, DXGI_FORMAT format, bool drawn, bool drawnBefore) {
+        reads[at] = EffectRead{};
+        reads[at].id = id;
+        reads[at].width = 3840;
+        reads[at].height = 2160;
+        reads[at].format = format;
+        reads[at].drawn = drawn;
+        reads[at].drawnBefore = drawnBefore;
+    };
+    const auto asLogged = [&] {
+        read(0, 10, DXGI_FORMAT_R16G16B16A16_TYPELESS, true, true);
+        read(1, 11, DXGI_FORMAT_R16G16B16A16_TYPELESS, false, true);
+        read(2, 20, DXGI_FORMAT_R8_TYPELESS, true, true);
+        read(3, 21, DXGI_FORMAT_R8_TYPELESS, false, true);
+        read(4, 30, DXGI_FORMAT_R16G16_TYPELESS, true, true);
+        reads[4].vectors = true;
+        read(5, 40, DXGI_FORMAT_R24G8_TYPELESS, false, false);
+    };
+    asLogged();
+    EffectWrite writes[2]{{12, 3840, 2160, DXGI_FORMAT_R16G16B16A16_TYPELESS}, {22, 3840, 2160, DXGI_FORMAT_R8_TYPELESS}};
+    CHECK(JudgeEffect(reads, 6, writes, 2, 3840, 2160).effect == GameEffect::eNone);      // what it was taken for until then
+    EffectVerdict verdict = JudgePixelEffect(reads, 6, writes, 2, 3840, 2160, true);
+    CHECK(verdict.effect == GameEffect::eTemporalAa && verdict.masks == 1u && verdict.picture == 0 && verdict.histories == 1u);
+    CHECK(KeepsMask(reads, 6, writes[1]) && !KeepsMask(reads, 6, writes[0]));
+    // Only where the pass is tied to the image shown; and only a mask with both of its own beside it, just as large, in one place.
+    CHECK(JudgePixelEffect(reads, 6, writes, 2, 3840, 2160, false).effect == GameEffect::eNone);
+    reads[3].drawnBefore = false;
+    CHECK(JudgePixelEffect(reads, 6, writes, 2, 3840, 2160, true).effect == GameEffect::eNone);
+    asLogged();
+    reads[2].drawn = false;
+    CHECK(JudgePixelEffect(reads, 6, writes, 2, 3840, 2160, true).effect == GameEffect::eNone);
+    asLogged();
+    reads[3].width = 1920;
+    CHECK(JudgePixelEffect(reads, 6, writes, 2, 3840, 2160, true).effect == GameEffect::eNone);
+    asLogged();
+    writes[1].id = 20;      // written over what it reads
+    CHECK(!KeepsMask(reads, 6, writes[1]));
+    writes[1].id = 22;
+    std::swap(writes[0], writes[1]);
+    CHECK(JudgePixelEffect(reads, 6, writes, 2, 3840, 2160, true).effect == GameEffect::eNone);
+    std::swap(writes[0], writes[1]);
+    // Without the vectors it is no anti-aliasing, mask or not.
+    reads[4].vectors = false;
+    CHECK(JudgePixelEffect(reads, 6, writes, 2, 3840, 2160, true).effect == GameEffect::eNone);
+    // A pass with one target is judged as before.
+    asLogged();
+    verdict = JudgePixelEffect(reads, 6, writes, 1, 3840, 2160, true);
+    CHECK(verdict.effect == GameEffect::eTemporalAa && verdict.masks == 0u);
+    CHECK(TypedColour(DXGI_FORMAT_R16G16B16A16_TYPELESS) == DXGI_FORMAT_R16G16B16A16_FLOAT
+        && TypedColour(DXGI_FORMAT_R8G8B8A8_TYPELESS) == DXGI_FORMAT_R8G8B8A8_UNORM && TypedColour(DXGI_FORMAT_R8_TYPELESS) == DXGI_FORMAT_R8_TYPELESS);
+}
+
+// respawn.1: the scale of Respawn's Source engine and the constants of its anti-aliasing pass, by their shape.
+void TestRespawnPolicy()
+{
+    using namespace scene_feed::respawn_policy;
+    // The code that makes a variable: its name and the object, a few bytes apart (Titanfall 2's materialsystem_dx11.dll).
+    constexpr uint32_t kRva = 0x1000, kText = 0x5000, kOther = 0x5100, kObject = 0x9010, kSecond = 0x90A0;
+    std::vector<uint8_t> code(0x200, 0xCC);
+    const auto lea = [&](size_t at, int modrm, uint32_t target) {
+        code[at] = 0x48;
+        code[at + 1] = 0x8D;
+        code[at + 2] = uint8_t(modrm);
+        const int32_t relative = int32_t(target) - int32_t(kRva + at + 7);
+        std::memcpy(code.data() + at + 3, &relative, sizeof(relative));
+    };
+    const auto find = [&](uint32_t name) { return FindVariable(code.data(), code.size(), kRva, name); };
+    CHECK(find(kText) == 0u);
+    lea(0x10, 0x15, kText);         // its name alone: a reference to the variable by name
+    CHECK(find(kText) == 0u);
+    lea(0x80, 0x15, kText);
+    lea(0x80 + 7, 0x0D, kObject);
+    CHECK(find(kText) == kObject && find(kOther) == 0u && find(0) == 0u);
+    lea(0xF0, 0x0D, kSecond);       // the two the other way round, for another variable
+    lea(0xF0 + 12, 0x15, kOther);
+    CHECK(find(kOther) == kSecond && find(kText) == kObject);
+    lea(0x140, 0x15, kText);
+    lea(0x140 + 19, 0x0D, kObject); // the same object again
+    CHECK(find(kText) == kObject);
+    lea(0x140 + 19, 0x0D, kSecond); // two objects by one name
+    CHECK(find(kText) == 0u);
+    CHECK(FindVariable(nullptr, 0x200, kRva, kText) == 0u && FindVariable(code.data(), 6, kRva, kText) == 0u);
+
+    alignas(8) uint8_t variable[kVariableSize]{};
+    const uint64_t self = 0x181A9E810ull, name = 0x1801D3298ull;
+    const auto put = [&](size_t at, const auto& value) { std::memcpy(variable + at, &value, sizeof(value)); };
+    put(kName, name);
+    put(kSelf, self);
+    put(kValue, 1.0f);
+    put(kWhole, int32_t(1));
+    variable[kHasLeast] = variable[kHasMost] = 1;
+    put(kLeast, 0.0015625f);
+    put(kMost, 2.0f);
+    CHECK(Variable(variable, self, name) && ScaleVariable(variable, self, name));
+    CHECK(!Variable(variable, self + 8, name) && !Variable(variable, self, name + 1) && !Variable(nullptr, self, name));
+    put(kValue, 0.5f);
+    CHECK(!ScaleVariable(variable, self, name));    // the integer says something else
+    put(kWhole, int32_t(0));
+    CHECK(ScaleVariable(variable, self, name));
+    put(kValue, 3.0f);
+    put(kWhole, int32_t(3));
+    CHECK(!ScaleVariable(variable, self, name));    // past its own limit
+    put(kValue, 1.0f);
+    put(kWhole, int32_t(1));
+    variable[kHasMost] = 0;
+    CHECK(!ScaleVariable(variable, self, name));
+
+    CHECK(ValueOf(Stored(0.5f)) == 0.5f && Stored(0.5f) >> 32 == 0u && Stored(1.0f) >> 32 == 1u);
+    CHECK(Asked(0.5) == 0.5f && Asked(1.0) == 0.0f && Asked(0.0) == 0.0f && Asked(0.1) == 0.0f);
+    // The engine's own rounding of the size a mode asks for: a whole line, and the width of that.
+    CHECK(std::lround(2160.0f * Asked(2.0 / 3.0)) == 1440 && std::lround(2160.0f * Asked(0.5)) == 1080);
+
+    // Written once, put back when it is not wanted, and what the player sets in between is theirs.
+    Hold hold;
+    uint64_t now = Stored(1.0f), write = 0;
+    CHECK(!hold.Next(now, 0.0f, write));
+    CHECK(hold.Next(now, 0.5f, write) && write == Stored(0.5f));
+    now = write;
+    CHECK(!hold.Next(now, 0.5f, write));
+    CHECK(hold.Next(now, 0.75f, write) && write == Stored(0.75f));      // another mode: the player's own stays 1
+    now = write;
+    CHECK(hold.Next(now, 0.0f, write) && write == Stored(1.0f));
+    now = write;
+    CHECK(!hold.Next(now, 0.0f, write) && hold.Next(now, 0.5f, write));
+    now = Stored(0.9f);                                                  // set in the console meanwhile
+    CHECK(hold.Next(now, 0.5f, write) && write == Stored(0.5f));
+    now = write;
+    CHECK(hold.Next(now, 0.0f, write) && write == Stored(0.9f));
+    CHECK(hold.Next(now, 0.6f, write));
+    CHECK(!hold.Next(Stored(0.8f), 0.0f, write));                        // or set, and the mode gone: it stays
+
+    // The pass's constants at 2560x1440 of 3840x2160.
+    float values[kPassFloats]{};
+    const auto constants = [&](float x, float y, float width, float height) {
+        values[0] = x / width;
+        values[1] = y / height;
+        values[14] = (width - 0.5f) / 3840.0f;
+        values[15] = (height - 0.5f) / 2160.0f;
+    };
+    // partsize.1: they say how much of the target the scene fills, whatever the frame's draws ran through.
+    const auto pass = [&] { return ReadPass(values, kPassFloats, 3840, 2160); };
+    constants(0.4f, -0.3f, 2560.0f, 1440.0f);
+    Pass seen = pass();
+    CHECK(seen.found && Close(seen.offsetX * 2560.0f, 0.4, 1e-5) && Close(seen.offsetY * 1440.0f, -0.3, 1e-5));
+    CHECK(seen.partWidth == 2560u && seen.partHeight == 1440u);
+    // As the log of 27 Dec 2026 has them, in the frame that was taken for one at the full size.
+    values[0] = -2.44141e-05f;
+    values[1] = 7.43027e-05f;
+    values[14] = 0.49987f;
+    values[15] = 0.499769f;
+    seen = pass();
+    CHECK(seen.found && seen.partWidth == 1920u && seen.partHeight == 1080u);
+    // Every whole percentage the dynamic mode may ask for, with the engine's rounding.
+    for (int percent = 33; percent <= 100; ++percent) {
+        const float height = float(std::lround(2160.0f * float(percent) / 100.0f)), width = float(std::lround(height * 16.0f / 9.0f));
+        constants(0.2f, 0.1f, width, height);
+        seen = pass();
+        CHECK(seen.found && seen.partWidth == uint32_t(width) && seen.partHeight == uint32_t(height));
+    }
+    constants(0.1f, 0.1f, 2560.0f, 1080.0f);
+    CHECK(!pass().found);               // not the target's shape
+    constants(0.1f, 0.1f, 2560.4f, 1440.0f);
+    CHECK(!pass().found);               // no whole number of pixels
+    constants(0.1f, 0.1f, 4000.0f, 2250.0f);
+    CHECK(!pass().found);               // more than there is
+    constants(0.7f, 0.0f, 2560.0f, 1440.0f);
+    CHECK(!pass().found);               // no offset within a pixel
+    constants(0.1f, 0.1f, 2560.0f, 1440.0f);
+    values[0] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!pass().found);
+    values[0] = 0.0f;
+    CHECK(pass().found && !ReadPass(values, 8, 3840, 2160).found && !ReadPass(values, kPassFloats, 0, 0).found);
 }
 
 // gameprofile.1: which reading an engine's games are expected to use (engine_motion.h).
@@ -1020,7 +1652,9 @@ void TestEngineMotion()
     CHECK(FamilyOf("unity", "mono", "built-in") == Family::eUnityBuiltIn && FamilyOf("unity", "mono", "urp") == Family::eNone);
     CHECK(FamilyOf("unity", "il2cpp", "") == Family::eNone && FamilyOf("", "", "") == Family::eNone && FamilyOf("godot", "", "") == Family::eNone);
     CHECK(FamilyOf("fromsoftware", "", "") == Family::eFromSoftware && FamilyOf("frostbite", "", "") == Family::eFrostbite);
-    CHECK(FamilyOf("creation", "", "") == Family::eCreation);
+    CHECK(FamilyOf("creation", "", "") == Family::eCreation && FamilyOf("dunia", "", "") == Family::eDunia);
+    CHECK(FamilyOf("source", "respawn", "") == Family::eRespawn && FamilyOf("source", "", "") == Family::eNone && FamilyOf("source2", "", "") == Family::eNone);
+    CHECK(OwnEncoding(Family::eRespawn) == Bias::eRespawn && OwnEncoding(Family::eDunia) == Bias::eDunia && OwnEncoding(Family::eUnreal4) == Bias::eNone);
 
     struct Expected { Family family; DXGI_FORMAT format; const char* name; };
     static constexpr Expected kExpected[] = {
@@ -1029,16 +1663,19 @@ void TestEngineMotion()
         {Family::eUnreal5, DXGI_FORMAT_R16G16_UNORM, "unreal5/ndc/x-/y+"},
         {Family::eUnreal5, DXGI_FORMAT_R16G16B16A16_UNORM, "unreal5/ndc/x-/y+"},
         {Family::eUnreal, DXGI_FORMAT_R16G16_UNORM, "unreal/ndc/x-/y+"},
-        {Family::eFromSoftware, DXGI_FORMAT_R16G16_FLOAT, "plain/ndc/x-/y-"},
+        {Family::eFromSoftware, DXGI_FORMAT_R16G16_FLOAT, "plain/height/x-/y-"},
         {Family::eUnityBuiltIn, DXGI_FORMAT_R16G16_FLOAT, "plain/uv/x-/y+/flip"},
         {Family::eFrostbite, DXGI_FORMAT_R16G16_FLOAT, "plain/ndc/x-/y+"},
         {Family::eCreation, DXGI_FORMAT_R16G16_FLOAT, "plain/uv/x+/y+"},
+        {Family::eDunia, DXGI_FORMAT_R16G16_UNORM, "dunia/uv/x+/y+"},
+        {Family::eDunia, DXGI_FORMAT_R8G8_UNORM, "dunia/uv/x+/y+"},
+        {Family::eRespawn, DXGI_FORMAT_R16G16_FLOAT, "respawn/uv/x-/y-"},
     };
     for (const Expected& expected : kExpected)
     {
         Hypothesis usual, set[kMaxHypotheses];
         CHECK(UsualReading(expected.family, expected.format, usual));
-        const uint32_t count = BuildHypotheses(expected.format, set);
+        const uint32_t count = BuildHypotheses(expected.format, set, OwnEncoding(expected.family));
         const uint32_t index = IndexOf(set, count, usual);
         CHECK(index < count);
         char text[32]{};
@@ -1061,6 +1698,25 @@ void TestEngineMotion()
     CHECK(!UsualReading(Family::eUnreal4, DXGI_FORMAT_R8G8_UNORM, none));
     CHECK(!UsualReading(Family::eUnreal5, DXGI_FORMAT_R16G16_FLOAT, none));
     CHECK(!UsualReading(Family::eFromSoftware, DXGI_FORMAT_R16G16_UNORM, none));
+    CHECK(!UsualReading(Family::eDunia, DXGI_FORMAT_R16G16_FLOAT, none));
+    CHECK(!UsualReading(Family::eRespawn, DXGI_FORMAT_R16G16_UNORM, none));
+    // temporalvectors.1: Dunia's vectors by the pass that reads them, as Far Cry 5's log of 26 Dec 2026 lists it at 3840x2160.
+    CHECK(FromTemporalPass(Family::eDunia) && !FromTemporalPass(Family::eNone) && !FromTemporalPass(Family::eUnreal4));
+    const auto temporal = [](DXGI_FORMAT vectors, uint32_t width, uint32_t height, uintptr_t before, uint32_t pictureWidth,
+                              uint32_t pictureHeight, uint32_t sceneWidth = 3840, uint32_t sceneHeight = 2160) {
+        const PassRead reads[3] = {{1, width, height, vectors}, {before, width, height, vectors},
+            {3, pictureWidth, pictureHeight, DXGI_FORMAT_R8G8B8A8_UNORM}};
+        return TemporalVectors(reads, sceneWidth, sceneHeight);
+    };
+    CHECK(temporal(DXGI_FORMAT_R8G8_UNORM, 1920, 1080, 2, 3840, 2160) == 2 && temporal(DXGI_FORMAT_R8G8_UNORM, 3840, 2160, 2, 3840, 2160) == 1);
+    CHECK(temporal(DXGI_FORMAT_R16G16_UNORM, 640, 360, 2, 1280, 720, 1280, 720) == 2);
+    CHECK(temporal(DXGI_FORMAT_R8G8_UNORM, 1277, 719, 2, 2555, 1437, 2555, 1437) == 2);           // rounded either way
+    CHECK(VectorPair({1, 8, 8, DXGI_FORMAT_R8G8_UNORM}, {2, 8, 8, DXGI_FORMAT_R8G8_UNORM})
+        && !VectorPair({1, 8, 8, DXGI_FORMAT_R8G8_UNORM}, {2, 8, 4, DXGI_FORMAT_R8G8_UNORM})
+        && !VectorPair({1, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM}, {2, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM}));
+    CHECK(!temporal(DXGI_FORMAT_R8G8_UNORM, 1920, 1080, 1, 3840, 2160) && !temporal(DXGI_FORMAT_R8G8_UNORM, 1920, 1080, 0, 3840, 2160));
+    CHECK(!temporal(DXGI_FORMAT_R8G8_UNORM, 960, 540, 2, 3840, 2160) && !temporal(DXGI_FORMAT_R8G8_UNORM, 1920, 1080, 2, 1920, 1080));
+    CHECK(!temporal(DXGI_FORMAT_R8G8B8A8_UNORM, 1920, 1080, 2, 3840, 2160) && !temporal(DXGI_FORMAT_R8G8_UNORM, 1920, 1080, 2, 3840, 2160, 0, 0));
     CHECK(IndexOf(nullptr, 4, unity) == 4u);
     // Creation Engine's normals are in a velocity's format; its vectors are not in that one.
     CHECK(NeverVelocity(Family::eCreation, DXGI_FORMAT_R16G16_UNORM) && !NeverVelocity(Family::eCreation, DXGI_FORMAT_R16G16_FLOAT));
@@ -1471,9 +2127,9 @@ void TestAuditWayUp()
 {
     Hypothesis list[kMaxHypotheses];
     const uint32_t count = BuildHypotheses(DXGI_FORMAT_R16G16_FLOAT, list);
-    CHECK(count == 24u);
+    CHECK(count == 32u);
     // Subnautica's reading: uv, x-, y+, rows mirrored. Its partners are the upright uv x- readings, 1 and 3.
-    const uint32_t right = 15, partner = 1;
+    const uint32_t right = 19, partner = 1;
 
     // The picture tells them apart from the start: which way up the texture is comes with the proof.
     Audit audit;
@@ -1508,7 +2164,7 @@ void TestAuditWayUp()
 
     // An upright texture proven on such a turn stays as it is, and is known once its partners fall behind.
     AuditPair upright = Pair(4000, 10.0, 3, 0.5);
-    upright.warped[15] = upright.warped[3];
+    upright.warped[19] = upright.warped[3];
     audit.Start(count, list);
     for (uint32_t pair = 0; pair < kMinAuditPairs; ++pair)
         audit.Add(upright);
@@ -1558,6 +2214,53 @@ int IndexOf(const Hypothesis* list, uint32_t count, const char* name)
     return -1;
 }
 
+// heightunits.1: vectors in heights of the picture (Elden Ring).
+void TestHeightReading()
+{
+    Hypothesis list[kMaxHypotheses];
+    const uint32_t count = BuildHypotheses(DXGI_FORMAT_R16G16_FLOAT, list);
+    const int height = IndexOf(list, count, "plain/height/x-/y-"), ndc = IndexOf(list, count, "plain/ndc/x-/y-");
+    CHECK(height >= 0 && ndc >= 0);
+    // Four pixels left and three up at 2560 x 1440, as the game stores them, by both: 8/9 of it across and half of it down.
+    float x = 0.0f, y = 0.0f;
+    DecodeValue(DecodeOf(list[height], 2560, 1440), 4.0f / 1440.0f, 3.0f / 1440.0f, x, y);
+    CHECK(Close(x, -4.0) && Close(y, -3.0));
+    DecodeValue(DecodeOf(list[ndc], 2560, 1440), 4.0f / 1440.0f, 3.0f / 1440.0f, x, y);
+    CHECK(Close(x, -4.0 * 8.0 / 9.0) && Close(y, -1.5));
+
+    // A turn to the side cannot tell them, and the wrong one may come out the cheapest: proven, and left open.
+    const auto pair = [&](double costHeight, double costNdc) {
+        AuditPair made = Pair(4000, 10.0, uint32_t(height), costHeight);
+        made.warped[ndc] = uint64_t(costNdc * double(made.still));
+        return made;
+    };
+    Audit audit;
+    audit.Start(count, list);
+    for (uint32_t at = 0; at < kMinAuditPairs; ++at) audit.Add(pair(0.505, 0.5));
+    CHECK(audit.State() == AuditState::eProven && audit.Best() == uint32_t(ndc) && audit.FlipOpen());
+    for (uint32_t at = 0; at < 3 * kOpenWindowPairs; ++at) audit.Add(pair(0.505, 0.5));
+    CHECK(audit.Best() == uint32_t(ndc) && audit.FlipOpen() && !audit.Turns());
+    // The first look up or down does, without a new proof.
+    uint32_t pairs = 0;
+    for (; audit.FlipOpen() && pairs < kOpenWindowPairs; ++pairs) CHECK(audit.Add(pair(0.4, 0.8)) == AuditState::eProven);
+    CHECK(audit.Best() == uint32_t(height) && audit.FlipKnown() && audit.Turns() == 1u && !audit.Losses() && pairs < kOpenWindowPairs / 2);
+    // A game that does store NDC keeps it.
+    audit.Start(count, list);
+    for (uint32_t at = 0; at < kMinAuditPairs; ++at) audit.Add(pair(0.52, 0.5));
+    for (uint32_t at = 0; at < kMinOpenPairs; ++at) audit.Add(pair(0.8, 0.4));
+    CHECK(audit.Best() == uint32_t(ndc) && audit.FlipKnown() && !audit.Turns());
+    // The cousin close behind does not keep a reading that is clearly the best of all others from being proven (Dominant).
+    audit.Start(count, list);
+    for (uint32_t at = 0; at < kMinAuditPairs; ++at) audit.Add(pair(0.84, 0.8));
+    CHECK(audit.State() == AuditState::eProven && audit.Best() == uint32_t(ndc));
+
+    // The set of a game that declares its scale has every reading's counterpart still (MirrorMap), and none in heights.
+    Hypothesis declared[kMaxHypotheses];
+    const uint32_t many = BuildDeclaredHypotheses(DXGI_FORMAT_R16G16_FLOAT, 1920.0f, 1080.0f, declared);
+    uint32_t map[kMaxHypotheses]{};
+    CHECK(many == 32u && MirrorMap(declared, many, map) && IndexOf(declared, many, "plain/height/x-/y-") < 0);
+}
+
 void TestMirrorReadings()
 {
     for (const DXGI_FORMAT format : {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UNORM})
@@ -1565,7 +2268,7 @@ void TestMirrorReadings()
         Hypothesis list[kMaxHypotheses];
         const uint32_t count = BuildHypotheses(format, list);
         uint32_t map[kMaxHypotheses]{};
-        CHECK(count >= 24u && MirrorMap(list, count, map));
+        CHECK(count == 32u && MirrorMap(list, count, map));
         for (uint32_t index = 0; index < count; ++index)
         {
             // Its own counterpart's counterpart, never itself, the same encoding and units, the other Y and way up.
@@ -2067,6 +2770,73 @@ struct FlatCameraGame
     }
 };
 
+// menuloop.1: a game without a camera to go by, whose engine gives every size of its own a new depth target (Elden Ring, 26 Dec
+// 2026). It is asked for the DLSS mode's size and for its window's as the feed does, and takes a few frames for each.
+struct SizedGame
+{
+    static constexpr uint32_t kPoints = 32400;
+    DepthContents contents;
+    FlatPicture picture;
+    uint64_t key = 1, nextKey = 2;
+    uint32_t quiet = 0;          // frames after a new size in which no depth is captured
+    uint32_t asks = 0;
+    bool small_ = false, flat = false;
+    uint32_t changes = 0;
+
+    void Run(uint32_t varied, uint32_t frames)
+    {
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            const bool depth = quiet == 0;
+            if (quiet) --quiet;
+            else contents.Add(key, kPoints, varied);
+            const bool now = picture.Update(depth, true, contents.Empty(key), contents.Full(key), false, false, contents.Settled(key));
+            if (now != flat) ++changes;
+            flat = now;
+            const bool wanted = EngineSizeReady(true, flat, true, picture.SceneSeen());
+            if (wanted == small_) continue;
+            small_ = wanted;
+            ++asks;
+            contents.Start(key = nextKey++);
+            quiet = 6;
+        }
+    }
+};
+
+void TestMenuLoop()
+{
+    SizedGame game;
+    game.contents.Start(game.key);
+    // The title screen: nothing in its depth, for as long as the player stays there. No size is asked for.
+    game.Run(0, 3000);
+    CHECK(game.flat && game.changes == 1 && !game.asks && !game.picture.SceneSeen());
+    // The world: the mode's size, once, and DLSS with it.
+    game.Run(SizedGame::kPoints * 6 / 10, 400);
+    CHECK(!game.flat && game.changes == 2 && game.asks == 1 && game.small_ && game.picture.Solid());
+    // Loading screens, menus and the title screen again are a 3D game's: the size stays.
+    for (int turn = 0; turn < 4; ++turn) {
+        game.Run(0, 500);
+        game.Run(SizedGame::kPoints / 2, 300);
+    }
+    CHECK(!game.flat && game.changes == 2 && game.asks == 1);
+
+    // A 2D game without a camera to go by stays one while its targets change, however long none is captured.
+    FlatPicture flat;
+    CHECK(!flat.Update(true, true, false, false, false, false));
+    CHECK(flat.Update(true, true, true, false, false, false));
+    for (int frame = 0; frame < 100; ++frame) CHECK(flat.Update(frame % 3 == 0, true, false, false, false, false));
+    CHECK(!flat.SceneSeen());
+    // One whose target held something once is not, until the next empty one; one that filled the picture for good.
+    CHECK(!flat.Update(true, true, false, false, false, false, true) && flat.SceneSeen() && !flat.Solid());
+    CHECK(flat.Update(true, true, true, false, false, false) && !flat.Update(true, true, false, true, false, false) && flat.Solid());
+    CHECK(!flat.Update(true, true, true, false, false, false));
+
+    // What the size waits for: a scene, where the depth's contents are looked at; a depth that cannot be looked at says one.
+    CHECK(EngineSizeReady(true, false, true, true) && EngineSizeReady(true, false, false, false));
+    CHECK(!EngineSizeReady(true, false, true, false) && !EngineSizeReady(true, true, false, true) && !EngineSizeReady(false, false, true, true));
+    FlatPicture unknown;
+    CHECK(!unknown.Update(true, false, false, false, false, false) && unknown.SceneSeen());
+}
+
 void TestFlatPictureKept()
 {
     constexpr uint32_t most = FlatCameraGame::kPoints / 2;
@@ -2293,7 +3063,12 @@ void TestDecide()
     const Settings defaults;
     CHECK(defaults.pictureOnly && defaults.pictureCamera && defaults.unityVectors);
     // The two diagnostics that hide what was found are off unless asked for.
-    CHECK(!defaults.ignoreDepth && !defaults.ignoreVelocity);
+    CHECK(!defaults.ignoreDepth && defaults.hideVectors == HideVectors::eNone);
+    CHECK(Same(HideVectorsName(HideVectors::eNone), "none") && Same(HideVectorsName(HideVectors::eAll), "all")
+        && Same(HideVectorsName(HideVectors::eTiles), "tiles"));
+    CHECK(defaults.cameraSolve);
+    // What moves of itself is measured in the picture in every game: the menu has no switch for it.
+    CHECK(defaults.measuredMotion);
 
     CHECK(Same(FeedStateName(FeedState::eOff), "off"));
     CHECK(Same(FeedStateName(FeedState::eWatching), "watching"));
@@ -2479,9 +3254,13 @@ void TestFromSoftScreen()
     fs::Found found = fs::FindScreenBlock(object.data(), object.size(), 3840, 2160);
     CHECK(found.found && found.current == 0x6C && found.wanted == 0xD0 && Same(found.why, "current_and_wanted"));
     CHECK(found.block.mode == 2 && found.candidates == 2 && found.shapes == 2);
-    // fromsoftres.4: the ask goes into the wanted struct, borderless's pair (8-byte aligned in the object, as at +0xE0).
+    // borderless.1: borderless takes the display's size alone, so it is not asked, or asked for full screen at the size: that
+    // mode's pair in the wanted struct (8-byte aligned in the object, as at +0xD8), then the mode.
     fs::Write planned = fs::PlanWrite(found, 2560, 1440);
-    CHECK(planned.write && planned.widthAt == 0xD0 + 16 && planned.heightAt == 0xD0 + 20 && planned.widthAt % 8 == 0);
+    CHECK(!planned.write && Same(planned.why, "borderless"));
+    planned = fs::PlanWrite(found, 2560, 1440, true);
+    CHECK(planned.write && planned.widthAt == 0xD0 + 8 && planned.heightAt == 0xD0 + 12 && planned.widthAt % 8 == 0);
+    CHECK(planned.mode == 1 && planned.modeAt == 0xD0 + 24);
 
     // While the ask waits for the engine (wanted 2560x1440, current still 3840x2160): the current struct where it was
     // found still reads as the game's; a fresh look cannot tell the two apart and finds nothing.
@@ -2499,6 +3278,18 @@ void TestFromSoftScreen()
     CHECK(fs::ReadBlock(object.data(), object.size(), 0x6C, block) && fs::ScreenStruct(block, 3840, 2160, 2560, 1440));
     found = fs::FindScreenBlock(object.data(), object.size(), 2560, 1440);
     CHECK(found.found && found.current == 0x6C && found.wanted == 0xD0 && found.block.width[2] == 2560 && found.block.height[2] == 1440);
+    // borderless.1: a borderless resolution the game does not render at (a 2560x1600 display, 26 Dec 2026): known by the display.
+    found = fs::FindScreenBlock(object.data(), object.size(), 2560, 1600);
+    CHECK(!found.found && Same(found.why, "no_screen_struct") && found.shapes == 2);
+    found = fs::FindScreenBlock(object.data(), object.size(), 2560, 1600, 0, 0, {}, {2560, 1600});
+    CHECK(found.found && found.current == 0x6C && found.wanted == 0xD0 && found.block.mode == 2);
+    CHECK(!fs::FindScreenBlock(object.data(), object.size(), 1920, 1200, 0, 0, {}, {2560, 1600}).found);
+    fs::Found alone = found;
+    alone.wanted = SIZE_MAX;   // the mode would go into what may be the engine's own copy
+    CHECK(!fs::PlanWrite(alone, 1280, 800, true).write);
+    PutInts(object, 0x6C, {2560, 1440, 3840, 2160, 2560, 1440, 1});   // in full screen the pair has to be the game's
+    PutInts(object, 0xD0, {2560, 1440, 3840, 2160, 2560, 1440, 1});
+    CHECK(!fs::FindScreenBlock(object.data(), object.size(), 2560, 1600, 0, 0, {}, {2560, 1600}).found);
 
     // Full screen: its own pair, in the wanted struct.
     PutInts(object, 0x6C, {2560, 1440, 2560, 1440, 3840, 2160, 1});
@@ -2506,6 +3297,7 @@ void TestFromSoftScreen()
     found = fs::FindScreenBlock(object.data(), object.size(), 2560, 1440);
     planned = fs::PlanWrite(found, 1920, 1080);
     CHECK(found.found && planned.write && planned.widthAt == 0xD0 + 8 && planned.heightAt == 0xD0 + 12);
+    CHECK(planned.mode == 1 && planned.modeAt == SIZE_MAX);
     // A window is not asked: its resolution is the window's size, which would shrink with it.
     PutInts(object, 0x6C, {2560, 1440, 3840, 2160, 3840, 2160, 0});
     PutInts(object, 0xD0, {2560, 1440, 3840, 2160, 3840, 2160, 0});
@@ -2587,6 +3379,74 @@ void TestSizeNotice()
 void PutU32(std::vector<uint8_t>& bytes, size_t at, uint32_t value) { std::memcpy(bytes.data() + at, &value, sizeof(value)); }
 void PutU64(std::vector<uint8_t>& bytes, size_t at, uint64_t value) { std::memcpy(bytes.data() + at, &value, sizeof(value)); }
 
+// sekirores.1: the generation before (Sekiro): a window and a full-screen resolution, no borderless one.
+void TestFromSoftOlder()
+{
+    namespace fs = scene_feed::fromsoft_policy;
+    const auto look = [](const std::vector<uint8_t>& object, uint32_t width, uint32_t height, uint32_t askedWidth = 0, uint32_t askedHeight = 0) {
+        return fs::FindScreenBlockOf(fs::Generation::eSprj, object.data(), object.size(), width, height, askedWidth, askedHeight);
+    };
+    std::vector<uint8_t> object(0x400, 0);
+    PutInts(object, 0x10, {1, 0x7FFF, 60});
+    PutInts(object, 0x68, {2560, 1440, 3840, 2160, 1, 7, 3});
+    PutInts(object, 0xA0, {2560, 1440, 3840, 2160, 1, 7, 3});
+    fs::Found found = look(object, 3840, 2160);
+    CHECK(found.found && found.current == 0x68 && found.wanted == 0xA0 && Same(found.why, "current_and_wanted"));
+    CHECK(found.shape.pairs == 2 && !found.shape.modeBefore && found.block.mode == 1 && found.block.width[1] == 3840);
+    fs::Write planned = fs::PlanWrite(found, 1920, 1080);
+    CHECK(planned.write && planned.widthAt == 0xA0 + 8 && planned.heightAt == 0xA0 + 12);
+    // Applied, and the game renders at it; then the player's own put back into both.
+    PutInts(object, 0x68, {2560, 1440, 1920, 1080, 1});
+    PutInts(object, 0xA0, {2560, 1440, 1920, 1080, 1});
+    found = look(object, 1920, 1080);
+    fs::ScreenBlock current, wanted;
+    CHECK(found.found && fs::ReadBlock(object.data(), object.size(), found.current, current, found.shape)
+        && fs::ReadBlock(object.data(), object.size(), found.wanted, wanted, found.shape));
+    const fs::PutBack back = fs::PlanPutBack(found, current, wanted, 1, 1920, 1080, 3840, 2160);
+    CHECK(back.write && back.currentAt == 0x68 + 8 && back.wantedAt == 0xA0 + 8);
+    CHECK(fs::JudgeAsk(current, &wanted, 1, 1920, 1080, 3840, 2160) == fs::AskOutcome::eTaken);
+
+    // The mode before the resolutions, and one struct alone. The pairs' places are the same to an ask.
+    std::vector<uint8_t> before(0x400, 0);
+    PutInts(before, 0x4C, {1, 2560, 1440, 3840, 2160, 100, 100});
+    found = look(before, 3840, 2160);
+    CHECK(found.found && found.shape.modeBefore && found.current == 0x50 && found.wanted == SIZE_MAX && found.block.mode == 1);
+    planned = fs::PlanWrite(found, 2560, 1440);
+    CHECK(planned.write && planned.widthAt == 0x50 + 8);
+
+    // In a window it is not asked, and a borderless mode is none of this generation's.
+    PutInts(object, 0x68, {2560, 1440, 3840, 2160, 0});
+    PutInts(object, 0xA0, {2560, 1440, 3840, 2160, 0});
+    CHECK(Same(fs::PlanWrite(look(object, 2560, 1440), 1920, 1080).why, "windowed"));
+    PutInts(object, 0x68, {2560, 1440, 3840, 2160, 2});
+    PutInts(object, 0xA0, {2560, 1440, 3840, 2160, 2});
+    CHECK(!look(object, 3840, 2160).found);
+    // Three alike, or two that differ: nothing is written anywhere.
+    for (const size_t at : {size_t(0x68), size_t(0xA0), size_t(0xD8)}) PutInts(object, at, {2560, 1440, 3840, 2160, 1});
+    CHECK(!look(object, 3840, 2160).found);
+    CHECK(!look(std::vector<uint8_t>(0x400, 0), 3840, 2160).found);
+
+    // The newer generation's object is read as before, whatever else has two sizes in it.
+    std::vector<uint8_t> newer(0x300, 0);
+    PutInts(newer, 0x6C, {2560, 1440, 3840, 2160, 3840, 2160, 1});
+    PutInts(newer, 0xD0, {2560, 1440, 3840, 2160, 3840, 2160, 1});
+    found = fs::FindScreenBlockOf(fs::Generation::eCs, newer.data(), newer.size(), 3840, 2160);
+    CHECK(found.found && found.current == 0x6C && found.wanted == 0xD0 && found.shape.pairs == 3);
+
+    // The display's sizes, each once; and the DLSS mode's one among them.
+    fs::SizeList display;
+    for (const uint32_t rate : {60u, 120u}) {
+        (void)rate;
+        for (const auto& size : {std::pair{800u, 600u}, std::pair{1280u, 720u}, std::pair{1920u, 1080u}, std::pair{2560u, 1440u}, std::pair{3840u, 2160u}})
+            fs::AddSize(display, size.first, size.second);
+    }
+    fs::AddSize(display, 0, 0);
+    CHECK(display.count == 5 && display.entries == 11 && fs::Listed(display, 1920, 1080) && !fs::Listed(display, 2227, 1253));
+    uint32_t width = 0, height = 0;
+    CHECK(ListedModeSize(DlssMode::ePerformance, 3840, 2160, display.sizes, display.count, width, height) && width == 1920 && height == 1080);
+    CHECK(ListedModeSize(DlssMode::eQuality, 3840, 2160, display.sizes, display.count, width, height) && width == 2560 && height == 1440);
+}
+
 void TestFromSoftRtti()
 {
     namespace fs = scene_feed::fromsoft_policy;
@@ -2667,6 +3527,41 @@ void TestFromSoftRtti()
     // Nothing to read.
     CHECK(!fs::FindClassVtable(nullptr, oldParts, 3, kName, sizeof(kName)).vtable);
     CHECK(Same(fs::FindClassVtable(base, nullptr, 0, kName, sizeof(kName)).why, "no_name"));
+}
+
+// askonce.1: what is known of the game's memory: Windows is asked once about a block, whose answer starts at the address asked about.
+void TestFromSoftKnownMemory()
+{
+    scene_feed::fromsoft_policy::KnownMemory known;
+    uint32_t asked = 0;
+    uintptr_t heapEnd = 0x40000000;
+    const auto ask = [&](uintptr_t address, uintptr_t& begin, uintptr_t& end) {
+        ++asked;
+        begin = address & ~uintptr_t(0xFFF);
+        if (address >= 0x10000000 && address < heapEnd) { end = heapEnd; return true; }
+        end = begin + 0x1000;                                   // elsewhere every other page can be read
+        return address < 0x10000000 && !((address >> 12) & 1);
+    };
+    CHECK(known.Readable(0x20000040, 0x400, ask) == 0x400 && asked == 1);
+    for (int frame = 0; frame < 100; ++frame) CHECK(known.Readable(0x20000040, 0x400, ask) == 0x400);
+    CHECK(known.Readable(0x3FFFFF00, 0x100, ask) == 0x100 && asked == 1);      // up to the block's last byte
+    // Before the address asked about first: asked, and one part with it from then on.
+    CHECK(known.Readable(0x18000010, 0x30, ask) == 0x30 && asked == 2);
+    CHECK(known.Readable(0x1FFFFFF0, 0x100, ask) == 0x100 && known.Readable(0x20000040, 0x400, ask) == 0x400 && asked == 2);
+    // The block's end: what is there of it. Once it has grown, all.
+    CHECK(known.Readable(0x3FFFFF00, 0x400, ask) == 0x100 && asked == 3);
+    heapEnd = 0x50000000;
+    CHECK(known.Readable(0x3FFFFF00, 0x400, ask) == 0x400 && asked == 4);
+    CHECK(known.Readable(0x18000010, 0x30, ask) == 0x30 && known.Readable(0x48000000, 0x400, ask) == 0x400 && asked == 4);
+    // What cannot be read is asked about each time, and changes nothing that is known.
+    CHECK(!known.Readable(0x5000, 8, ask) && !known.Readable(0x5000, 8, ask) && asked == 6);
+    CHECK(!known.Readable(0, 8, ask) && !known.Readable(0x20000040, 0, ask) && !known.Readable(UINT64_MAX - 3, 8, ask) && asked == 6);
+    // Pages all over: the one longest unused gives way, never the heap that every frame reads.
+    for (uintptr_t page = 0; page < 40; page += 2)
+        CHECK(known.Readable(0x100000 + (page << 12), 8, ask) == 8 && known.Readable(0x20000040, 0x400, ask) == 0x400);
+    CHECK(asked == 26);
+    known.Forget();
+    CHECK(known.Readable(0x20000040, 0x400, ask) == 0x400 && asked == 27);
 }
 
 // fromsoftres.3: the engine's size lists in its window object, found by their shape in the game's memory (here a buffer
@@ -2811,6 +3706,16 @@ void TestFromSoftLists()
     wanted.mode = 0;
     CHECK(judge(&wanted) == fs::AskOutcome::eModeChanged);
     CHECK(fs::JudgeAsk(current, nullptr, 3, 2560, 1440, 3840, 2160) == fs::AskOutcome::eModeChanged);
+    // borderless.1: asked with a change to full screen, which the engine has not come to yet, and then has.
+    fs::ScreenBlock before, after;
+    before.mode = 2;
+    after.mode = 1;
+    after.width[1] = 1440;
+    after.height[1] = 900;
+    CHECK(fs::JudgeAsk(before, &after, 1, 1440, 900, 1920, 1080, true) == fs::AskOutcome::eWaiting);
+    CHECK(fs::JudgeAsk(before, &after, 1, 1440, 900, 1920, 1080) == fs::AskOutcome::eModeChanged);
+    CHECK(fs::JudgeAsk(after, &after, 1, 1440, 900, 1920, 1080, true) == fs::AskOutcome::eTaken);
+    CHECK(fs::JudgeAsk(after, &before, 1, 1440, 900, 1920, 1080, true) == fs::AskOutcome::eModeChanged);
 }
 
 // fromsoftres.3: the size a DLSS mode takes where the engine takes only listed sizes, and the plan that asks for it.
@@ -3153,6 +4058,16 @@ void TestJitter()
     CHECK(std::fabs(sumX / phases) < 0.05 && std::fabs(sumY / phases) < 0.05);
     CHECK(Close(JitterAt(0, 8).x, 0.0) && Close(JitterAt(0, 8).y, 1.0 / 3.0 - 0.5));
     CHECK(Close(JitterAt(5, 0).x, 0.0) && Close(JitterAt(5, 0).y, 1.0 / 3.0 - 0.5));   // no phases: one offset
+
+    // jitteredge.1: DLAA's eight offsets go left or up in six, each a frame whose last column or row the viewport misses.
+    uint32_t short_ = 0;
+    for (uint64_t frame = 0; frame < 8; ++frame) short_ += JitterAt(frame, 8).x < 0.0f || JitterAt(frame, 8).y < 0.0f ? 1 : 0;
+    CHECK(short_ == 6);
+    // Whose offset a frame was drawn with: ours moves the viewport, the game's own its projection.
+    struct Drawn { bool jitterDeclared = false, taaLeftOut = false, depthFresh = true, jittered = true, jitterMixed = false; };
+    CHECK(OwnJitter(Drawn{}));
+    CHECK(!OwnJitter(Drawn{.jitterDeclared = true}) && !OwnJitter(Drawn{.taaLeftOut = true}));
+    CHECK(!OwnJitter(Drawn{.depthFresh = false}) && !OwnJitter(Drawn{.jittered = false}) && !OwnJitter(Drawn{.jitterMixed = true}));
 }
 
 DlssInputs GoodDlss(uint32_t renderWidth = 1920, uint32_t renderHeight = 1080, uint32_t outputWidth = 1920,
@@ -3172,6 +4087,93 @@ void WarmUp(DlssGate& gate, const DlssInputs& in)
     for (uint32_t frame = 0; frame < kDlssWarmFrames; ++frame) gate.Update(in);
 }
 
+void TestCameraOffsets()
+{
+    // One that never moves tells nothing: its anti-aliasing is left to the game.
+    CameraOffsets offsets;
+    for (int frame = 0; frame < 100; ++frame) offsets.Add(0.0f, 0.0f);
+    CHECK(!offsets.Moving() && !offsets.Known());
+    CameraOffsets still;
+    for (int frame = 0; frame < 100; ++frame) still.Add(0.25f, 0.25f);
+    CHECK(!still.Known());
+    // One that moved keeps being known while it stands still (Elden Ring, for a second at a time).
+    CameraOffsets moving;
+    moving.Add(0.375f, 0.056f);
+    moving.Add(-0.375f, -0.056f);
+    moving.Add(0.25f, -0.389f);
+    CHECK(!moving.Known());
+    moving.Add(-0.125f, -0.278f);
+    CHECK(moving.Moving() && moving.Known() && moving.Back(1)[0] == -0.125f && moving.Back(4)[0] == 0.375f);
+    for (int frame = 0; frame < 60; ++frame) moving.Add(0.0f, 0.0f);
+    CHECK(!moving.Moving() && moving.Known() && moving.count == CameraOffsets::kFrames && moving.Back(1)[1] == 0.0f);
+    // One axis is enough.
+    CameraOffsets upright;
+    for (int frame = 0; frame < 4; ++frame) upright.Add(0.0f, frame % 2 ? 0.2f : -0.2f);
+    CHECK(upright.Known());
+}
+
+void TestDlssPlace()
+{
+    // placehold.1: DLSS runs at the game's anti-aliasing pass, on linear light. A frame that does not offer the pass is held and
+    // not taken at the present, where DLSS would be made anew; the pass back, it goes on without a reset.
+    DlssPlace place;
+    DlssGate gate;
+    DlssInputs in = GoodDlss(1280, 720);
+    CHECK(!place.Away(true, false) && !place.Away(false, true));   // nothing ran yet: the present is as good a place
+    WarmUp(gate, in);
+    place.Ran(false, true);
+    uint32_t made = 0;   // the evaluations that would have had DLSS made anew
+    for (uint32_t frame = 0; frame < 40; ++frame) {
+        const bool pass = frame % 10 != 3;
+        DlssInputs next = in;
+        if (!pass) {   // the finished picture, at the window's size: not the run's, and no reason to end it
+            next.inputWidth = next.outputWidth;
+            next.inputHeight = next.outputHeight;
+        }
+        next.away = place.Away(!pass, pass);
+        const DlssStep step = gate.Update(next);
+        CHECK(step.evaluate == pass && !step.reset && gate.Running() && step.state == DlssState::eRunning);
+        if (!pass) CHECK(Same(step.why, "held_no_pass") && gate.WaitsOnGameTaa());
+        if (step.evaluate) {
+            if (place.linear != pass) ++made;
+            place.Ran(!pass, pass);
+        }
+    }
+    CHECK(made == 0 && gate.Holds() == 4);
+
+    // The pass does not come back (the game's anti-aliasing was switched off): the run ends after a few frames, DLSS waits for
+    // kFrames of them in all, warms up and runs at the present from then on, once.
+    uint32_t frames = 0, evaluated = 0, first = 0;
+    for (; frames < DlssPlace::kFrames + kDlssWarmFrames + 5; ++frames) {
+        DlssInputs next = in;
+        next.away = place.Away(true, false);
+        const DlssStep step = gate.Update(next);
+        if (frames < kDlssHoldFrames) CHECK(Same(step.why, "held_no_pass") && gate.Running());
+        else if (frames < DlssPlace::kFrames) CHECK(Same(step.why, "pass_missing") && step.state == DlssState::eWarming && !gate.Running());
+        if (!step.evaluate) continue;
+        if (!evaluated++) {
+            first = frames;
+            CHECK(step.reset);
+        }
+        place.Ran(true, false);
+    }
+    CHECK(first == DlssPlace::kFrames + kDlssWarmFrames - 1 && evaluated == frames - first && !place.early);
+    // The pass found again is taken at once.
+    CHECK(!place.Away(false, true));
+
+    // Pictures of one kind (a game that presents linear light): DLSS moves between them as before, nothing is made anew.
+    DlssPlace same;
+    same.Ran(false, true);
+    CHECK(!same.Away(true, true));
+    // Frames that were held count from the pass's last one, not over the whole session.
+    DlssPlace often;
+    often.Ran(false, true);
+    for (uint32_t frame = 0; frame < 4 * DlssPlace::kFrames; ++frame) {
+        CHECK(often.Away(true, false));
+        CHECK(!often.Away(false, true));
+    }
+}
+
 void TestDlssGateGameTaa()
 {
     // The game's own anti-aliasing ran on the frame (alpha.32): DLSS waits, and says it waits on that alone; with the
@@ -3188,9 +4190,28 @@ void TestDlssGateGameTaa()
     in.taaKept = false;
     WarmUp(gate, in);
     CHECK(gate.Running() && !gate.WaitsOnGameTaa());
+    // takeover.2: a frame or two of the pass are held, and DLSS goes on without a reset; it still asks for it to be left out.
     in.taaKept = true;
+    for (uint32_t held = 0; held < kDlssHoldFrames; ++held) {
+        step = gate.Update(in);
+        CHECK(!step.evaluate && !step.reset && Same(step.why, "held_game_taa") && gate.Running() && gate.WaitsOnGameTaa());
+    }
+    in.taaKept = false;
     step = gate.Update(in);
-    CHECK(!step.evaluate && !gate.Running() && gate.WaitsOnGameTaa());
+    CHECK(step.evaluate && !step.reset && !gate.WaitsOnGameTaa());
+    // One that stays ends the run, as another size does at once.
+    in.taaKept = true;
+    for (uint32_t held = 0; held < kDlssHoldFrames; ++held) gate.Update(in);
+    CHECK(gate.Running());
+    step = gate.Update(in);
+    CHECK(!step.evaluate && Same(step.why, "game_taa_kept") && !gate.Running() && gate.WaitsOnGameTaa());
+    DlssGate sized;
+    DlssInputs other = GoodDlss();
+    WarmUp(sized, other);
+    other.taaKept = true;
+    other.outputWidth *= 2;
+    other.outputHeight *= 2;
+    CHECK(sized.Running() && Same(sized.Update(other).why, "game_taa_kept") && !sized.Running());
 
     gate.Stop();
     CHECK(!gate.WaitsOnGameTaa() && !gate.Running());
@@ -3365,7 +4386,7 @@ void TestDlssGate()
         { [](DlssInputs& in) { in.formatOk = false; }, DlssState::eUnsupported, "format", false },
         { [](DlssInputs& in) { in.feedWidth = 1280; }, DlssState::eUnsupported, "depth_size", false },
         { [](DlssInputs& in) { in.mixedJitter = true; }, DlssState::eWarming, "mixed_jitter", false },
-        { [](DlssInputs& in) { in.taaKept = true; }, DlssState::eWarming, "game_taa_kept", false },
+        { [](DlssInputs& in) { in.taaKept = true; }, DlssState::eWarming, "game_taa_kept", true },
     };
     for (const Case& entry : cases)
     {
@@ -4511,17 +5532,104 @@ std::vector<float> UnrealViewRows(float pixelsX, float pixelsY, float shift = 0.
 }
 
 // V1.8.1: a depth that keeps going away is left out until it stays; short gaps are none of its business.
+// listtaa.1: the offsets of a game that records its frames, told some frames late, and its pass by its shader.
+void TestRecordedTaa()
+{
+    const auto at = [](uint64_t frame, uint32_t period) {
+        const uint32_t turn = uint32_t(frame % period) + 1;
+        return std::pair<float, float>{Halton(turn, 2) - 0.5f, Halton(turn, 3) - 0.5f};
+    };
+    for (const uint32_t period : {2u, 8u, 16u, 64u}) {
+        OffsetRound round;
+        float x = 0.0f, y = 0.0f;
+        uint64_t found = 0;
+        for (uint64_t frame = 1000; frame < 1250; ++frame) {
+            if (frame % 29 == 0) continue;   // a frame whose constants never came back
+            const auto [nowX, nowY] = at(frame, period);
+            round.Note(frame, nowX + (frame % 2 ? 0.002f : -0.002f), nowY);   // as read from a matrix in float
+            if (!round.Period()) {
+                CHECK(!round.Foresee(frame + 3, x, y));
+                continue;
+            }
+            if (!found) found = frame;
+            const auto [wantX, wantY] = at(frame + 3, period);
+            CHECK(round.Period() == period && round.Foresee(frame + 3, x, y) && std::fabs(x - wantX) < 0.01f && std::fabs(y - wantY) < 0.01f);
+        }
+        CHECK(found && found < 1000 + 3 * period + OffsetRound::kPairs + 8 && !round.Losses());
+        CHECK(!round.Foresee(1250 + OffsetRound::kHistory, x, y));   // nothing was seen for long
+        // The game goes on somewhere else in its row: four frames that are not as foreseen lose the round, and it is found again.
+        // (A shorter row is through before that, and foreseen from its new place at once.)
+        if (period < OffsetRound::kMisses) continue;
+        uint64_t lost = 0, again = 0;
+        for (uint64_t frame = 1250; frame < 1600; ++frame) {
+            const auto [nowX, nowY] = at(frame + 1, period);
+            round.Note(frame, nowX, nowY);
+            if (!round.Period() && !lost) lost = frame;
+            if (lost && round.Period() && !again) again = frame;
+        }
+        CHECK(lost && lost < 1250 + 12 && round.Losses() == 1 && again && round.Period() == period);
+        CHECK(round.Foresee(1600, x, y) && std::fabs(x - at(1601, period).first) < 0.01f);
+    }
+    // A camera without an offset, one that shakes without a rule, and one that is seen every other frame only.
+    OffsetRound still, wild, half;
+    float x = 0.0f, y = 0.0f;
+    uint32_t seed = 7;
+    for (uint64_t frame = 1000; frame < 1400; ++frame) {
+        still.Note(frame, 0.0f, 0.0f);
+        seed = seed * 1664525u + 1013904223u;
+        wild.Note(frame, float(seed >> 16) / 65536.0f - 0.5f, float(seed & 0xffffu) / 65536.0f - 0.5f);
+        if (frame % 2) half.Note(frame, at(frame, 8).first, at(frame, 8).second);
+    }
+    CHECK(!still.Period() && !wild.Period() && !half.Period() && !still.Foresee(1400, x, y));
+    still.Note(1200, 0.25f, 0.25f);   // a frame before the last one says nothing
+    CHECK(!still.Period());
+
+    RecordedTaa taa;
+    const RecordedTaa::Pass pass{0x1000, 3, false}, other{0x2000, 0, false};
+    CHECK(!taa.Frame() && !taa.known.shader);
+    for (uint32_t frame = 1; frame < RecordedTaa::kFrames; ++frame) {
+        taa.Found(other);
+        taa.Found(pass);   // the last of a frame is the one
+        CHECK(!taa.Frame() && !taa.known.shader);
+    }
+    taa.Found(pass);
+    CHECK(taa.Frame() && taa.known == pass);
+    // A frame of another pass, or without any, changes nothing; one without a break is taken over.
+    taa.Found(other);
+    CHECK(!taa.Frame() && taa.known == pass);
+    for (uint32_t frame = 1; frame < RecordedTaa::kGone; ++frame) CHECK(!taa.Frame() && taa.known == pass);
+    CHECK(taa.Frame() && !taa.known.shader);
+    for (uint32_t frame = 1; frame < RecordedTaa::kFrames; ++frame) {
+        taa.Found(other);
+        CHECK(!taa.Frame());
+    }
+    CHECK(!taa.Frame());   // a gap: from the start again
+    for (uint32_t frame = 1; frame < RecordedTaa::kFrames; ++frame) {
+        taa.Found(other);
+        CHECK(!taa.Frame());
+    }
+    taa.Found(other);
+    CHECK(taa.Frame() && taa.known == other);
+}
+
 void TestKeptTaa()
 {
     KeptTaa kept;
     for (uint32_t i = 1; i < KeptTaa::kFrames; ++i) CHECK(!kept.Update(true, 1716, 965) && !kept.over);
     CHECK(kept.Update(true, 1716, 965) && kept.over);
     CHECK(!kept.Update(false, 1716, 965) && !kept.Update(true, 0, 0) && kept.over);   // a frame without the depth says nothing
-    CHECK(kept.Update(true, 2560, 1440) && !kept.over);                               // the scene's size changed: it waits again
+    // The scene's size changed: it waits again, and not for long after a wait in vain (tracedturns.1).
+    CHECK(kept.Update(true, 2560, 1440) && !kept.over);
+    for (uint32_t i = 2; i < KeptTaa::kAgain; ++i) kept.Update(true, 2560, 1440);
+    CHECK(!kept.over && kept.Update(true, 2560, 1440) && kept.over);
+    CHECK(kept.Update(true, 1280, 720) && !kept.over);
+    // Once the pass was taken a wait is the whole one again.
+    kept.Taken();
+    CHECK(!kept.Update(true, 1280, 720) && !kept.over && kept.frames == 1);
+    CHECK(!kept.Update(true, 2560, 1440) && kept.frames == 1);
     for (uint32_t i = 2; i < KeptTaa::kFrames; ++i) kept.Update(true, 2560, 1440);
     CHECK(!kept.over);
     kept.Taken();
-    CHECK(!kept.Update(true, 2560, 1440) && !kept.over && kept.frames == 1);
     // The pass is gone (the game's setting, or URP's switched off for it): the way out goes with it, but not for a gap.
     for (uint32_t i = 0; i < KeptTaa::kFrames; ++i) kept.Update(true, 2560, 1440);
     CHECK(kept.over);
@@ -4531,6 +5639,113 @@ void TestKeptTaa()
     CHECK(kept.over);
     kept.Unseen();
     CHECK(!kept.over && !kept.frames);
+}
+
+// kcdcamera.1: Kingdom Come: Deliverance's velocity candidates are picked in turns, and its anti-aliasing pass is found only
+// while the full-size one is. DLSS waits through the turns that cannot show it, and once given up on the pass it stays on.
+void TestHiddenTaa()
+{
+    constexpr uint64_t kFull = 7, kHalf = 5;
+    TaaSighting sighting;
+    KeptTaa kept;
+    uint64_t frame = 0;
+    uint32_t stopped = 0;
+    bool running = false, wasOver = false;
+    // As RunDlssLocked asks the two, a frame at a time.
+    const auto step = [&](uint64_t picked, bool found) {
+        ++frame;
+        if (found) sighting.Found(picked);
+        const bool hidden = sighting.Hidden(frame, picked, found, false, true);
+        CHECK(hidden == sighting.Hidden(frame, picked, found, false, true));   // captured twice in a frame: the same answer
+        const bool waits = (found || hidden) && !kept.over;
+        if (!found && (!hidden || kept.over)) {
+            if (!hidden) kept.Unseen();
+        } else kept.Update(waits, 2560, 1440);
+        if (running && waits) ++stopped;
+        running = !waits;
+        wasOver = wasOver || kept.over;
+        return hidden;
+    };
+    CHECK(!step(kHalf, false) && running);   // never found so far: nothing to wait for
+    for (int turn = 0; turn < 4; ++turn) {
+        for (int i = 0; i < 145; ++i) CHECK(!step(kFull, true));
+        for (int i = 0; i < 52; ++i) CHECK(step(kHalf, false));
+    }
+    CHECK(wasOver && kept.over && running && stopped == 1);
+    // A camera that stands still keeps the other vectors picked for long: that says nothing about the pass either.
+    for (int turn = 0; turn < 3; ++turn) {
+        for (uint32_t i = 0; i < 4 * KeptTaa::kGone; ++i) step(kHalf, false);
+        for (int i = 0; i < 145; ++i) step(kFull, true);
+    }
+    CHECK(kept.over && running && stopped == 1);
+    // The game switched it off: the vectors it was found by are picked and show none.
+    for (uint32_t i = 0; i < KeptTaa::kGone; ++i) CHECK(!step(kFull, false));
+    CHECK(!kept.over && running);
+
+    // The pick that changes at the end of a frame counts for that frame and the next.
+    TaaSighting changed;
+    changed.Found(kFull);
+    CHECK(!changed.Hidden(1, kFull, true, false, true));
+    CHECK(changed.Hidden(2, kHalf, false, false, true) && changed.Hidden(3, kFull, false, false, true));
+    CHECK(!changed.Hidden(4, kFull, false, false, true));
+    CHECK(changed.Hidden(5, 0, false, false, true));          // none picked: no pass is looked at
+    CHECK(!changed.Hidden(6, kHalf, false, false, false));    // the texture it was found by is gone
+    // Left out when it was last found: DLSS has its place, and a gap is none of its business.
+    changed.Found(kFull);
+    CHECK(!changed.Hidden(7, kFull, true, true, true) && !changed.Hidden(8, kHalf, false, false, true));
+}
+
+// kcdcamera.1: the frame's camera has square pixels where one of them does.
+void TestChooseSceneCamera()
+{
+    struct Seen { SceneCamera camera; uint32_t draws; bool held; };
+    const auto camera = [](double pixels) {
+        SceneCamera made;
+        made.found = true;
+        made.pixelShape = pixels;
+        return made;
+    };
+    const auto choose = [](const std::vector<Seen>& seen, bool knownSquare) {
+        return ChooseSceneCamera(uint32_t(seen.size()), knownSquare,
+            [&](uint32_t index) -> const SceneCamera& { return seen[index].camera; },
+            [&](uint32_t index) { return seen[index].draws; }, [&](uint32_t index) { return seen[index].held; });
+    };
+    CHECK(choose({}, false) == -1 && choose({}, true) == -1);
+    // As before among cameras of one kind: the most drawn, and on a tie the one held, else the first.
+    CHECK(choose({{camera(1.0), 10, false}, {camera(1.0), 30, false}, {camera(1.0), 20, true}}, true) == 1);
+    CHECK(choose({{camera(1.0), 30, false}, {camera(1.0), 30, true}}, true) == 1);
+    CHECK(choose({{camera(1.0), 30, false}, {camera(1.0), 30, false}}, true) == 0);
+    CHECK(choose({{camera(0.889), 10, false}, {camera(0.889), 30, false}}, false) == 1);
+    // Kingdom Come: the 90-degree one drew more, and was the one held.
+    CHECK(choose({{camera(0.889), 97, true}, {camera(1.0), 42, false}}, false) == 1);
+    CHECK(choose({{camera(1.0), 42, false}, {camera(0.889), 97, true}}, true) == 0);
+    // Alone in a frame it is no camera once the game's is known, and still the only one before (a game that stretches).
+    CHECK(choose({{camera(0.889), 97, false}}, true) == -1 && choose({{camera(0.889), 97, false}}, false) == 0);
+    // One that drew next to nothing (a hand's, a map's) does not outweigh the scene's.
+    CHECK(choose({{camera(1.15), 800, false}, {camera(1.0), 99, false}}, false) == 0);
+    CHECK(choose({{camera(1.15), 800, false}, {camera(1.0), 100, false}}, false) == 1);
+    // Render sizes are whole pixels: 1366x768, and 1680x948 for a 1680x945 window, are square enough.
+    CHECK(SquarePixels(camera(1366.0 / 768.0 / (16.0 / 9.0))) && SquarePixels(camera(945.0 / 948.0)));
+    CHECK(!SquarePixels(camera(0.889)) && !SquarePixels(camera(1.0 / 0.889)) && !SquarePixels(SceneCamera{}));
+    // And it is what the shape test lets through: a lens of 0.5 across and 1 up over a 16:9 scene.
+    {
+        const float values[16] = {0.5f, 0.0f, 0.0f, 2.0f, 0.0f, 1.0f, 0.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 5.0f};
+        const SceneCamera found = SceneCameraAt(values, 16, 0, false, 2560, 1440);
+        CHECK(found.found && Close(CameraFovDegrees(found), 90.0, 1e-3) && Close(found.pixelShape, 0.8889, 1e-3) && !SquarePixels(found));
+    }
+}
+
+// depthpad.1: the picture's part of scene targets that are rounded up to whole blocks.
+void TestPaddedPicture()
+{
+    CHECK(PaddedPicture(1680, 948, 1680, 945));      // Elden Ring, borderless at 1680x945
+    CHECK(PaddedPicture(1368, 768, 1366, 768) && PaddedPicture(1376, 768, 1366, 768));   // blocks of 4 or 8, and of 16
+    CHECK(PaddedPicture(1920, 1088, 1920, 1080));    // blocks of 16
+    CHECK(!PaddedPicture(1920, 1080, 1920, 1080));   // nothing to cut
+    CHECK(!PaddedPicture(1680, 946, 1680, 945) && !PaddedPicture(1680, 956, 1680, 945));
+    CHECK(!PaddedPicture(1368, 784, 1366, 768));     // not one block size for both
+    CHECK(!PaddedPicture(1280, 720, 1920, 1080) && !PaddedPicture(1920, 1080, 1280, 720));   // a scene of another size
+    CHECK(!PaddedPicture(1680, 944, 1680, 945) && !PaddedPicture(8, 8, 0, 0));
 }
 
 // indiefix.2: scene targets drawn in turns.
@@ -4946,6 +6161,73 @@ void UnityTestNdc(const double* m, const double* world, double& x, double& y, do
     d = clip[2] / clip[3];
 }
 
+// God of War's constants of a view (camerawrites.1; its shaders name them): view, invView, proj, invViewProjNoZReproj, viewProj,
+// invViewProj and previousViewProj, each a row after a row, then the eye's places, sizes and times: 624 bytes. Every vertex
+// shader takes its place on the screen from viewProj, at float 64.
+std::vector<float> GodOfWarView(const UnityTestCamera& before, const UnityTestCamera& now, uint32_t width, uint32_t height)
+{
+    double p[16], v[16], vInverse[16], vp[16], vpInverse[16], old[16], oldView[16], oldProduct[16];
+    UnityTestProjection(now, width, height, true, p);
+    UnityTestView(now, v);
+    UnityTestMultiply(p, v, vp);
+    UnityTestProjection(before, width, height, true, old);
+    UnityTestView(before, oldView);
+    UnityTestMultiply(old, oldView, oldProduct);
+    CHECK(Invert4(v, vInverse) && Invert4(vp, vpInverse));
+    std::vector<float> values(156, 0.0f);
+    const double* const matrices[7] = {v, vInverse, p, vpInverse, vp, vpInverse, oldProduct};
+    for (int which = 0; which < 7; ++which)
+        for (int k = 0; k < 16; ++k) values[size_t(which) * 16 + size_t(k)] = float(matrices[which][k]);
+    const double places[2][3] = {{before.x, before.y, before.z}, {now.x, now.y, now.z}};
+    for (int which = 0; which < 2; ++which)
+        for (int k = 0; k < 3; ++k) values[112 + size_t(which) * 4 + size_t(k)] = float(places[which][k]);
+    for (int k = 0; k < 3; ++k) values[120 + size_t(k)] = float(v[8 + k]);
+    for (int k = 0; k < 3; ++k) values[124 + size_t(k)] = float(places[1][k]);
+    values[128] = float(width);
+    values[129] = float(height);
+    values[130] = 1.0f / float(width);
+    values[131] = 1.0f / float(height);
+    values[140] = 12.5f;
+    values[141] = 1.0f / 60.0f;
+    values[142] = 1.0f;
+    values[151] = values[152] = values[153] = 0.8f;
+    values[155] = 1.0f;
+    return values;
+}
+
+void TestGodOfWarView()
+{
+    for (const uint32_t w : {1920u, 1152u})
+    {
+        const uint32_t h = w * 9 / 16;
+        const UnityTestCamera cameras[3] = {{10.0, -50.0, 300.0, 0.30, -0.20, 0.30, -0.20}, {10.2, -50.05, 300.3, 0.32, -0.21, -0.25, 0.40},
+            {10.4, -50.1, 300.6, 0.35, -0.22, 0.125, -0.45}};
+        const std::vector<float> first = GodOfWarView(cameras[0], cameras[1], w, h), second = GodOfWarView(cameras[1], cameras[2], w, h);
+        // The frame's camera and the one before's, in that order, and nothing else of the 39 places passes for one.
+        SceneCamera found[4], next[4];
+        CHECK(FindSceneCameras(first.data(), 156, w, h, found, 4) == 2 && FindSceneCameras(second.data(), 156, w, h, next, 4) == 2);
+        CHECK(found[0].offset == 64 && !found[0].columns && !found[0].turnOnly && found[0].form == CameraForm::eProduct);
+        CHECK(found[1].offset == 96 && !found[1].columns);
+        CHECK(Close(found[0].jitterX, -0.25, 2e-3) && Close(found[0].jitterY, 0.40, 2e-3) && Close(CameraFovDegrees(found[0]), 90.0, 1e-3));
+        // Both were bound for the same draws: the first is the frame's, and stays it once it is the place known.
+        const auto choose = [](const SceneCamera (&of)[4], uint32_t held) {
+            return ChooseSceneCamera(2, true, [&](uint32_t index) -> const SceneCamera& { return of[index]; }, [](uint32_t) { return 630u; },
+                [&](uint32_t index) { return of[index].offset == held; }, held != 0);
+        };
+        CHECK(choose(found, 0) == 0 && choose(next, 64) == 0);
+        // What the game says the camera before was is what was read in the frame before.
+        CHECK(std::fabs(next[1].viewProjection[3] - found[0].viewProjection[3]) < 1e-3
+            && std::fabs(next[1].viewProjection[15] - found[0].viewProjection[15]) < 1e-3);
+        float camera[11]{}, turn[3]{};
+        CHECK(CameraClipToPrevClip(found[0], next[0], camera) && CameraTurn(found[0], next[0], turn));
+        CHECK(CameraTurnPixels(camera, w, h) > 1.0);
+        // A camera that stands still is there twice, and is one.
+        const std::vector<float> still = GodOfWarView(cameras[1], cameras[1], w, h);
+        SceneCamera twice[4];
+        CHECK(FindSceneCameras(still.data(), 156, w, h, twice, 4) == 2 && SameSceneCamera(twice[0], twice[1]));
+    }
+}
+
 void TestSceneCamera()
 {
     constexpr uint32_t w = 1280, h = 720;
@@ -5113,18 +6395,18 @@ void TestSceneCamera()
     // What is no camera: a product whose z does not follow w, a number that is not one, a bare projection (no view moves
     // the world), UnityPerCameraRare's four (a projection, its inverse, and two transforms), too short a buffer, or none.
     {
-        std::vector<float> broken = first;
+        std::vector<float> broken = stale;
         broken[68 + 1 * 4 + 2] += 0.5f;   // the product's z row, y (by columns: column 1, row 2)
         CHECK(!FindSceneCamera(broken.data(), uint32_t(broken.size()), w, h).found);
-        broken = first;
+        broken = stale;
         broken[68 + 5] = std::numeric_limits<float>::quiet_NaN();
         CHECK(!FindSceneCamera(broken.data(), uint32_t(broken.size()), w, h).found);
         // unityview.3: a lens no game draws with (Subnautica's stale neighbours read as rows passed for a 179-degree
         // camera), and pixels three times taller than wide.
-        broken = first;
+        broken = stale;
         for (const uint32_t at : {68u + 1u, 68u + 5u, 68u + 9u, 68u + 13u}) broken[at] *= 0.005f;   // the y row
         CHECK(!FindSceneCamera(broken.data(), uint32_t(broken.size()), w, h).found);
-        broken = first;
+        broken = stale;
         for (const uint32_t at : {68u, 72u, 76u, 80u}) broken[at] *= 3.0f;   // the x row
         CHECK(!FindSceneCamera(broken.data(), uint32_t(broken.size()), w, h).found);
         double p[16], inverseP[16], v[16], inverseV[16];
@@ -5139,11 +6421,209 @@ void TestSceneCamera()
                 for (int column = 0; column < 4; ++column)
                     rare[size_t(which) * 16 + size_t(column) * 4 + size_t(row)] = float(matrices[which][row * 4 + column]);
         CHECK(!FindSceneCamera(rare.data(), 64, w, h).found);
-        CHECK(!FindSceneCamera(first.data(), 80, w, h).found);   // ends before the product
+        CHECK(!FindSceneCamera(stale.data(), 80, w, h).found);   // ends before the product
         CHECK(!FindSceneCamera(nullptr, 92, w, h).found);
         CHECK(!FindSceneCamera(first.data(), uint32_t(first.size()), 0, h).found);
         float c[11]{};
         CHECK(!CameraClipToPrevClip(SceneCamera{}, a, c));
+    }
+}
+
+// camerasolve.1: a camera stored as a projection and a view beside each other, and one that only turns.
+void TestCameraForms()
+{
+    constexpr uint32_t w = 1280, h = 720;
+    const UnityTestCamera before{10.0, -50.0, 300.0, 0.30, -0.20, 0.30, -0.20};
+    const UnityTestCamera now{10.2, -50.05, 300.3, 0.32, -0.21, -0.25, 0.40};
+    const auto put = [](std::vector<float>& values, uint32_t at, const double* m, bool columns) {
+        for (int row = 0; row < 4; ++row)
+            for (int column = 0; column < 4; ++column) values[at + size_t(columns ? column * 4 + row : row * 4 + column)] = float(m[row * 4 + column]);
+    };
+    const auto moves = [](const SceneCamera& from, const SceneCamera& to, const SceneCamera& fromPair, const SceneCamera& toPair) {
+        float one[11]{}, other[11]{};
+        CHECK(CameraClipToPrevClip(from, to, one) && CameraClipToPrevClip(fromPair, toPair, other));
+        for (int k = 0; k < 11; ++k) CHECK(Close(one[k], other[k], 2e-4 * (1.0 + std::fabs(double(one[k])))));
+    };
+    // Unity's buffer without its product: its projection and its view, in the camera's stead, both ways round and both ways
+    // stored. With the product there, that is the one camera of the buffer (TestSceneCamera).
+    const std::vector<float> first = UnityPerFrame(before, w, h), second = UnityPerFrame(now, w, h);
+    const SceneCamera a = FindSceneCamera(first.data(), uint32_t(first.size()), w, h), b = FindSceneCamera(second.data(), uint32_t(second.size()), w, h);
+    CHECK(a.form == CameraForm::eProduct && !a.turnOnly && Close(a.focalY, 1.0, 1e-5) && Close(a.focalX, 720.0 / 1280.0, 1e-5));
+    for (int order = 0; order < 4; ++order)
+    {
+        const bool columns = (order & 1) != 0, viewFirst = (order & 2) != 0;
+        std::vector<float> pairs[2] = {std::vector<float>(60, 0.25f), std::vector<float>(60, 0.25f)};
+        for (int which = 0; which < 2; ++which)
+        {
+            double p[16], v[16];
+            UnityTestProjection(which ? now : before, w, h, true, p);
+            UnityTestView(which ? now : before, v);
+            put(pairs[which], 12, viewFirst ? v : p, columns);
+            put(pairs[which], 28, viewFirst ? p : v, columns);
+        }
+        const SceneCamera pa = FindSceneCamera(pairs[0].data(), 60, w, h), pb = FindSceneCamera(pairs[1].data(), 60, w, h);
+        CHECK(pa.found && pb.found && pa.offset == 12 && pa.columns == columns && !pa.turnOnly
+            && pa.form == (viewFirst ? CameraForm::eViewProjection : CameraForm::eProjectionView));
+        CHECK(Close(pa.jitterX, 0.30, 1e-3) && Close(pa.jitterY, -0.20, 1e-3) && Close(CameraFovDegrees(pa), 90.0, 1e-3));
+        moves(a, b, pa, pb);
+        // Read again where it was found, by itself.
+        const SceneCamera again = SceneCameraAt(pairs[0].data() + pa.offset, CameraFloats(pa.form), 0, pa.columns, w, h, pa.form);
+        CHECK(again.found && SameSceneCamera(again, pa) && CameraFloats(pa.form) == 32 && CameraFloats(CameraForm::eProduct) == 16);
+        CHECK(!FindSceneCamera(pairs[0].data(), 40, w, h).found);   // the second one cut off
+    }
+    // Elden Ring's scene (its log, 6 Dec 2026): the view, then the projection, a row after a row, the depth reversed. Read across
+    // the two by columns it made a camera that never moved, its depth a constant below 0.
+    {
+        std::vector<float> values(64, 0.0f);
+        const double yaw = 0.7, pitch = 0.2;
+        const double forward[3] = {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
+        const double right[3] = {std::cos(yaw), 0.0, -std::sin(yaw)};
+        const double up[3] = {forward[1] * right[2] - forward[2] * right[1], forward[2] * right[0] - forward[0] * right[2],
+            forward[0] * right[1] - forward[1] * right[0]};
+        const double view[16] = {right[0], right[1], right[2], 41.0, up[0], up[1], up[2], -7.5, forward[0], forward[1], forward[2], 12.0,
+            0.0, 0.0, 0.0, 1.0};
+        const double projection[16] = {1.2634, 0.0, 0.0, 0.0, 0.0, 2.24604, 0.0, 0.0, 0.0, 0.0, -5.007e-06, 0.0500673, 0.0, 0.0, 1.0, 0.0};
+        put(values, 0, view, false);
+        put(values, 16, projection, false);
+        SceneCamera found[4];
+        CHECK(FindSceneCameras(values.data(), 64, 1920, 1080, found, 4) == 1);
+        CHECK(found[0].found && found[0].offset == 0 && !found[0].columns && found[0].form == CameraForm::eViewProjection
+            && Close(CameraFovDegrees(found[0]), 48.0, 0.01) && Close(found[0].pixelShape, 1.0, 1e-3));
+        CHECK(!SceneCameraAt(values.data(), 64, 12, true, 1920, 1080).found);
+    }
+    // A camera kept at the origin: found where there is no other, no ClipToPrevClip, and its turn is the whole camera's.
+    {
+        UnityTestCamera beforeAtOrigin = before, nowAtOrigin = now;
+        beforeAtOrigin.x = beforeAtOrigin.y = beforeAtOrigin.z = nowAtOrigin.x = nowAtOrigin.y = nowAtOrigin.z = 0.0;
+        double p[16], v[16], vp[16];
+        std::vector<float> values[2] = {std::vector<float>(16), std::vector<float>(16)};
+        for (int which = 0; which < 2; ++which)
+        {
+            UnityTestProjection(which ? now : before, w, h, true, p);
+            UnityTestView(which ? nowAtOrigin : beforeAtOrigin, v);
+            UnityTestMultiply(p, v, vp);
+            put(values[which], 0, vp, true);
+        }
+        const SceneCamera oa = FindSceneCamera(values[0].data(), 16, w, h), ob = FindSceneCamera(values[1].data(), 16, w, h);
+        CHECK(oa.found && ob.found && oa.turnOnly && ob.turnOnly && Close(oa.jitterX, 0.30, 1e-3) && Close(oa.focalY, 1.0, 1e-5));
+        float c[11]{}, turn[3]{}, whole[3]{};
+        CHECK(!CameraClipToPrevClip(oa, ob, c) && !CameraClipToPrevClip(a, ob, c) && !CameraClipToPrevClip(oa, b, c));
+        CHECK(CameraTurn(oa, ob, turn) && CameraTurn(a, b, whole));
+        for (int k = 0; k < 3; ++k) CHECK(Close(turn[k], whole[k], 1e-5));
+        CHECK(std::fabs(turn[1]) > 0.01f);
+        // The turn moves places far away as the whole camera's ClipToPrevClip does: r' = R r, r = (x / fx, y / fy, 1).
+        CHECK(CameraClipToPrevClip(a, b, c));
+        const double angle = std::sqrt(double(turn[0]) * turn[0] + double(turn[1]) * turn[1] + double(turn[2]) * turn[2]);
+        for (const auto& place : {std::array<double, 2>{0.0, 0.0}, std::array<double, 2>{0.8, -0.7}, std::array<double, 2>{-0.6, 0.5}})
+        {
+            const double ray[3] = {place[0] / b.focalX, place[1] / b.focalY, 1.0};
+            const double axis[3] = {turn[0] / angle, turn[1] / angle, turn[2] / angle};
+            const double along = axis[0] * ray[0] + axis[1] * ray[1] + axis[2] * ray[2];
+            const double across[3] = {axis[1] * ray[2] - axis[2] * ray[1], axis[2] * ray[0] - axis[0] * ray[2], axis[0] * ray[1] - axis[1] * ray[0]};
+            double was[3];
+            for (int k = 0; k < 3; ++k) was[k] = ray[k] * std::cos(angle) + across[k] * std::sin(angle) + axis[k] * along * (1.0 - std::cos(angle));
+            const double cw = c[8] * place[0] + c[9] * place[1] + 1.0;   // the depth reversed: 0 is the far plane
+            CHECK(Close((c[0] * place[0] + c[1] * place[1] + c[3]) / cw, b.focalX * was[0] / was[2], 5e-4));
+            CHECK(Close((c[4] * place[0] + c[5] * place[1] + c[7]) / cw, b.focalY * was[1] / was[2], 5e-4));
+        }
+        // The rows counted the other way: the turn about the height stays, the other two turn over. Twice is nothing.
+        float mirrored[3] = {turn[0], turn[1], turn[2]};
+        MirrorCameraTurn(mirrored);
+        CHECK(mirrored[0] == -turn[0] && mirrored[1] == turn[1] && mirrored[2] == -turn[2]);
+        // No turn at all, and one of another view.
+        CHECK(CameraTurn(oa, oa, turn) && Close(turn[0], 0.0, 1e-6) && Close(turn[1], 0.0, 1e-6) && Close(turn[2], 0.0, 1e-6));
+        const UnityTestCamera elsewhere{10.0, -50.0, 300.0, 1.8, -0.20, 0.0, 0.0};
+        const std::vector<float> cut = UnityPerFrame(elsewhere, w, h);
+        CHECK(!CameraTurn(a, FindSceneCamera(cut.data(), uint32_t(cut.size()), w, h), turn) && !CameraTurn(SceneCamera{}, a, turn));
+        // Beside a camera that says where it is, it is not listed; a bare projection still is none.
+        std::vector<float> both = values[0];
+        both.insert(both.end(), first.begin() + 68, first.begin() + 84);
+        SceneCamera found[4];
+        CHECK(FindSceneCameras(both.data(), 32, w, h, found, 4) == 1 && !found[0].turnOnly && SameSceneCamera(found[0], a));
+        std::vector<float> bare(16);
+        UnityTestProjection(before, w, h, true, p);
+        put(bare, 0, p, true);
+        CHECK(!FindSceneCamera(bare.data(), 16, w, h).found);
+        // Which is the frame's: one that only turns where there is no other, and not once the game's camera is known to move.
+        const SceneCamera seen[2] = {oa, a};
+        const uint32_t draws[2] = {900, 10};
+        const auto choose = [&](uint32_t count, bool knownMoves) {
+            return ChooseSceneCamera(count, false, [&](uint32_t index) -> const SceneCamera& { return seen[index]; },
+                [&](uint32_t index) { return draws[index]; }, [](uint32_t) { return false; }, knownMoves);
+        };
+        CHECK(choose(2, false) == 1 && choose(1, false) == 0 && choose(1, true) == -1);
+    }
+}
+
+// camerasolve.1: a camera in a standard depth and in nearness, how sure the lens is, and what is left out for it.
+void TestCameraSolve()
+{
+    // The two forms move a place alike, and each is the other's other.
+    const float standing[11] = {1.01f, 0.02f, -0.6f, 0.63f, -0.01f, 0.99f, 0.1f, -0.12f, 0.03f, -0.02f, 0.4f};
+    float nearness[11]{}, back[11]{};
+    CHECK(MirrorCameraDepth(standing, nearness) && MirrorCameraDepth(nearness, back));
+    for (int k = 0; k < 11; ++k) CHECK(Close(back[k], standing[k], 1e-5));
+    for (const double d : {0.0, 0.5, 0.97, 1.0})
+        for (const double x : {-0.7, 0.4})
+        {
+            const double y = 0.3, n = 1.0 - d;
+            const double w = standing[8] * x + standing[9] * y + standing[10] * d + 1.0, wn = nearness[8] * x + nearness[9] * y + nearness[10] * n + 1.0;
+            CHECK(Close((standing[0] * x + standing[1] * y + standing[2] * d + standing[3]) / w,
+                (nearness[0] * x + nearness[1] * y + nearness[2] * n + nearness[3]) / wn, 1e-5));
+            CHECK(Close((standing[4] * x + standing[5] * y + standing[6] * d + standing[7]) / w,
+                (nearness[4] * x + nearness[5] * y + nearness[6] * n + nearness[7]) / wn, 1e-5));
+        }
+    // A camera that went back past the near plane: turned over it is still one for the shaders, and none for the generator.
+    float past[11]{};
+    std::memcpy(past, standing, sizeof(past));
+    past[10] = -1.6f;
+    CHECK(!MirrorCameraDepth(past, back) && MirrorCameraDepth(past, back, true));
+    // Exactly at it there is nothing to divide by. Volatile: the compiler sees the 0 otherwise and warns of the division that
+    // the function does not come to (C4723, an error here).
+    const volatile float at = -1.0f;
+    past[10] = at;
+    CHECK(!MirrorCameraDepth(past, back, true));
+
+    // The estimate is steady once the middle half of enough turns agree.
+    {
+        LensEstimate estimate;
+        LensSample sample;
+        sample.valid = true;
+        for (uint32_t index = 0; index < 23; ++index) {
+            sample.fovY = 0.9 + 0.001 * double(index % 5);
+            estimate.Add(sample);
+        }
+        CHECK(!estimate.Steady());
+        estimate.Add(sample);
+        CHECK(estimate.Steady());
+        for (uint32_t index = 0; index < kLensSamples; ++index) {
+            sample.fovY = index % 2 ? 0.9 : 1.1;
+            estimate.Add(sample);
+        }
+        CHECK(estimate.Known() && !estimate.Steady());
+    }
+    // A lens refused on more than half of 60 frames rests, twice as long the next time; the others go on.
+    {
+        LensTrust trust;
+        CHECK(!trust.Usable(LensSource::eNone, 1000) && trust.Usable(LensSource::eUnity, 1000));
+        for (uint32_t frame = 0; frame < 59; ++frame) CHECK(!trust.Add(LensSource::eUnity, 1000 + frame, 1, 1));
+        CHECK(trust.Add(LensSource::eUnity, 1059, 1, 1));
+        CHECK(!trust.Usable(LensSource::eUnity, 1658) && trust.Usable(LensSource::eUnity, 1659) && trust.Usable(LensSource::eGame, 1100));
+        CHECK(trust.Add(LensSource::eUnity, 2000, 60, 31) && trust.restUntil[uint32_t(LensSource::eUnity)] == 3200);
+        CHECK(!trust.Add(LensSource::eGame, 2000, 60, 30) && trust.Usable(LensSource::eGame, 2001) && !trust.distrusts[uint32_t(LensSource::eGame)]);
+        CHECK(!trust.Add(LensSource::eNone, 2000, 60, 60) && !trust.Add(LensSource::eGame, 2000, 0, 0) && !trust.Add(LensSource::eGame, 2000, 1, 2));
+        CHECK(Same(LensSourceName(LensSource::eTurn), "game_turn") && Same(LensSourceName(LensSource::eEstimate), "estimate"));
+    }
+    // How far off the lower share of the counted places is.
+    {
+        uint64_t bins[kTruthBins]{};
+        CHECK(TruthWithin(bins, 0.5) < 0.0);
+        bins[0] = 100;
+        CHECK(Close(TruthWithin(bins, 0.5), 0.125, 1e-9) && Close(TruthWithin(bins, 1.0), 0.25, 1e-9));
+        bins[3] = 100;   // 1 to 2 pixels
+        CHECK(Close(TruthWithin(bins, 0.5), 0.25, 1e-9) && Close(TruthWithin(bins, 0.75), 1.5, 1e-9));
+        bins[7] = 200;   // over 16
+        CHECK(Close(TruthWithin(bins, 0.75), 24.0, 1e-9) && Close(TruthWithin(bins, 1.0), 32.0, 1e-9));
     }
 }
 
@@ -5686,7 +7166,7 @@ void TestCameraMatrix()
     // x' = (1.01 x + 0.002 y + 0.01) / w, y' = (-0.003 x + 0.99 y - 0.02) / w, w = 0.0005 x - 0.0004 y + 1.
     const float fit[11] = {1.01f, 0.002f, 0.0f, 0.01f, -0.003f, 0.99f, 0.0f, -0.02f, 0.0005f, -0.0004f, 0.0f};
     float to[16]{}, from[16]{};
-    CHECK(camera::FittedCamera(fit, false, to, from));
+    CHECK(camera::FittedCamera(fit, true, false, to, from));
     // Transposed: row r of the stored matrix is column r of the fit's (column vectors) matrix; z' = d.
     CHECK(Close(to[0], 1.01) && Close(to[4], 0.002) && Close(to[12], 0.01));
     CHECK(Close(to[1], -0.003) && Close(to[5], 0.99) && Close(to[13], -0.02));
@@ -5707,7 +7187,7 @@ void TestCameraMatrix()
     }
     // Screen copies: S M S with S = diag(1, -1, 1, 1), so the entries with exactly one index 1 change sign.
     float screen[16]{}, screenFrom[16]{};
-    CHECK(camera::FittedCamera(fit, true, screen, screenFrom));
+    CHECK(camera::FittedCamera(fit, true, true, screen, screenFrom));
     bool mirrored = true;
     for (int r = 0; r < 4; ++r)
         for (int k = 0; k < 4; ++k)
@@ -5717,7 +7197,40 @@ void TestCameraMatrix()
     CHECK(NearIdentity(product, 1e-5));
     // No inverse: nothing is written as a camera motion.
     const float flat[11]{};
-    CHECK(!camera::FittedCamera(flat, false, to, from));
+    CHECK(!camera::FittedCamera(flat, true, false, to, from) && !camera::FittedCamera(flat, false, false, to, from));
+
+    // skyrim.4: a camera that walks and turns between two frames, with either end of the depth far away (Skyrim's planes, and a
+    // reversed one's): what the matrix says of a point is where it was and how deep, near by and far off.
+    for (const bool inverted : {false, true})
+        for (const double walk : {0.2, -0.27, 0.0})
+            for (const double turn : {0.0, 0.03}) {
+                const double nearPlane = inverted ? 0.1 : 15.0, farPlane = inverted ? 1e7 : 353840.0;
+                const double a = inverted ? nearPlane / (nearPlane - farPlane) : farPlane / (farPlane - nearPlane);
+                const double b = inverted ? -farPlane * a : -nearPlane * a;
+                const double lens[16] = {1.19, 0.0, 0.0, 0.0, 0.0, 2.12, 0.0, 0.0, 0.0, 0.0, a, b, 0.0, 0.0, 1.0, 0.0};
+                const double step[16] = {std::cos(turn), 0.0, std::sin(turn), 0.1 * walk * nearPlane, 0.0, 1.0, 0.0, 0.0,
+                    -std::sin(turn), 0.0, std::cos(turn), walk * nearPlane, 0.0, 0.0, 0.0, 1.0};
+                double inverse[16], half[16], whole[16];
+                CHECK(Invert4(lens, inverse));
+                Multiply4(step, inverse, half);
+                Multiply4(lens, half, whole);
+                float seen[11]{};
+                constexpr int places[11] = {0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14};
+                for (int k = 0; k < 11; ++k) seen[k] = float(whole[places[k]] / whole[15]);
+                CHECK(camera::FittedCamera(seen, inverted, false, to, from));
+                Multiply(to, from, product);
+                CHECK(NearIdentity(product, 1e-4));
+                for (const double away : {6.0, 20.0, 70.0, 2000.0}) {
+                    const double point[4] = {0.4, -0.3, a + b / (away * nearPlane), 1.0};
+                    double before[4]{}, told[4]{};
+                    for (int k = 0; k < 4; ++k)
+                        for (int r = 0; r < 4; ++r) {
+                            before[k] += whole[k * 4 + r] * point[r];
+                            told[k] += double(to[r * 4 + k]) * point[r];
+                        }
+                    for (int k = 0; k < 3; ++k) CHECK(Close(told[k] / told[3], before[k] / before[3], 2e-4));
+                }
+            }
 
     for (bool inverted : {false, true}) {
         for (float fov : {camera::kVerticalFov, 1.2f, 0.0f}) {
@@ -5758,11 +7271,99 @@ void TestLayoutMemory()
     CHECK(!memory.Follow(0, 1300));
     memory.Restart(two);
     CHECK(!memory.Has(one) && memory.Has(two));
+    memory.Again(2000);   // choicehold.1
+    CHECK(memory.Recheck(2119) && !memory.Recheck(2120) && !memory.Follow(two, 2130));
+
+    // sizecarry.1: Titanfall 2 from Quality to DLAA and back. The first frame at the other size has no pass identified,
+    // the next one has the pass the texture is known from.
+    const uint64_t unseen = ReadingSignature(2, 0, DXGI_FORMAT_R32G8X24_TYPELESS, true, false);
+    CHECK(LayoutMemory::PassKnown(one) && !LayoutMemory::PassKnown(unseen) && !LayoutMemory::PassKnown(0) && unseen != one);
+    LayoutMemory sizes;
+    sizes.Restart(one);
+    for (uint64_t frame = 3000; frame < 6000; frame += 1000) {
+        CHECK(sizes.Carries(one, unseen));
+        sizes.Carry(one, unseen, frame);
+        CHECK(sizes.Recheck(frame) && sizes.Recheck(frame + 119) && !sizes.Recheck(frame + 120));
+        CHECK(LayoutMemory::Follows(true, unseen, one) && !sizes.Follow(one, frame + 1));
+    }
+    // The size changes again before the pass is identified.
+    CHECK(sizes.Carries(unseen, one) && sizes.Carries(unseen, unseen));
+    // In the pass it was in, or in another it was seen in, the proof goes along without the closer look.
+    sizes.Carry(one, one, 7000);
+    CHECK(sizes.Carries(one, one) && !sizes.Recheck(7000));
+    CHECK(!sizes.Carries(one, two));                // a pass that is known, and new to the texture, proves itself
+    CHECK(sizes.Follow(two, 8000) && sizes.Carries(one, two) && sizes.Carries(two, one));
+    sizes.Carry(one, two, 9000);
+    CHECK(!sizes.Recheck(9000));
+    // Another route proves itself, identified or not, and so does a texture without a layout before.
+    CHECK(!sizes.Carries(one, route) && !sizes.Carries(one, ReadingSignature(1, 0, DXGI_FORMAT_R32G8X24_TYPELESS, true, false)));
+    CHECK(!sizes.Carries(0, one) && !sizes.Carries(one, 0));
 
     // Near places are the world once the game's camera was used for long enough; one that is distrusted within a round
     // of votes never gets there, one distrusted once in a long run does.
     CHECK(!WorldNear(0, 0) && !WorldNear(59, 0) && WorldNear(60, 0));
     CHECK(!WorldNear(60, 1) && !WorldNear(240, 4) && WorldNear(700, 1));
+}
+
+// choicehold.1: a velocity texture that comes back as it went takes its proof up again, and one that changed does not.
+void TestProofMemory()
+{
+    Hypothesis set[kMaxHypotheses]{};
+    const uint32_t count = BuildHypotheses(DXGI_FORMAT_R16G16_UNORM, set);
+    const uint64_t one = ReadingSignature(2, 0xb0ea66676b4ab0baull, DXGI_FORMAT_R32G8X24_TYPELESS, true, false);
+    const uint64_t two = ReadingSignature(2, 0xda4f3b7db0f26921ull, DXGI_FORMAT_R32G8X24_TYPELESS, true, false);
+    const uint64_t route = ReadingSignature(1, 0xb0ea66676b4ab0baull, DXGI_FORMAT_R32G8X24_TYPELESS, true, false);
+    Audit audit, out;
+    audit.Start(count, set);
+    for (uint32_t pair = 0; pair < kMinAuditPairs; ++pair) audit.Add(Pair(4000, 10.0, 2, 0.4));
+    CHECK(audit.State() == AuditState::eProven && audit.Best() == 2u && audit.FlipKnown());
+
+    const ProofMemory::Texture vectors{7, 1920, 1080, DXGI_FORMAT_R16G16_UNORM, one, Bias::eNone};
+    ProofMemory memory;
+    CHECK(!memory.Take(vectors, out));
+    // Back, in another render layout of the same route: once, as it was.
+    ProofMemory::Texture changed = vectors;
+    changed.layout = two;
+    memory.Keep(vectors, audit);
+    CHECK(memory.Take(changed, out) && out.State() == AuditState::eProven && out.Best() == 2u && out.FlipKnown());
+    CHECK(!memory.Take(changed, out));
+    // What it held is something else now: dropped within the watch's windows.
+    for (uint32_t pair = 0; pair < kLostWindows * kWatchWindowPairs; ++pair) out.Add(Pair(4000, 10.0, 2, 1.2));
+    CHECK(out.State() == AuditState::eLearning);
+
+    // Another size, format, set of readings or route: not the same any more, and what was kept goes.
+    ProofMemory::Texture others[4]{vectors, vectors, vectors, vectors};
+    others[0].width = 1280;
+    others[1].format = DXGI_FORMAT_R8G8_UNORM;
+    others[2].own = Bias::eDunia;
+    others[3].layout = route;
+    for (const ProofMemory::Texture& other : others)
+    {
+        memory.Keep(vectors, audit);
+        CHECK(!memory.Take(other, out) && !memory.Take(vectors, out));
+    }
+    // Another texture's return leaves it alone.
+    changed = vectors;
+    changed.key = 8;
+    memory.Keep(vectors, audit);
+    CHECK(!memory.Take(changed, out) && memory.Take(vectors, out));
+    // Nothing is kept without a proof, or of no texture.
+    Audit learning;
+    learning.Start(count, set);
+    memory.Keep(vectors, learning);
+    memory.Keep(ProofMemory::Texture{}, audit);
+    CHECK(!memory.Take(vectors, out) && !memory.Take(ProofMemory::Texture{}, out));
+    // The four that went last.
+    for (uint64_t key = 1; key <= 5; ++key)
+    {
+        changed.key = key;
+        memory.Keep(changed, audit);
+    }
+    for (uint64_t key = 1; key <= 5; ++key)
+    {
+        changed.key = key;
+        CHECK(memory.Take(changed, out) == (key > 1));
+    }
 }
 
 // slowspells.1: the buffers the camera is in are learnt, copied alone, and learnt again when it leaves them.
@@ -5825,8 +7426,328 @@ void TestCameraOwners()
     CHECK(std::fabs(spans.total - 320.0) < 1e-9 && std::fabs(spans.own - 98.0) < 1e-9);
 }
 
+// feeddynamic.1: a game of made-up costs: what a frame takes on the card whatever its size, what all of its pixels take, and
+// what the processor takes. A new size is there two frames later, and the driver tells the card's load every 0.2 s.
+struct PlayedGame
+{
+    scene_feed::dynamic_size::Size size;
+    scene_feed::dynamic_size::Route route = scene_feed::dynamic_size::Route::eSteps;
+    double now = 100.0, readAt = 100.0, busyMs = 0.0, spanMs = 0.0, ms = 0.0;
+    uint32_t shown = 0, coming = 0, moves = 0;
+    bool refusesDeep = false;
+
+    void Play(double seconds, double fixed, double pixels, double processor = 5.0, bool upscaled = true)
+    {
+        for (const double until = now + seconds; now < until;) {
+            const uint32_t before = size.Percent();
+            scene_feed::dynamic_size::Size::Seen seen;
+            seen.ms = ms;
+            seen.now = now;
+            seen.follows = shown && shown == before;
+            seen.refused = refusesDeep && shown == 33;
+            seen.upscaled = upscaled && !seen.refused;
+            if (size.Frame(route, seen) && before) ++moves;
+            shown = coming ? coming : size.Percent();
+            coming = size.Percent();
+            const double part = scene_feed::dynamic_size::Scale(shown ? shown : 100);
+            const double card = fixed + pixels * part * part;
+            ms = (std::max)(card, processor);
+            now += ms / 1000.0;
+            busyMs += card;
+            spanMs += ms;
+            if (now - readAt >= 0.2) {
+                size.Reading(busyMs / spanMs, now);
+                busyMs = spanMs = 0.0;
+                readAt = now;
+            }
+        }
+    }
+};
+
+// skyrim.3: Skyrim's constants of a frame (720 bytes): the view, the projection, their product, the same without the jitter, the frame
+// before's, and the inverses, each a row after a row; then places and sizes. The camera stands at the origin, the world is moved.
+std::vector<float> SkyrimFrame(double yaw, double pitch, double jitterX, double jitterY, double nearPlane)
+{
+    constexpr double wide = 3840.0, high = 2160.0, farPlane = 353840.0;
+    const double up = 1.0 / std::tan(50.53 * 3.14159265358979323846 / 360.0), across = up * high / wide;
+    const double view[16] = {std::cos(yaw), -std::sin(yaw), 0.0, 0.0,
+        -std::sin(yaw) * std::sin(pitch), -std::cos(yaw) * std::sin(pitch), std::cos(pitch), 0.0,
+        std::sin(yaw) * std::cos(pitch), std::cos(yaw) * std::cos(pitch), std::sin(pitch), 0.0, 0.0, 0.0, 0.0, 1.0};
+    const double still[16] = {across, 0.0, 0.0, 0.0, 0.0, up, 0.0, 0.0, 0.0, 0.0, farPlane / (farPlane - nearPlane),
+        -nearPlane * farPlane / (farPlane - nearPlane), 0.0, 0.0, 1.0, 0.0};
+    double moved[16], product[16], plain[16], inverses[5][16];
+    std::memcpy(moved, still, sizeof(moved));
+    moved[2] = 2.0 * jitterX / wide;
+    moved[6] = 2.0 * jitterY / high;
+    Multiply4(moved, view, product);
+    Multiply4(still, view, plain);
+    CHECK(Invert4(still, inverses[0]) && Invert4(view, inverses[1]) && Invert4(product, inverses[2]) && Invert4(moved, inverses[3]));
+    const double* const matrices[10] = {view, moved, product, plain, plain, still, inverses[0], inverses[1], inverses[2], inverses[3]};
+    std::vector<float> values(180, 1.0f);
+    for (size_t which = 0; which < 10; ++which)
+        for (size_t k = 0; k < 16; ++k) values[which * 16 + k] = float(matrices[which][k]);
+    return values;
+}
+
+void TestSkyrimCamera()
+{
+    const double looks[4][2] = {{0.7, -0.1}, {0.0, 0.0}, {-2.2, 0.35}, {0.70001, -0.1}};
+    for (const auto& look : looks)
+        for (const double jitter : {0.0, 0.375})
+            for (const double nearPlane : {15.0, 5.0})
+            {
+                const std::vector<float> values = SkyrimFrame(look[0], look[1], jitter, -0.5 * jitter, nearPlane);
+                SceneCamera found[4];
+                const uint32_t count = FindSceneCameras(values.data(), uint32_t(values.size()), 3840, 2160, found, 4);
+                // The product of the frame, its twin without the jitter and the frame before's; then the view with the projection
+                // behind it, which is the first again. Each turns and does not move.
+                CHECK(count == 4 && found[0].offset == 32 && found[1].offset == 48 && found[2].offset == 64 && found[3].offset == 0);
+                CHECK(found[0].form == CameraForm::eProduct && found[3].form == CameraForm::eViewProjection
+                    && SameSceneCamera(found[0], found[3]));
+                for (uint32_t which = 0; which < count; ++which)
+                    CHECK(!found[which].columns && found[which].turnOnly && Close(CameraFovDegrees(found[which]), 50.53, 1e-3));
+                CHECK(Close(found[0].jitterX, jitter, 2e-3) && Close(found[0].jitterY, 0.5 * jitter, 2e-3));
+                // Across the view and the projection there is no camera, jitter or none.
+                CHECK(!SceneCameraAt(values.data(), uint32_t(values.size()), 12, true, 3840, 2160).found);
+            }
+    // A camera on an axis that does move is still one: a hall seen along it, three units up.
+    double projection[16] = {1.0, 0.0, 0.0, 0.0, 0.0, 16.0 / 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 1.0, 0.0};
+    const double hall[16] = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -3.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0, 0.0, 1.0};
+    double seen[16];
+    Multiply4(projection, hall, seen);
+    CHECK(SceneCameraOf(seen, 1920, 1080).found);
+}
+
+// creationplace.1: the same block with the eye's places, as Skyrim (180 floats) and Fallout 4 (188) lay it out.
+struct CreationView { double yaw, pitch, place[3], jitter; };
+std::vector<float> CreationFrame(const scene_feed::creation_policy::PlaceLayout& layout, const CreationView& before, const CreationView& now)
+{
+    const std::vector<float> of = SkyrimFrame(now.yaw, now.pitch, now.jitter, -0.5 * now.jitter, 15.0);
+    const std::vector<float> was = SkyrimFrame(before.yaw, before.pitch, 0.0, 0.0, 15.0);
+    std::vector<float> values(layout.floats, 1.0f);
+    std::copy(of.begin(), of.begin() + 48, values.begin());                                   // view, projection, product
+    std::copy(of.begin() + 48, of.begin() + 64, values.begin() + layout.plain);
+    std::copy(was.begin() + 48, was.begin() + 64, values.begin() + (layout.floats == 180 ? 64 : 148));
+    for (int k = 0; k < 3; ++k) values[layout.place + k] = float(now.place[k]);
+    for (int k = 0; k < 3; ++k) values[layout.before + k] = float(before.place[k]);
+    return values;
+}
+
+void TestCreationPlace()
+{
+    using namespace scene_feed::creation_policy;
+    // Places as far out as Skyrim's and the Commonwealth's edges, in the engine's units.
+    const CreationView views[3] = {{0.70, -0.10, {120000.5, -84000.25, 3500.0}, 0.375}, {0.73, -0.12, {120018.0, -83990.75, 3502.5}, -0.25},
+        {0.73, -0.12, {120031.5, -83975.0, 3502.5}, 0.0}};
+    for (const PlaceLayout& layout : kPlaceLayouts)
+    {
+        SceneCamera cameras[3];
+        Eye eyes[3];
+        for (int which = 0; which < 3; ++which)
+        {
+            const std::vector<float> values = CreationFrame(layout, views[which ? which - 1 : 0], views[which]);
+            CHECK(values.size() == layout.floats);
+            SceneCamera found[4];
+            CHECK(FindSceneCameras(values.data(), layout.floats, 3840, 2160, found, 4) >= 2 && found[0].offset == 32 && found[0].turnOnly);
+            cameras[which] = found[0];
+            CHECK(PlaceCamera(values.data(), layout.floats, 3840, 2160, cameras[which], eyes[which]) && !cameras[which].turnOnly);
+            for (int k = 0; k < 3; ++k) CHECK(eyes[which].now[k] == float(views[which].place[k]));
+            // The frame before's, which has the same shape, is not the frame's: only the product drawn with gets the place.
+            SceneCamera other = found[1];
+            CHECK(other.offset != 32 && !PlaceCamera(values.data(), layout.floats, 3840, 2160, other, eyes[which]) && other.turnOnly);
+        }
+        // Points around the eye, from two metres to three hundred: where they were on the screen a frame ago, worked out from
+        // the views and places themselves, is where the two cameras say. The third frame only walks, and does not turn.
+        for (int which = 1; which < 3; ++which)
+        {
+            float camera[11]{};
+            CHECK(CameraClipToPrevClip(cameras[which - 1], cameras[which], camera));
+            const auto screen = [](const CreationView& view, const double (&point)[3], double out[4]) {
+                const std::vector<float> block = SkyrimFrame(view.yaw, view.pitch, 0.0, 0.0, 15.0);
+                for (int row = 0; row < 4; ++row) {
+                    out[row] = double(block[48 + row * 4 + 3]);
+                    for (int k = 0; k < 3; ++k) out[row] += double(block[48 + row * 4 + k]) * (point[k] - view.place[k]);
+                }
+            };
+            for (int index = 0; index < 60; ++index)
+            {
+                const double ahead = 140.0 * std::pow(150.0, index / 59.0), aside = ahead * (index % 7 - 3) * 0.15, above = ahead * (index % 5 - 2) * 0.1;
+                const double yaw = views[which].yaw;
+                const double point[3] = {views[which].place[0] + std::sin(yaw) * ahead + std::cos(yaw) * aside,
+                    views[which].place[1] + std::cos(yaw) * ahead - std::sin(yaw) * aside, views[which].place[2] + above};
+                double now[4], was[4];
+                screen(views[which], point, now);
+                screen(views[which - 1], point, was);
+                CHECK(now[3] > 0.0 && was[3] > 0.0);
+                const double x = now[0] / now[3], y = now[1] / now[3], d = now[2] / now[3];
+                const double w = camera[8] * x + camera[9] * y + camera[10] * d + 1.0;
+                CHECK(Close((camera[0] * x + camera[1] * y + camera[2] * d + camera[3]) / w, was[0] / was[3], 2e-4));
+                CHECK(Close((camera[4] * x + camera[5] * y + camera[6] * d + camera[7]) / w, was[1] / was[3], 2e-4));
+                // In metres: the way to the point along the view.
+                const double* const m = cameras[which].viewProjection;
+                double metres = m[15];
+                for (int k = 0; k < 3; ++k) metres += m[12 + k] * point[k] / kUnitsPerMetre;
+                CHECK(Close(metres, now[3] / kUnitsPerMetre, 1e-3 * metres));
+            }
+        }
+        // What is not that block, or not whole, leaves the camera as it was.
+        std::vector<float> values = CreationFrame(layout, views[0], views[1]);
+        const auto refused = [&](uint32_t floats) {
+            SceneCamera camera = SceneCameraAt(values.data(), uint32_t(values.size()), 32, false, 3840, 2160);
+            const SceneCamera as = camera;
+            Eye eye;
+            return camera.found && !PlaceCamera(values.data(), floats, 3840, 2160, camera, eye) && camera.turnOnly && SameSceneCamera(camera, as);
+        };
+        CHECK(refused(layout.floats - 4) && refused(176) && refused(0));
+        std::swap(values[layout.plain], values[layout.plain + 1]);     // the twin is another camera's
+        CHECK(refused(layout.floats));
+        std::swap(values[layout.plain], values[layout.plain + 1]);
+        CHECK(!refused(layout.floats));
+        values[layout.place + 1] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(refused(layout.floats));
+    }
+
+    // A place counts while each frame's is what the next one gives as the one before.
+    const auto eye = [](float now, float before) { return Eye{{now, 2.0f, 3.0f}, {before, 2.0f, 3.0f}}; };
+    PlaceCheck check;
+    float place = 100.0f;
+    uint64_t frame = 10;
+    const auto step = [&](bool right) {
+        const float next = place + 1.5f;
+        const bool counts = check.Counts(frame, eye(next, right ? place : place + 0.25f));
+        CHECK(counts == check.Counts(frame, eye(next, right ? place : place + 0.25f)));       // asked twice in a frame
+        if (counts) check.Picked(frame, eye(next, 0.0f));
+        place = next;
+        ++frame;
+        return counts;
+    };
+    for (int index = 0; index < 100; ++index) CHECK(step(true));
+    CHECK(!step(false) && step(true) && step(true));       // one frame of another view's: it alone is left out
+    frame += 5;
+    CHECK(step(false));                                    // nothing was read in the frame before: nothing to hold it against
+    for (int index = 0; index < 20; ++index) CHECK(step(true));
+    // Wrong every time there is something to compare with: that is every second frame, and it is given up.
+    uint32_t left = 0;
+    for (int index = 0; index < 200 && !check.Off(); ++index) left += step(false) ? 1u : 0u;
+    CHECK(check.Off() && left <= PlaceCheck::kWrong + 1 && !step(true) && !step(true));
+}
+
+void TestDynamicSize()
+{
+    using namespace scene_feed::dynamic_size;
+    CHECK(ParseFeedDlssMode(L"dynamic") == DlssMode::eDynamic && !std::wcscmp(DlssModeKey(DlssMode::eDynamic), L"dynamic"));
+    CHECK(ParseDlssMode(L"dynamic") == DlssMode::eGame && DlssModeScale(DlssMode::eDynamic) == 0.0);
+    // Its sizes are those of DLSS's modes where they are one, and each is named as the mode nearest it.
+    CHECK(Scale(33) == DlssModeScale(DlssMode::eUltraPerformance) && Scale(50) == DlssModeScale(DlssMode::ePerformance)
+        && Scale(58) == DlssModeScale(DlssMode::eBalanced) && Scale(66) == DlssModeScale(DlssMode::eQuality) && Scale(100) == 1.0);
+    CHECK(DlssModeForScale(Scale(33)) == DlssMode::eUltraPerformance && DlssModeForScale(Scale(54)) == DlssMode::eBalanced
+        && DlssModeForScale(Scale(80)) == DlssMode::eQuality && DlssModeForScale(Scale(100)) == DlssMode::eDlaa);
+    CHECK(MiddlePercent({30, 66}) == 58 && MiddlePercent({60, 100}) == 80 && MiddlePercent({30, 50}) == 50);
+
+    const Goal sixty{60.0, 50.0, 30, 66, false, false};
+    // Nothing sets the size: it has none. Then it starts at two thirds, and a light game stays there.
+    PlayedGame light;
+    light.size.SetGoal(sixty);
+    light.route = Route::eNone;
+    light.Play(1.0, 3.0, 6.0);
+    CHECK(light.size.Percent() == 0u && light.moves == 0u && light.size.Assumed() == 66u);
+    for (const Route route : {Route::eFree, Route::eSteps, Route::eResizes}) {
+        PlayedGame game;
+        game.size.SetGoal(sixty);
+        game.route = route;
+        game.Play(60.0, 3.0, 6.0);
+        CHECK(game.size.Percent() == 66u && game.moves == 0u);
+        // The processor's 25 ms are none of the size's. The driver tells so a fifth of a second later: once down and up again.
+        game.Play(60.0, 3.0, 10.0, 25.0);
+        CHECK(game.size.Percent() == 66u && game.moves <= 2u);
+    }
+    // 5 ms and 34 for all of the pixels: 58 % is the largest that holds 60 frames a second.
+    for (const Route route : {Route::eFree, Route::eSteps}) {
+        PlayedGame game;
+        game.size.SetGoal(sixty);
+        game.route = route;
+        game.Play(12.0, 5.0, 34.0);
+        CHECK(game.size.Percent() >= 53u && game.size.Percent() <= 60u && game.ms <= 17.1 && game.moves <= 6u);
+        // Half first and then a third, when half stays too slow; and back when there is room again.
+        game.Play(10.0, 8.0, 80.0);
+        CHECK(game.size.Percent() == 33u);
+        game.Play(25.0, 3.0, 12.0);
+        CHECK(game.size.Percent() == 66u);
+        // A menu without a scene says nothing of the size, and one of the game's own upscaler's frames has none of ours.
+        const uint32_t moved = game.moves;
+        game.Play(20.0, 8.0, 80.0, 5.0, false);
+        CHECK(game.size.Percent() == 66u && game.moves == moved);
+        game.Play(6.0, 5.0, 34.0);
+        const uint32_t there = game.size.Percent();
+        game.route = Route::eNone;
+        game.Play(1.0, 5.0, 34.0);
+        CHECK(there < 66u && game.size.Percent() == 0u && game.size.Assumed() == there);
+        game.route = route;
+        game.Play(0.05, 5.0, 34.0);
+        CHECK(game.size.Percent() == there);
+        // Frame generation off for a moment: it stays.
+        Goal held = sixty;
+        held.hold = true;
+        game.size.SetGoal(held);
+        game.Play(10.0, 8.0, 80.0);
+        CHECK(game.size.Percent() == there);
+    }
+    // DLSS takes no picture at what this game makes of a third: half is the lowest from then on.
+    PlayedGame refusing;
+    refusing.size.SetGoal(sixty);
+    refusing.refusesDeep = true;
+    refusing.Play(15.0, 8.0, 80.0);
+    CHECK(refusing.size.DeepRefused() && refusing.size.Percent() == 50u);
+    refusing.Play(30.0, 8.0, 80.0);
+    CHECK(refusing.size.Percent() == 50u);
+
+    // The game's own resolution: half when two thirds are too slow, and not back before ten seconds had room for them.
+    PlayedGame resizing;
+    resizing.size.SetGoal(sixty);
+    resizing.route = Route::eResizes;
+    resizing.Play(2.0, 6.0, 38.0);
+    CHECK(resizing.size.Percent() == 66u);
+    resizing.Play(38.0, 6.0, 38.0);
+    CHECK(resizing.size.Percent() == 50u && resizing.moves == 1u);
+    // The new resolution came with another chain: the plan stays at it, and nothing is asked for twice.
+    resizing.route = Route::eNone;
+    resizing.size.Frame(resizing.route, {});
+    CHECK(resizing.size.Percent() == 0u && resizing.size.Assumed() == 50u);
+    resizing.route = Route::eResizes;
+    resizing.size.Frame(resizing.route, {});
+    CHECK(resizing.size.Percent() == 50u && resizing.size.Assumed() == 50u);
+    resizing.Play(8.0, 3.0, 10.0);
+    CHECK(resizing.size.Percent() == 50u);
+    resizing.Play(12.0, 3.0, 10.0);
+    CHECK(resizing.size.Percent() == 66u && resizing.moves == 2u);
+    // Where fewer pixels gain nothing the picture comes back, and is left alone for some minutes.
+    PlayedGame bound;
+    bound.size.SetGoal(sixty);
+    bound.route = Route::eResizes;
+    bound.Play(150.0, 25.0, 3.0);
+    CHECK(bound.size.Percent() == 66u && bound.moves == 2u);
+    // A scene that comes and goes every few seconds changes it a few times in ten minutes, not every time.
+    PlayedGame coming;
+    coming.size.SetGoal(sixty);
+    coming.route = Route::eResizes;
+    for (uint32_t n = 0; n < 60; ++n) coming.Play(5.0, 6.0, n % 2 ? 10.0 : 38.0);
+    CHECK(coming.moves <= 3u);
+    // A range without one of its sizes: the next one below. All of the output is one of them where the range has it.
+    PlayedGame narrow;
+    narrow.size.SetGoal({60.0, 50.0, 52, 60, false, false});
+    narrow.route = Route::eResizes;
+    narrow.Play(60.0, 3.0, 6.0);
+    CHECK(narrow.size.Percent() == 50u && narrow.moves == 0u);
+    narrow.size.SetGoal({60.0, 50.0, 30, 100, false, false});
+    narrow.Play(120.0, 3.0, 6.0);
+    CHECK(narrow.size.Percent() == 100u);
+}
+
 int main()
 {
+    TestDynamicSize();
+    TestSkyrimCamera();
+    TestCreationPlace();
     TestPresentsD3D11();
     TestSettings();
     TestSeats();
@@ -5835,7 +7756,9 @@ int main()
     TestPlanOutput();
     TestSizeNotice();
     TestFromSoftScreen();
+    TestFromSoftOlder();
     TestFromSoftRtti();
+    TestFromSoftKnownMemory();
     TestFromSoftLists();
     TestListedModeSize();
     TestFormats();
@@ -5853,11 +7776,13 @@ int main()
     TestAuditReproves();
     TestAuditRetries();
     TestAuditWayUp();
+    TestHeightReading();
     TestMirrorReadings();
     TestOrientation();
     TestDepthContents();
     TestFlatPicture();
     TestFlatPictureKept();
+    TestMenuLoop();
     TestDecideFlip();
     TestDecide();
     TestDlssQuality();
@@ -5876,6 +7801,8 @@ int main()
     TestGameEffects();
     TestComputeEffects();
     TestSceneRegion();
+    TestCameraOffsets();
+    TestDlssPlace();
     TestDlssGateGameTaa();
     TestConsoleVariables();
     TestGameJitter();
@@ -5885,9 +7812,16 @@ int main()
     TestUnrealUpsample();
     TestDepthSteady();
     TestKeptTaa();
+    TestRecordedTaa();
+    TestHiddenTaa();
+    TestChooseSceneCamera();
+    TestPaddedPicture();
     TestDepthTurns();
     TestOwnScene();
+    TestGodOfWarView();
     TestSceneCamera();
+    TestCameraForms();
+    TestCameraSolve();
     TestCameraOwners();
     TestCameraTrust();
     TestPictureTrust();
@@ -5904,11 +7838,16 @@ int main()
     TestCameraMatrix();
     TestPresentPace();
     TestAuditHint();
+    TestAuditMovers();
     TestEngineMotion();
     TestDirectEffect();
     TestCreationPolicy();
+    TestDuniaPolicy();
+    TestMaskBesidePicture();
+    TestRespawnPolicy();
     TestGameClock();
     TestLayoutMemory();
+    TestProofMemory();
     TestAuditHeld();
     TestFsr2Constants();
     if (gFailures)

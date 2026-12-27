@@ -15,7 +15,10 @@
 // error the layer stores fails the run. That is the check that every barrier the observer recorded named the state
 // its texture was really in, and so that the game's textures end where they were found. WARP alone does not notice.
 #include "scene_feed/live_d3d12.h"
+#include "scene_feed/edge_lines.h"
 #include "scene_feed/live.h"
+#include "scene_feed/live_policy.h"
+#include "scene_feed/mip_bias_policy.h"
 #include "single_module.h"
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
@@ -30,6 +33,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -237,6 +241,63 @@ unsigned Corner(const std::vector<uint8_t>& texels, float depth = kEdgeDepth)
         if (std::fabs(value - depth) < 1e-4f) mask |= 1u << bit;
     }
     return mask;
+}
+
+// reshadedepth.1: ReShade's way with a DirectX 12 device. GetDevice on every texture (its slot written over in the class's
+// table) answers with a wrapper that has an identity of its own. This one is an older ReShade's: no call hands out the wrapped
+// device, private data goes through to it. Every other method refuses, so the observer is held to that one.
+struct DeviceWrapper
+{
+    void* const* table = nullptr;
+    ID3D12Device* device = nullptr;
+    bool passes = true;             // false: a wrapper that says nothing of what is beneath it
+    std::atomic<ULONG> references{1};
+    static HRESULT STDMETHODCALLTYPE Query(DeviceWrapper* self, REFIID iid, void** result)
+    {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(ID3D12Object) && iid != __uuidof(ID3D12Device)) return E_NOINTERFACE;
+        ++self->references;
+        *result = self;
+        return S_OK;
+    }
+    static ULONG STDMETHODCALLTYPE AddReference(DeviceWrapper* self) { return ++self->references; }
+    static ULONG STDMETHODCALLTYPE ReleaseReference(DeviceWrapper* self) { return --self->references; }
+    static HRESULT STDMETHODCALLTYPE PrivateData(DeviceWrapper* self, REFGUID guid, UINT* size, void* data)
+    {
+        return self->passes ? self->device->GetPrivateData(guid, size, data) : DXGI_ERROR_NOT_FOUND;
+    }
+    static HRESULT STDMETHODCALLTYPE Refused() { return E_NOTIMPL; }
+    // IUnknown's three, ID3D12Object's four and ID3D12Device's thirty-seven.
+    static void* const* Table()
+    {
+        static void* entries[44]{};
+        for (void*& entry : entries) entry = reinterpret_cast<void*>(&Refused);
+        entries[0] = reinterpret_cast<void*>(&Query);
+        entries[1] = reinterpret_cast<void*>(&AddReference);
+        entries[2] = reinterpret_cast<void*>(&ReleaseReference);
+        entries[3] = reinterpret_cast<void*>(&PrivateData);
+        return entries;
+    }
+};
+using GetDeviceCall = HRESULT(STDMETHODCALLTYPE*)(ID3D12Resource*, REFIID, void**);
+GetDeviceCall gGetDevice = nullptr;    // the slot's own function while ReportWrapper stands there
+DeviceWrapper* gReported = nullptr;    // what every texture names meanwhile
+std::atomic<int> gReports{0};
+HRESULT STDMETHODCALLTYPE ReportWrapper(ID3D12Resource* resource, REFIID iid, void** device)
+{
+    if (!gReported || iid != __uuidof(ID3D12Device)) return gGetDevice(resource, iid, device);
+    ++gReports;
+    return DeviceWrapper::Query(gReported, iid, device);
+}
+bool WriteGetDevice(ID3D12Resource* texture, bool wrapped)
+{
+    void** const slot = *reinterpret_cast<void***>(texture) + 7;   // after IUnknown's three and ID3D12Object's four
+    DWORD before = 0, ignored = 0;
+    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &before)) return false;
+    if (wrapped) gGetDevice = reinterpret_cast<GetDeviceCall>(*slot);
+    *slot = wrapped ? reinterpret_cast<void*>(&ReportWrapper) : reinterpret_cast<void*>(gGetDevice);
+    return VirtualProtect(slot, sizeof(*slot), before, &ignored) != FALSE;
 }
 
 int Run(bool checked)
@@ -900,6 +961,98 @@ int Run(bool checked)
     report("refused");
     if (scene != kCornerOwn || other != kCornerOwn || capture.jittered) return Fail("an offset of half a pixel was not refused");
 
+    // jitteredge.1: a scene that covers its whole target, with a picture beside its depth. Moved left or up by any part of a
+    // pixel the viewport ends short of the target, and the picture's last column or row keeps what it was cleared to. With
+    // EdgeLines on the picture, as the feed records it before DLSS reads it, every pixel is the scene's again.
+    {
+        scene_feed::EdgeLines lines;
+        // `drawn`: the pixels the scissor lets the scene reach. `picture`: what EdgeLines is told of it.
+        struct EdgeCase
+        {
+            const char* name;
+            float x, y;
+            D3D12_RECT drawn;
+            UINT left, top, width, height;
+            bool mirrored;
+            UINT undrawn;   // pixels of the picture the scene does not reach
+        };
+        constexpr LONG wide = LONG(kWidth), high = LONG(kHeight);
+        const EdgeCase cases[] = {
+            {"moved left and up", -0.25f, -0.25f, {0, 0, wide, high}, 0, 0, kWidth, kHeight, false, kWidth + kHeight - 1},
+            {"moved left by a twentieth", -0.05f, 0.25f, {0, 0, wide, high}, 0, 0, kWidth, kHeight, false, kHeight},
+            {"moved up by a twentieth", 0.25f, -0.05f, {0, 0, wide, high}, 0, 0, kWidth, kHeight, false, kWidth},
+            {"moved right and down", 0.25f, 0.25f, {0, 0, wide, high}, 0, 0, kWidth, kHeight, false, 0},
+            // The scissor in the viewport's place: a picture whose rows are mirrored, and one that is a part of its texture.
+            {"the first row of a mirrored picture", 0.0f, 0.0f, {0, 1, wide - 1, high}, 0, 0, kWidth, kHeight, true, kWidth + kHeight - 1},
+            {"a part of a texture", 0.0f, 0.0f, {8, 4, 8 + 99, 4 + 49}, 8, 4, 100, 50, false, 100 + 50 - 1},
+        };
+        const uint8_t scenePixel[4] = {0x00, 0x38, 0x00, 0xB4}, clearedPixel[4] = {};   // (0.5, -0.25) in halves, as ScenePS writes it
+        for (const EdgeCase& test : cases)
+        {
+            live12::SetJitter(test.x, test.y);
+            if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), scenePipeline.Get()))) return Fail("edge lines: reset");
+            const D3D12_RESOURCE_BARRIER entering[2] = {
+                Transition(sceneDepth.Get(), depthResting, D3D12_RESOURCE_STATE_DEPTH_WRITE),
+                Transition(velocity.Get(), velocityResting, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+            list->ResourceBarrier(2, entering);
+            const float params[4] = {kEdgeDepth, 0.5f, -0.25f, 0.0f}, nothing[4] = {};
+            list->SetGraphicsRootSignature(rootSignature.Get());
+            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list->SetGraphicsRoot32BitConstants(0, 4, params, 0);
+            list->OMSetRenderTargets(1, &velocityRtv, FALSE, &sceneDsv);
+            list->RSSetViewports(1, &sceneViewport);
+            list->RSSetScissorRects(1, &test.drawn);
+            list->ClearDepthStencilView(sceneDsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+            list->ClearRenderTargetView(velocityRtv, nothing, 0, nullptr);
+            list->DrawInstanced(3, 1, 0, 0);
+            const D3D12_RESOURCE_BARRIER leaving[2] = {
+                Transition(sceneDepth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, depthResting),
+                Transition(velocity.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, velocityResting)};
+            list->ResourceBarrier(2, leaving);
+            if (!present({list.Get()})) return Fail("edge lines: the frame");
+            const bool jittered = test.x != 0.0f || test.y != 0.0f;
+            if (!capture.depthFresh || capture.jitterX != test.x || capture.jitterY != test.y
+                || scene_feed::live_policy::OwnJitter(capture) != jittered)
+                return Fail("edge lines: the capture does not say the frame was drawn with that offset of ours");
+
+            // The pixels of the picture the scene did not reach, and whether anything outside the picture was touched.
+            const auto count = [&](UINT& missing, UINT& elsewhere) {
+                if (!texelsOf(velocity.Get(), velocityResting, texels)) return false;
+                missing = elsewhere = 0;
+                for (UINT y = 0; y < kHeight; ++y)
+                    for (UINT x = 0; x < kWidth; ++x)
+                    {
+                        const uint8_t* const pixel = texels.data() + (size_t(y) * kWidth + x) * 4;
+                        const bool inside = x >= test.left && x < test.left + test.width && y >= test.top && y < test.top + test.height;
+                        if (inside && std::memcmp(pixel, scenePixel, 4)) ++missing;
+                        if (!inside && std::memcmp(pixel, clearedPixel, 4)) ++elsewhere;
+                    }
+                return true;
+            };
+            UINT before = 0, after = 0, outside = 0;
+            if (!count(before, outside)) return Fail("edge lines: readback of the scene");
+            const scene_feed::EdgeLines::Picture picture{velocity.Get(), velocityResting, test.left, test.top, test.width, test.height,
+                test.mirrored};
+            if (!scene_feed::EdgeLines::Takes(picture)) return Fail("edge lines: the picture is not taken");
+            // The queue was drained by the readback, so the textures of the case before can go.
+            if (!lines.Fits(picture) && (FAILED(lines.Make(device.Get(), picture)) || !lines.Fits(picture))) return Fail("edge lines: Make");
+            if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) return Fail("edge lines: list");
+            lines.Record(list.Get(), picture);
+            if (FAILED(list->Close())) return Fail("edge lines: close");
+            ID3D12CommandList* const filling[] = {list.Get()};
+            queue->ExecuteCommandLists(1, filling);
+            if (!drain() || !count(after, outside)) return Fail("edge lines: readback of the filled picture");
+            std::printf("edge lines, %s: %u pixels undrawn, %u after, %u touched outside\n", test.name, before, after, outside);
+            if (before != test.undrawn) return Fail("the scene left other pixels undrawn than the lines named");
+            if (after) return Fail("the picture still has pixels the scene did not draw");
+            if (outside) return Fail("the lines were written outside the picture");
+        }
+        // A part that does not lie in its texture, and one too small to have a line beside its last, are left alone.
+        if (scene_feed::EdgeLines::Takes({velocity.Get(), velocityResting, 1, 0, kWidth, kHeight, false})
+            || scene_feed::EdgeLines::Takes({velocity.Get(), velocityResting, 0, 0, 3, kHeight, false}) || scene_feed::EdgeLines::Takes({}))
+            return Fail("edge lines: a picture that cannot be filled was taken");
+    }
+
     // The chain goes while a list of the game's holds a moved viewport. That list is followed until it has the game's
     // own back, so what it draws after the scene pass is not moved for want of an observer.
     live12::SetJitter(0.0f, 0.0f);
@@ -969,6 +1122,138 @@ int Run(bool checked)
         if (!plainFrame(nullptr) || !capture.depthFresh) return Fail("aliasing: the frame after");
     }
 
+    // ue5turns.1 (GitHub 270): the scene drawn into two depth textures in turns, as Unreal Engine 5's transient allocator
+    // hands them out, with one draw a frame into the other one. Until the turns are known a frame in two lacks its depth;
+    // from then on each frame's own is copied and goes by one name, also when the game discards it before the present.
+    {
+        constexpr int kTurnFrames = 72, kKnown = 32, kDiscarded = 48;
+        ComPtr<ID3D12Resource> turns[2];
+        ComPtr<ID3D12DescriptorHeap> turnHeap;
+        D3D12_DESCRIPTOR_HEAP_DESC turnHeapDesc = dsvHeapDesc;
+        turnHeapDesc.NumDescriptors = 2;
+        if (FAILED(device->CreateDescriptorHeap(&turnHeapDesc, IID_PPV_ARGS(&turnHeap)))) return Fail("turns: views");
+        D3D12_CPU_DESCRIPTOR_HANDLE turnDsv[2]{};
+        for (int which = 0; which < 2; ++which)
+        {
+            turnDsv[which].ptr = turnHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(which) * dsvIncrement;
+            if (!texture(kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_COMMON,
+                    &farReversed, turns[which])) return Fail("turns: textures");
+            device->CreateDepthStencilView(turns[which].Get(), &sceneView, turnDsv[which]);
+        }
+        // One frame of a scene of kSceneDraws draws into `into`, which rests in `resting` between frames. `rest`: a view
+        // that gets a single draw first; its texture is `idle`.
+        const auto sceneFrame = [&](ID3D12Resource* into, D3D12_CPU_DESCRIPTOR_HANDLE view, D3D12_RESOURCE_STATES resting, float value,
+                                    ID3D12Resource* idle, const D3D12_CPU_DESCRIPTOR_HANDLE* rest, bool discard) {
+            if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), scenePipeline.Get()))) return false;
+            D3D12_RESOURCE_BARRIER moves[3] = {
+                Transition(velocity.Get(), velocityResting, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                Transition(into, resting, D3D12_RESOURCE_STATE_DEPTH_WRITE),
+                Transition(idle ? idle : into, resting, D3D12_RESOURCE_STATE_DEPTH_WRITE)};
+            const UINT moved = idle ? 3u : 2u;
+            list->ResourceBarrier(moved, moves);
+            const float sceneData[4] = {value, 0.5f, -0.25f, 0.0f};
+            list->SetGraphicsRootSignature(rootSignature.Get());
+            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list->RSSetViewports(1, &sceneViewport);
+            list->RSSetScissorRects(1, &sceneScissor);
+            list->SetGraphicsRoot32BitConstants(0, 4, sceneData, 0);
+            if (rest)
+            {
+                list->OMSetRenderTargets(1, &velocityRtv, FALSE, rest);
+                list->ClearDepthStencilView(*rest, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+                list->DrawInstanced(3, 1, 0, 0);
+            }
+            list->OMSetRenderTargets(1, &velocityRtv, FALSE, &view);
+            list->ClearDepthStencilView(view, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+            for (int draw = 0; draw < kSceneDraws; ++draw) list->DrawInstanced(3, 1, 0, 0);
+            if (discard)
+            {
+                list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+                list->DiscardResource(into, nullptr);
+            }
+            for (UINT index = 0; index < moved; ++index)
+                std::swap(moves[index].Transition.StateBefore, moves[index].Transition.StateAfter);
+            list->ResourceBarrier(moved, moves);
+            return present({list.Get()});
+        };
+        int missing = 0;
+        uint64_t name = 0;
+        for (int index = 0; index < kTurnFrames; ++index)
+        {
+            if (index == kDiscarded) live12::SetGameEffects(true, false);
+            const int which = index & 1;
+            const float value = 0.25f + 0.01f * float(index % 32);
+            if (!sceneFrame(turns[which].Get(), turnDsv[which], D3D12_RESOURCE_STATE_COMMON, value, turns[which ^ 1].Get(),
+                    &turnDsv[which ^ 1], index >= kDiscarded)) return Fail("turns: the frame");
+            // The picker leaves the scene's old texture after a few frames; from there to the turns being known.
+            // A copy of the other texture, with its single draw, is not the scene's depth either.
+            if (index >= 8 && index < 16 && (!capture.depthFresh || capture.depthDraws != uint32_t(kSceneDraws))) ++missing;
+            if (index < kKnown) continue;
+            if (!capture.depth || !capture.depthFresh)
+            {
+                live12::Describe(line, sizeof(line));
+                std::printf("turns: frame %d %s\n", index, line);
+                return Fail("turns: a frame without its depth");
+            }
+            if (!name) name = capture.depthKey;
+            if (!name || capture.depthKey != name) return Fail("turns: the scene's depth goes by one name");
+            if (capture.depthDraws != uint32_t(kSceneDraws)) return Fail("turns: the copy is not of the scene's draws");
+            if (!texelsOf(capture.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, texels)) return Fail("turns: readback");
+            for (const size_t texel : {size_t(0), size_t(kHeight / 2) * kWidth + kWidth / 2, size_t(kWidth) * kHeight - 1})
+            {
+                float held = 0.0f;
+                std::memcpy(&held, texels.data() + texel * 4, sizeof(held));
+                if (std::fabs(held - value) > 1e-4f) return Fail("turns: the depth handed over is another frame's");
+            }
+        }
+        std::printf("scene drawn into two depth textures in turns: %d of 8 frames without the scene's depth before that is known, none of %d after\n",
+            missing, kTurnFrames - kKnown);
+        if (missing != 4) return Fail("turns: the control, a frame in two without the scene's depth");
+        live12::SetGameEffects(false, false);
+
+        // outputaddress.1: a texture is shown and released, and the scene's depth is made where it was. It is not the screen:
+        // it is kept before the game discards it like any other. One of the two above met such an address in one run in ten.
+        // Textures are made and held until one gets the address; a run in which none does says so and checks nothing here.
+        {
+            ComPtr<ID3D12Resource> shown, again;
+            if (!texture(kWidth, kHeight, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON,
+                    nullptr, shown)) return Fail("a shown texture's address: the texture");
+            live12::PresentedTexture(shown.Get());
+            const ID3D12Resource* const address = shown.Get();
+            shown.Reset();
+            std::vector<ComPtr<ID3D12Resource>> others;
+            for (int tries = 0; tries < 128 && !again; ++tries)
+            {
+                ComPtr<ID3D12Resource> made;
+                if (!texture(kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_COMMON,
+                        &farReversed, made)) return Fail("a shown texture's address: a depth texture");
+                if (made.Get() == address) again = made;
+                else others.push_back(made);
+            }
+            std::printf("a depth texture at a shown one's address: %s after %zu others\n", again ? "met" : "NOT MET, nothing checked", others.size());
+            others.clear();
+            if (again)
+            {
+                device->CreateDepthStencilView(again.Get(), &sceneView, turnDsv[0]);
+                for (int index = 0; index < 14; ++index)
+                {
+                    if (index == 10) live12::SetGameEffects(true, false);
+                    if (!sceneFrame(again.Get(), turnDsv[0], D3D12_RESOURCE_STATE_COMMON, 0.5f, nullptr, nullptr, index >= 10))
+                        return Fail("a shown texture's address: the frame");
+                    if (index < 9 || (capture.depthFresh && capture.depthDraws == uint32_t(kSceneDraws))) continue;
+                    live12::Describe(line, sizeof(line));
+                    std::printf("a shown texture's address: frame %d %s\n", index, line);
+                    return Fail("a depth texture where a shown one was: a frame without its depth");
+                }
+                live12::SetGameEffects(false, false);
+            }
+        }
+        // Back to one texture, which the cases below count on.
+        for (int index = 0; index < 8; ++index)
+            if (!sceneFrame(sceneDepth.Get(), sceneDsv, depthResting, 0.5f, nullptr, nullptr, false)) return Fail("turns: the way back");
+        if (!capture.depthFresh || capture.depthKey == name) return Fail("turns: one texture again");
+    }
+
     D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
     ComPtr<ID3D12GraphicsCommandList7> enhanced;
     if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12,&options,sizeof(options)))
@@ -1032,6 +1317,48 @@ int Run(bool checked)
         return Fail("a list that held a moved viewport when the chain went was not given the game's own back");
     // Another chain is served after the first.
     if (!live12::Attach(chain, queue.Get(), kWidth, kHeight) || !live12::Attached()) return Fail("Attach after Detach");
+
+    // reshadedepth.1: the game's textures name a wrapper of the device the observer is attached to. The depth is copied where
+    // the wrapper passes the observer's mark on, and stays refused where nothing says the two are one device.
+    live12::SetJitter(0.0f, 0.0f);
+    for (const bool passes : {true, false})
+    {
+        live12::Detach();
+        DeviceWrapper wrapper;
+        wrapper.table = DeviceWrapper::Table();
+        wrapper.device = device.Get();
+        wrapper.passes = passes;
+        gReported = &wrapper;
+        gReports = 0;
+        if (!WriteGetDevice(sceneDepth.Get(), true)) return Fail("wrapped device: the texture's table");
+        bool drawn = live12::Attach(chain, queue.Get(), kWidth, kHeight);
+        bool fresh = false;
+        for (int index = 0; drawn && index < kFrames; ++index)
+        {
+            drawn = openList(list.Get(), allocator.Get(), true);
+            if (!drawn) break;
+            scenePass(list.Get(), false, true);
+            for (int more = 1; more < kSceneDraws; ++more) list->DrawInstanced(6, 1, 0, 0);
+            restScene(list.Get());
+            drawn = present({list.Get()});
+            fresh = capture.depth && capture.depthFresh;
+        }
+        live12::Describe(line, sizeof(line));
+        // The copy is read back while the wrapper still stands: nothing of the observer's may call into it but GetPrivateData.
+        const bool copied = fresh && texelsOf(capture.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, texels)
+            && Corner(texels) == kCornerOwn;
+        live12::Detach();
+        const bool restored = WriteGetDevice(sceneDepth.Get(), false);
+        gReported = nullptr;
+        std::printf("wrapped device, private data passed on=%d: fresh=%d copied=%d reports=%d references left=%lu %s\n", int(passes),
+            int(fresh), int(copied), gReports.load(), wrapper.references.load(), line);
+        if (!restored || !drawn) return Fail("wrapped device: the frames");
+        if (!gReports.load()) return Fail("wrapped device: no texture was asked for its device");
+        if (wrapper.references.load() != 1) return Fail("wrapped device: a reference to the wrapper was kept");
+        if (passes && !copied) return Fail("wrapped device: the scene's depth was refused");
+        if (!passes && (fresh || !std::strstr(line, "skip=device"))) return Fail("wrapped device: a texture of an unknown device was taken");
+    }
+    if (!live12::Attach(chain, queue.Get(), kWidth, kHeight)) return Fail("Attach after the wrapped device");
 
     // Two views of one resource in different states. The scene is on slice
     // one, mip one. The other slice is cleared *after* the scene draw.
@@ -1348,6 +1675,15 @@ int RunTaa(bool checked)
     D3D12_ROOT_SIGNATURE_DESC sceneRootDesc{};
     sceneRootDesc.NumParameters = 1;
     sceneRootDesc.pParameters = &sceneParameter;
+    // mipbias.2: a material's sampler built into it, which the menu has a note about.
+    D3D12_STATIC_SAMPLER_DESC built{};
+    built.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    built.AddressU = built.AddressV = built.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    built.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    built.MaxLOD = D3D12_FLOAT32_MAX;
+    built.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    sceneRootDesc.NumStaticSamplers = 1;
+    sceneRootDesc.pStaticSamplers = &built;
     D3D12_DESCRIPTOR_RANGE taaRanges[2]{};
     taaRanges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     taaRanges[0].NumDescriptors = 4;
@@ -1737,6 +2073,10 @@ int RunTaa(bool checked)
     // V1.8.1: a view a few rows short of its targets, which Unreal Engine 5 rounds up to whole blocks of pixels.
     constexpr int roundedFrame = 180;
     constexpr int shortDispatch = 188;
+    // takeover.2: a frame of the game's without its anti-aliasing, but with the other pass that has a history, once the camera offset
+    // is known (it takes 160 frames in a row). The pass is left out again after it, with the offset still known: the cases from
+    // kTaaFrames on.
+    constexpr int passlessFrame = 194;
     ComPtr<ID3D12Resource> unrelated;
     if (!texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
         D3D12_RESOURCE_STATE_COPY_DEST, nullptr, unrelated)) return Fail("TAA: unrelated history");
@@ -1942,7 +2282,7 @@ int RunTaa(bool checked)
         const float jitter[4] = {kTaaJitterX[index % 8], kTaaJitterY[index % 8], float(index), 0.0f};
         list->SetComputeRoot32BitConstants(1, 4, jitter, 0);
         const UINT groupsX = swapped ? kTaaGroupsX : kWidth / 16;
-        list->Dispatch(groupsX - UINT(index == shortDispatch), kTaaGroupsY, 1);
+        if (index != passlessFrame) list->Dispatch(groupsX - UINT(index == shortDispatch), kTaaGroupsY, 1);
         if (postPass)
         {
             list->SetPipelineState(postPipeline.Get());
@@ -2019,6 +2359,9 @@ int RunTaa(bool checked)
         live12::SetTaaEvent(index == partialFrame || index == roundedFrame);
         if (!frame(index, false)) return Fail("TAA: a watched frame");
         if (index < 12 && live12::PassLayout()) return Fail("TAA: learned a pass without a displayed target");
+        if (index == passlessFrame && (capture.taaKept || capture.taaLeftOut)) return Fail("TAA: a pass in the frame without one");
+        // Four frames on: the first after it reads a history the frame without the pass left as it was.
+        if (index == passlessFrame + 4 && !capture.taaKept) return Fail("TAA: the pass was not found again after the frame without it");
         if (reject || index == copiedFrame)
         {
             uint16_t pixel[4]{};
@@ -2182,11 +2525,1020 @@ int RunTaa(bool checked)
         if (!capture.depthFresh || !sameDepth()) return Fail("TAA: the depth two queues read");
     }
 
+    if (!live12::MipBiasFixed()) return Fail("TAA: the sampler built into the scene's root signature was not seen");
     live12::Detach();
     live12::testing::Reset();
     if (device->GetDeviceRemovedReason() != S_OK) return Fail("TAA: the device was removed");
     if (checked && LayerErrors()) return Fail("TAA: the debug layer reported errors");
     std::printf("live D3D12 observer, the game's anti-aliasing pass on WARP: passed\n");
+    return 0;
+}
+
+// mipbias.2: samplers the game set up once take a new bias where they are, read back through a shader. The image's mip levels each
+// hold their own number, and it is read at level 2: a bias of -1 reads 1.
+const char kSamplerShader[] = R"(
+Texture2D<float> image : register(t0);
+SamplerState made : register(s0);
+SamplerState copied : register(s1);
+SamplerState clamped : register(s2);
+SamplerState built : register(s3);
+RWByteAddressBuffer result : register(u0);
+[numthreads(1, 1, 1)] void SamplersCS()
+{
+    float2 at = 0.5, across = float2(0.25, 0), down = float2(0, 0.25);
+    result.Store4(0, asuint(float4(image.SampleGrad(made, at, across, down), image.SampleGrad(copied, at, across, down),
+        image.SampleGrad(clamped, at, across, down), image.SampleGrad(built, at, across, down))));
+}
+)";
+
+// queueshare.1: DLSS 5's place at the queues' submissions (live12::ShareSubmit).
+std::atomic<uint32_t> gSharedSubmissions{0};
+live12::SubmitFn gSharedRuntime = nullptr;
+void STDMETHODCALLTYPE SharedSubmission(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
+{
+    gSharedSubmissions.fetch_add(1);
+    gSharedRuntime(queue, count, lists);
+}
+void STDMETHODCALLTYPE OtherSubmission(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
+{
+    gSharedRuntime(queue, count, lists);
+}
+
+int RunSamplers(bool checked)
+{
+    using scene_feed::mip_bias::Renewal;
+    live12::testing::Reset();
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))
+        || FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return Skip("samplers: no Direct3D 12 device on WARP");
+    ComPtr<ID3D12InfoQueue> infoQueue;
+    struct InfoQueueScope { ~InfoQueueScope() { gInfoQueue = nullptr; } } infoQueueScope;
+    if (checked && SUCCEEDED(device.As(&infoQueue)) && infoQueue) gInfoQueue = infoQueue.Get();
+    if (!live12::testing::Force(device.Get())) return Fail("samplers: the hooks");
+    if (!live12::MipBiasHooked()) return Fail("samplers: the samplers' hooks");
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence, gate;
+    if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue)))
+        || FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+        || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))
+        || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))
+        || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)))) return Fail("samplers: queue, list and fences");
+    UINT64 fenceValue = 0;
+    const auto drain = [&]() {
+        // No event: the wait returns once the fence is there.
+        return SUCCEEDED(queue->Signal(fence.Get(), ++fenceValue)) && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, nullptr));
+    };
+    // queueshare.1: one other is called in the runtime's place from here on, once a submission; every case after this runs so.
+    void* const submit = (*reinterpret_cast<void***>(queue.Get()))[10];
+    live12::SubmitFn runtime = nullptr;
+    if (live12::ShareSubmit(reinterpret_cast<void*>(&SharedSubmission), &SharedSubmission, &runtime) || runtime)
+        return Fail("samplers: a method the observer did not hook was shared");
+    if (!live12::ShareSubmit(submit, &SharedSubmission, &gSharedRuntime) || !gSharedRuntime
+        || reinterpret_cast<void*>(gSharedRuntime) == submit) return Fail("samplers: the submissions were not shared");
+    if (live12::ShareSubmit(submit, &OtherSubmission, &runtime) || runtime) return Fail("samplers: the submissions were shared twice");
+    ID3D12CommandList* const empty[] = {list.Get()};
+    if (FAILED(list->Close())) return Fail("samplers: the empty list");
+    const uint32_t submissions = gSharedSubmissions.load();
+    queue->ExecuteCommandLists(1, empty);
+    if (!drain() || gSharedSubmissions.load() != submissions + 1) return Fail("samplers: a submission did not come through once");
+    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) return Fail("samplers: the empty list again");
+
+    D3D12_STATIC_SAMPLER_DESC built{};
+    built.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    built.AddressU = built.AddressV = built.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    built.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    built.MaxLOD = D3D12_FLOAT32_MAX;
+    built.ShaderRegister = 3;
+    D3D12_DESCRIPTOR_RANGE ranges[2]{};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = 1;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+    ranges[1].NumDescriptors = 3;
+    D3D12_ROOT_PARAMETER parameters[3]{};
+    for (UINT index = 0; index < 2; ++index) {
+        parameters[index].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[index].DescriptorTable.NumDescriptorRanges = 1;
+        parameters[index].DescriptorTable.pDescriptorRanges = &ranges[index];
+    }
+    parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.NumParameters = 3;
+    rootDesc.pParameters = parameters;
+    rootDesc.NumStaticSamplers = 1;
+    rootDesc.pStaticSamplers = &built;
+    ComPtr<ID3DBlob> blob, errors, code;
+    ComPtr<ID3D12RootSignature> root;
+    if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors))
+        || FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)))) return Fail("samplers: root signature");
+    if (FAILED(D3DCompile(kSamplerShader, sizeof(kSamplerShader) - 1, nullptr, nullptr, nullptr, "SamplersCS", "cs_5_0", 0, 0, &code, &errors)))
+        return Fail(errors ? static_cast<const char*>(errors->GetBufferPointer()) : "samplers: shader");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+    pipelineDesc.pRootSignature = root.Get();
+    pipelineDesc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+    ComPtr<ID3D12PipelineState> pipeline;
+    if (FAILED(device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline)))) return Fail("samplers: pipeline");
+
+    // The image: 16 x 16, five levels, each full of its own number.
+    constexpr UINT kSide = 16, kLevels = 5;
+    D3D12_HEAP_PROPERTIES local{}, upload{}, back{};
+    local.Type = D3D12_HEAP_TYPE_DEFAULT;
+    upload.Type = D3D12_HEAP_TYPE_UPLOAD;
+    back.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC imageDesc{};
+    imageDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    imageDesc.Width = imageDesc.Height = kSide;
+    imageDesc.DepthOrArraySize = 1;
+    imageDesc.MipLevels = UINT16(kLevels);
+    imageDesc.Format = DXGI_FORMAT_R16_FLOAT;
+    imageDesc.SampleDesc.Count = 1;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT places[kLevels]{};
+    UINT64 bytes = 0;
+    device->GetCopyableFootprints(&imageDesc, 0, kLevels, 0, places, nullptr, nullptr, &bytes);
+    D3D12_RESOURCE_DESC bufferDesc{};
+    bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufferDesc.Width = bytes;
+    bufferDesc.Height = 1;
+    bufferDesc.DepthOrArraySize = bufferDesc.MipLevels = 1;
+    bufferDesc.SampleDesc.Count = 1;
+    bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_RESOURCE_DESC resultDesc = bufferDesc;
+    resultDesc.Width = 256;
+    D3D12_RESOURCE_DESC writtenDesc = resultDesc;
+    writtenDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ComPtr<ID3D12Resource> image, source, result, readback;
+    if (FAILED(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &imageDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&image)))
+        || FAILED(device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &bufferDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&source)))
+        || FAILED(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &writtenDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&result)))
+        || FAILED(device->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &resultDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))))
+        return Fail("samplers: resources");
+    const uint16_t halves[kLevels] = {0x0000, 0x3C00, 0x4000, 0x4200, 0x4400};   // 0 to 4
+    uint8_t* mapped = nullptr;
+    if (FAILED(source->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) return Fail("samplers: the image's upload");
+    for (UINT level = 0; level < kLevels; ++level)
+        for (UINT y = 0; y < places[level].Footprint.Height; ++y)
+            for (UINT x = 0; x < places[level].Footprint.Width; ++x)
+                std::memcpy(mapped + places[level].Offset + size_t(y) * places[level].Footprint.RowPitch + size_t(x) * 2, &halves[level], 2);
+    source->Unmap(0, nullptr);
+    for (UINT level = 0; level < kLevels; ++level) {
+        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+        to.pResource = image.Get();
+        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.SubresourceIndex = level;
+        from.pResource = source.Get();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint = places[level];
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
+    const auto readable = Transition(image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    list->ResourceBarrier(1, &readable);
+    ID3D12CommandList* const lists[] = {list.Get()};
+    if (FAILED(list->Close())) return Fail("samplers: the image's list");
+    queue->ExecuteCommandLists(1, lists);
+    if (!drain()) return Fail("samplers: the image");
+
+    // The game's heaps: the image's view, its samplers' (drawn with) and one it only copies from. All of it before DLSS upscales.
+    const auto heapOf = [&](D3D12_DESCRIPTOR_HEAP_TYPE type, bool drawn, ComPtr<ID3D12DescriptorHeap>& out) {
+        D3D12_DESCRIPTOR_HEAP_DESC desc{};
+        desc.Type = type;
+        desc.NumDescriptors = 4;
+        desc.Flags = drawn ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        return SUCCEEDED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&out)));
+    };
+    ComPtr<ID3D12DescriptorHeap> views, samplers, staging;
+    if (!heapOf(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, true, views) || !heapOf(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, true, samplers)
+        || !heapOf(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, false, staging)) return Fail("samplers: heaps");
+    device->CreateShaderResourceView(image.Get(), nullptr, views->GetCPUDescriptorHandleForHeapStart());
+    const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    const auto slot = [&](UINT index) { return D3D12_CPU_DESCRIPTOR_HANDLE{samplers->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(index) * step}; };
+    D3D12_SAMPLER_DESC material{};
+    material.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    material.AddressU = material.AddressV = material.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    material.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    material.MaxLOD = D3D12_FLOAT32_MAX;
+    D3D12_SAMPLER_DESC pass = material;
+    pass.AddressU = pass.AddressV = pass.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    device->CreateSampler(&material, slot(0));
+    device->CreateSampler(&material, staging->GetCPUDescriptorHandleForHeapStart());
+    device->CopyDescriptorsSimple(1, slot(1), staging->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    device->CreateSampler(&pass, slot(2));
+
+    alignas(void*) char chainStub[64]{};
+    if (!live12::Attach(reinterpret_cast<IDXGISwapChain*>(chainStub), queue.Get(), kWidth, kHeight)) return Fail("samplers: Attach");
+    float values[4]{};
+    // What the four samplers read, on a list of the game's.
+    const auto look = [&](float first, float second, float third, float fourth, const char* what) {
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), pipeline.Get()))) return false;
+        ID3D12DescriptorHeap* const heaps[] = {views.Get(), samplers.Get()};
+        list->SetDescriptorHeaps(2, heaps);
+        list->SetComputeRootSignature(root.Get());
+        list->SetComputeRootDescriptorTable(0, views->GetGPUDescriptorHandleForHeapStart());
+        list->SetComputeRootDescriptorTable(1, samplers->GetGPUDescriptorHandleForHeapStart());
+        list->SetComputeRootUnorderedAccessView(2, result->GetGPUVirtualAddress());
+        const auto writing = Transition(result.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &writing);
+        list->Dispatch(1, 1, 1);
+        const auto copying = Transition(result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &copying);
+        list->CopyBufferRegion(readback.Get(), 0, result.Get(), 0, sizeof(values));
+        const auto resting = Transition(result.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1, &resting);
+        if (FAILED(list->Close())) return false;
+        queue->ExecuteCommandLists(1, lists);
+        live12::EndFrame();
+        void* data = nullptr;
+        if (!drain() || FAILED(readback->Map(0, nullptr, &data))) return false;
+        std::memcpy(values, data, sizeof(values));
+        const D3D12_RANGE none{0, 0};
+        readback->Unmap(0, &none);
+        std::printf("samplers, %s: made %.2f copied %.2f clamped %.2f built %.2f\n", what, double(values[0]), double(values[1]), double(values[2]), double(values[3]));
+        const float wanted[4] = {first, second, third, fourth};
+        for (int index = 0; index < 4; ++index) if (std::fabs(values[index] - wanted[index]) > 0.05f) return false;
+        return true;
+    };
+    const auto frames = [](int32_t centi, uint32_t count) { for (uint32_t frame = 0; frame < count; ++frame) live12::SetMipBias(centi); };
+    char line[512]{};
+    const auto says = [&](const char* text) {
+        live12::DescribeMipBias(line, sizeof(line));
+        if (std::strstr(line, text)) return true;
+        std::printf("%s\n", line);
+        return false;
+    };
+
+    frames(0, 5);
+    if (!look(2, 2, 2, 2, "before DLSS")) return Fail("samplers: before DLSS");
+    if (!says("heaps=1 ")) return Fail("samplers: the heap drawn with was not seen");
+    frames(-100, Renewal::kWaitFrames);
+    if (!look(2, 2, 2, 2, "while the game has its frames")) return Fail("samplers: written before the game had its frames");
+    // A queue that does not come to rest: nothing is written, nothing hangs, and it is tried again.
+    if (FAILED(queue->Wait(gate.Get(), 1))) return Fail("samplers: the queue's wait");
+    const ULONGLONG start = GetTickCount64();
+    frames(-100, 1);
+    const ULONGLONG took = GetTickCount64() - start;
+    std::printf("samplers, a queue at work: %llu ms\n", static_cast<unsigned long long>(took));
+    if (took > 2000 || !says("in_place=0 ")) return Fail("samplers: a queue at work was not left alone");
+    if (FAILED(gate->Signal(1))) return Fail("samplers: the queue's release");
+    if (!look(2, 2, 2, 2, "after a wait in vain")) return Fail("samplers: after a wait in vain");
+    frames(-100, Renewal::kRetryFrames + 1);
+    if (!look(1, 1, 2, 2, "while DLSS upscales")) return Fail("samplers: not written again in place");
+    if (!says("in_place=2 ")) return Fail("samplers: how many were written again");
+    // Back to the game's own, not before the GPU had its rest.
+    frames(0, Renewal::kRestFrames - 1);
+    if (!look(1, 1, 2, 2, "at rest")) return Fail("samplers: the GPU was waited for again too soon");
+    frames(0, 1);
+    if (!look(2, 2, 2, 2, "without DLSS")) return Fail("samplers: the game's own bias was not put back");
+    // The game's own copy takes a bias at once, and a sampler it puts another kind over is not written over.
+    frames(-100, 1);
+    device->CopyDescriptorsSimple(1, slot(1), staging->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    if (!look(2, 1, 2, 2, "copied by the game")) return Fail("samplers: the game's copy did not take the bias at once");
+    device->CreateSampler(&pass, slot(0));
+    frames(-100, Renewal::kRestFrames + Renewal::kWaitFrames);
+    if (!look(2, 1, 2, 2, "another kind in its place")) return Fail("samplers: a sampler of another kind was written over");
+    if (live12::MipBiasFixed()) return Fail("samplers: a compute pass's own sampler counted as the scene's");
+    // A heap the game gives back is let go.
+    samplers.Reset();
+    frames(-100, 130);
+    if (!says("heaps=0 ")) return Fail("samplers: a heap the game gave back was held");
+    live12::Detach();
+    live12::testing::Reset();
+    if (device->GetDeviceRemovedReason() != S_OK) return Fail("samplers: the device was removed");
+    if (checked && LayerErrors()) return Fail("samplers: the debug layer reported errors");
+    std::printf("live D3D12 observer, the game's samplers on WARP: passed\n");
+    return 0;
+}
+
+// camerasubmit.1: a game that writes its camera into a constant buffer after it recorded the draws that read it, and before it
+// submits them, in three places in turns (Elden Ring). The camera of each frame is the one submitted with it, in order.
+int RunCamera(bool checked)
+{
+    live12::testing::Reset();
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))
+        || FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return Skip("camera: no Direct3D 12 device on WARP");
+    ComPtr<ID3D12InfoQueue> infoQueue;
+    struct InfoQueueScope { ~InfoQueueScope() { gInfoQueue = nullptr; } } infoQueueScope;
+    if (checked && SUCCEEDED(device.As(&infoQueue)) && infoQueue) gInfoQueue = infoQueue.Get();
+    if (!live12::testing::Force(device.Get())) return Fail("camera: the hooks");
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator, feedAllocator;
+    ComPtr<ID3D12GraphicsCommandList> list, feedList;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue)))
+        || FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+        || FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&feedAllocator)))
+        || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) || FAILED(list->Close())
+        || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, feedAllocator.Get(), nullptr, IID_PPV_ARGS(&feedList))) || FAILED(feedList->Close())
+        || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return Fail("camera: queue, lists and fence");
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.NumParameters = 1;
+    rootDesc.pParameters = &parameter;
+    ComPtr<ID3DBlob> blob, errors;
+    ComPtr<ID3D12RootSignature> root;
+    if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors))
+        || FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)))) return Fail("camera: root signature");
+    const auto sceneVs = Compile("SceneVS", "vs_5_0");   // its depth is the buffer's first number, 0.97 here
+    if (!sceneVs) return Fail("camera: shader");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pipelineDesc{};
+    pipelineDesc.pRootSignature = root.Get();
+    pipelineDesc.VS = {sceneVs->GetBufferPointer(), sceneVs->GetBufferSize()};
+    pipelineDesc.SampleMask = UINT_MAX;
+    pipelineDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pipelineDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pipelineDesc.RasterizerState.DepthClipEnable = TRUE;
+    pipelineDesc.DepthStencilState.DepthEnable = TRUE;
+    pipelineDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pipelineDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    pipelineDesc.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+    pipelineDesc.DepthStencilState.BackFace = pipelineDesc.DepthStencilState.FrontFace;
+    pipelineDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pipelineDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    pipelineDesc.SampleDesc.Count = 1;
+    ComPtr<ID3D12PipelineState> pipeline;
+    if (FAILED(device->CreateGraphicsPipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline)))) return Fail("camera: pipeline");
+
+    D3D12_HEAP_PROPERTIES local{}, upload{};
+    local.Type = D3D12_HEAP_TYPE_DEFAULT;
+    upload.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC depthDesc{};
+    depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    depthDesc.Width = kWidth;
+    depthDesc.Height = kHeight;
+    depthDesc.DepthOrArraySize = 1;
+    depthDesc.MipLevels = 1;
+    depthDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+    depthDesc.SampleDesc.Count = 1;
+    depthDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    D3D12_CLEAR_VALUE cleared{};
+    cleared.Format = DXGI_FORMAT_D32_FLOAT;
+    constexpr UINT kPlaces = 3, kPlaceBytes = 65536;   // further apart than the search reads
+    D3D12_RESOURCE_DESC bufferDesc{};
+    bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufferDesc.Width = UINT64(kPlaces) * kPlaceBytes;
+    bufferDesc.Height = 1;
+    bufferDesc.DepthOrArraySize = 1;
+    bufferDesc.MipLevels = 1;
+    bufferDesc.SampleDesc.Count = 1;
+    bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    heapDesc.NumDescriptors = 1;
+    ComPtr<ID3D12Resource> depth, constants;
+    ComPtr<ID3D12DescriptorHeap> dsvHeap;
+    uint8_t* mapped = nullptr;
+    if (FAILED(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &depthDesc, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cleared, IID_PPV_ARGS(&depth)))
+        || FAILED(device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &bufferDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&constants)))
+        || FAILED(constants->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))
+        || FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&dsvHeap)))) return Fail("camera: targets");
+    std::memset(mapped, 0, size_t(bufferDesc.Width));
+    D3D12_DEPTH_STENCIL_VIEW_DESC viewDesc{};
+    viewDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    viewDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateDepthStencilView(depth.Get(), &viewDesc, dsv);
+
+    alignas(void*) char chainStub[64]{};
+    if (!live12::Attach(reinterpret_cast<IDXGISwapChain*>(chainStub), queue.Get(), kWidth, kHeight)) return Fail("camera: Attach");
+    live12::SetCameraRead(true);
+    live12::SetCameraTrusted(true);
+    // Its offsets, in pixels: a cycle of eight, and the first of them again at the end.
+    constexpr float kOffsets[8][2] = {{0.0f, -0.167f}, {-0.25f, 0.167f}, {0.25f, -0.389f}, {-0.375f, -0.056f}, {0.125f, 0.278f},
+        {-0.125f, -0.278f}, {0.375f, 0.056f}, {-0.4375f, 0.389f}};
+    const D3D12_VIEWPORT viewport{0.0f, 0.0f, float(kWidth), float(kHeight), 0.0f, 1.0f};
+    const D3D12_RECT scissor{0, 0, LONG(kWidth), LONG(kHeight)};
+    scene_feed::live::SceneCapture capture;
+    UINT64 fenceValue = 0;
+    const auto frame = [&](int index, bool scene) {
+        const UINT place = UINT(index) % kPlaces;
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), pipeline.Get()))) return false;
+        list->SetGraphicsRootSignature(root.Get());
+        list->SetGraphicsRootConstantBufferView(0, constants->GetGPUVirtualAddress() + UINT64(place) * kPlaceBytes);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &scissor);
+        list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+        list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+        for (int draw = 0; scene && draw < kSceneDraws; ++draw) list->DrawInstanced(3, 1, 0, 0);
+        if (FAILED(list->Close())) return false;
+        // Only now: the camera, by rows, its projection times its view. It turns and moves a little in every frame.
+        const float angle = 0.002f * float(index), sine = std::sin(angle), cosine = std::cos(angle);
+        const float focalY = 1.732f, focalX = focalY * float(kHeight) / float(kWidth), along = 3.0f + 0.01f * float(index), up = -1.5f, away = 12.0f;
+        const float shiftX = 2.0f * kOffsets[index % 8][0] / float(kWidth), shiftY = -2.0f * kOffsets[index % 8][1] / float(kHeight);
+        const float camera[16] = {focalX * cosine - shiftX * sine, 0.0f, focalX * sine + shiftX * cosine, focalX * along + shiftX * away,
+            -shiftY * sine, focalY, shiftY * cosine, focalY * up + shiftY * away, 0.0f, 0.0f, 0.0f, 0.1f, -sine, 0.0f, cosine, away};
+        std::memcpy(mapped + size_t(place) * kPlaceBytes, camera, sizeof(camera));
+        ID3D12CommandList* const lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        if (FAILED(feedAllocator->Reset()) || FAILED(feedList->Reset(feedAllocator.Get(), nullptr))) return false;
+        live12::Capture(feedList.Get(), capture);
+        if (FAILED(feedList->Close())) return false;
+        ID3D12CommandList* const feedLists[] = {feedList.Get()};
+        queue->ExecuteCommandLists(1, feedLists);
+        live12::EndFrame();
+        // No event: the wait returns once the fence is there.
+        return SUCCEEDED(queue->Signal(fence.Get(), ++fenceValue)) && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, nullptr));
+    };
+    int index = 0;
+    for (; index < 60; ++index) if (!frame(index, true)) return Fail("camera: a frame");
+    char line[704]{};
+    live12::DescribeCamera(line, sizeof(line));
+    std::printf("%s\n", line);
+    const char* at = std::strstr(line, " offsets=");
+    if (!at || !std::strstr(line, "place=found")) return Fail("camera: not found");
+    at += 9;
+    for (int back = 8; back > 0; --back) {
+        float x = 0.0f, y = 0.0f;
+        if (sscanf_s(at, "%f/%f", &x, &y) != 2) return Fail("camera: fewer than eight offsets");
+        const float* const drawn = kOffsets[(index - back) % 8];
+        if (std::fabs(x - drawn[0]) > 0.01f || std::fabs(y - drawn[1]) > 0.01f) {
+            std::printf("camera, %d frame(s) back: read (%.3f, %.3f), drawn with (%.3f, %.3f)\n", back, double(x), double(y), double(drawn[0]), double(drawn[1]));
+            return Fail("camera: not the one each frame was submitted with");
+        }
+        at = std::strchr(at, ',');
+        if (at) ++at;
+        else if (back > 1) return Fail("camera: fewer than eight offsets");
+    }
+    if (!capture.gameCameraKnown || !capture.gameCameraJitters) return Fail("camera: the capture has no camera, or not that it is offset");
+    // A loading screen: no scene, and still no place for an offset of the feed's.
+    for (int empty = 0; empty < 20; ++empty) if (!frame(index++, false)) return Fail("camera: a frame without a scene");
+    if (!capture.gameCameraJitters) return Fail("camera: forgotten in frames without a scene");
+    live12::Detach();
+    live12::SetCameraRead(false);
+    live12::testing::Reset();
+    if (device->GetDeviceRemovedReason() != S_OK) return Fail("camera: the device was removed");
+    if (checked && LayerErrors()) return Fail("camera: the debug layer reported errors");
+    std::printf("live D3D12 observer, a camera written after the draws on WARP: passed\n");
+    return 0;
+}
+
+// offscreenhud.2: a game that finishes its picture in a texture of its own, draws its interface there and puts that on the screen last,
+// on one list or on several, with a copy, a draw, or a draw that turns red over.
+const char kOffscreenShaders[] = R"(
+Texture2D<float4> picture : register(t0);
+float4 FullVS(uint id : SV_VertexID) : SV_Position
+{
+    const float2 p = float2((id << 1) & 2, id & 2);
+    return float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}
+float4 CopyPS(float4 position : SV_Position) : SV_Target { return float4(picture.Load(int3(position.xy, 0)).rgb, 1.0); }
+float4 CurvePS(float4 position : SV_Position) : SV_Target
+{
+    const float4 shown = picture.Load(int3(position.xy, 0));
+    return float4(1.0 - shown.r, shown.gb, 1.0);
+}
+float4 PanelPS(float4 position : SV_Position) : SV_Target { return float4(0.0, 1.0, 0.0, 1.0); }
+)";
+
+int RunOffscreen(bool checked)
+{
+    live12::testing::Reset();
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))
+        || FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return Skip("offscreen interface: no Direct3D 12 device on WARP");
+    ComPtr<ID3D12InfoQueue> infoQueue;
+    struct InfoQueueScope { ~InfoQueueScope() { gInfoQueue = nullptr; } } infoQueueScope;
+    if (checked && SUCCEEDED(device.As(&infoQueue)) && infoQueue) gInfoQueue = infoQueue.Get();
+    if (!live12::testing::Force(device.Get())) return Fail("offscreen interface: the hooks");
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12CommandAllocator> allocators[4];
+    ComPtr<ID3D12GraphicsCommandList> lists[4];          // three of the game's, and the feed's
+    if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue)))
+        || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return Fail("offscreen interface: queue and fence");
+    for (int index = 0; index < 4; ++index)
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocators[index])))
+            || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[index].Get(), nullptr, IID_PPV_ARGS(&lists[index])))
+            || FAILED(lists[index]->Close())) return Fail("offscreen interface: lists");
+    ID3D12GraphicsCommandList* const feed = lists[3].Get();
+
+    D3D12_DESCRIPTOR_RANGE range{};
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range.NumDescriptors = 1;
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameter.DescriptorTable.NumDescriptorRanges = 1;
+    parameter.DescriptorTable.pDescriptorRanges = &range;
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.NumParameters = 1;
+    rootDesc.pParameters = &parameter;
+    ComPtr<ID3DBlob> blob, errors;
+    ComPtr<ID3D12RootSignature> root;
+    if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors))
+        || FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
+        return Fail("offscreen interface: root signature");
+    constexpr DXGI_FORMAT kShown = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const auto compile = [](const char* entry, const char* target) {
+        ComPtr<ID3DBlob> code, said;
+        if (FAILED(D3DCompile(kOffscreenShaders, sizeof(kOffscreenShaders) - 1, nullptr, nullptr, nullptr, entry, target, 0, 0, &code, &said)))
+            std::printf("shader %s: %s\n", entry, said ? static_cast<const char*>(said->GetBufferPointer()) : "");
+        return code;
+    };
+    const auto fullVs = compile("FullVS", "vs_5_0");
+    if (!fullVs) return Fail("offscreen interface: vertex shader");
+    const auto pipeline = [&](const char* entry, D3D12_BLEND over, ComPtr<ID3D12PipelineState>& made) {
+        const auto code = compile(entry, "ps_5_0");
+        if (!code) return false;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root.Get();
+        desc.VS = {fullVs->GetBufferPointer(), fullVs->GetBufferSize()};
+        desc.PS = {code->GetBufferPointer(), code->GetBufferSize()};
+        auto& blend = desc.BlendState.RenderTarget[0];
+        blend.BlendEnable = over != D3D12_BLEND_ZERO;
+        blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+        blend.DestBlend = blend.DestBlendAlpha = over;
+        blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        desc.SampleMask = UINT_MAX;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.RasterizerState.DepthClipEnable = TRUE;
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = kShown;
+        desc.SampleDesc.Count = 1;
+        return SUCCEEDED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&made)));
+    };
+    ComPtr<ID3D12PipelineState> plain, curve, panel;
+    if (!pipeline("CopyPS", D3D12_BLEND_ZERO, plain) || !pipeline("CurvePS", D3D12_BLEND_ZERO, curve)
+        || !pipeline("PanelPS", D3D12_BLEND_INV_SRC_ALPHA, panel)) return Fail("offscreen interface: pipelines");
+
+    constexpr auto kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    constexpr auto kTarget = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    const auto texture = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& made) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, kRead, nullptr, IID_PPV_ARGS(&made)));
+    };
+    ComPtr<ID3D12Resource> world, finished, screen;
+    ComPtr<ID3D12DescriptorHeap> targets, reads;
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    heapDesc.NumDescriptors = 3;
+    if (!texture(DXGI_FORMAT_R16G16B16A16_FLOAT, world) || !texture(kShown, finished) || !texture(kShown, screen)
+        || FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&targets)))) return Fail("offscreen interface: textures");
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heapDesc.NumDescriptors = 2;
+    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&reads)))) return Fail("offscreen interface: views");
+    const auto target = [&](UINT index) {
+        auto handle = targets->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += SIZE_T(index) * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        return handle;
+    };
+    const UINT readBytes = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const auto read = [&](UINT index) {
+        auto handle = reads->GetGPUDescriptorHandleForHeapStart();
+        handle.ptr += UINT64(index) * readBytes;
+        return handle;
+    };
+    device->CreateRenderTargetView(world.Get(), nullptr, target(0));
+    device->CreateRenderTargetView(finished.Get(), nullptr, target(1));
+    device->CreateRenderTargetView(screen.Get(), nullptr, target(2));
+    auto into = reads->GetCPUDescriptorHandleForHeapStart();
+    device->CreateShaderResourceView(world.Get(), nullptr, into);
+    into.ptr += readBytes;
+    device->CreateShaderResourceView(finished.Get(), nullptr, into);
+
+    alignas(void*) char chainStub[64]{};
+    if (!live12::Attach(reinterpret_cast<IDXGISwapChain*>(chainStub), queue.Get(), kWidth, kHeight)) return Fail("offscreen interface: Attach");
+    live12::SetGameEffects(true, false);
+    live12::PresentedTexture(screen.Get());
+    const D3D12_VIEWPORT whole{0.0f, 0.0f, float(kWidth), float(kHeight), 0.0f, 1.0f}, part{4.0f, 4.0f, float(kWidth / 4), float(kHeight / 4), 0.0f, 1.0f};
+    const D3D12_RECT scissor{0, 0, LONG(kWidth), LONG(kHeight)};
+    enum : unsigned { eHud = 1, eSecondHud = 2, eCurve = 4, eCopy = 8, eMore = 16, eRedraw = 32 };
+    const struct { const char* name; int count; unsigned what; const char* said; bool kept, raw, nothing; int red; } frames[] = {
+        {"the first copy", 1, eHud, "=no_last_copy_seen", false, false, false, 0},
+        {"an interface, all on one list", 1, eHud, "=yes_offscreen", true, true, false, 64},
+        {"it is hidden", 1, 0, "=yes_nothing_over_it", false, false, true, 0},
+        {"an interface on the second list, with the copy", 2, eHud, "=yes_offscreen", true, true, false, 64},
+        {"an interface on the second of three lists", 3, eHud, "=yes_offscreen", true, true, false, 64},
+        {"an interface on two lists", 3, eHud | eSecondHud, "=offscreen_not_copied", false, false, false, 0},
+        {"copied with a copy", 1, eHud | eCopy, "=yes_offscreen", true, true, false, 64},
+        {"a copy that turns red over", 1, eHud | eCurve | eRedraw, "=yes_offscreen_drawn_again", true, false, false, 191},
+        {"the same on two lists, at first", 2, eHud | eCurve, "=offscreen_image_lost", false, false, false, 0},
+        {"the same on two lists", 2, eHud | eCurve, "=yes_offscreen_drawn_again", true, false, false, 191},
+        {"the same without an interface", 2, eCurve, "=yes_nothing_over_it", false, false, true, 0},
+        {"and more over the screen", 1, eHud | eCurve | eMore, "=yes_offscreen_drawn_again", true, false, false, 191}};
+    UINT64 fenceValue = 0;
+    for (const auto& frame : frames) {
+        if (frame.what & eRedraw) live12::RedrawLastCopy();
+        for (int index = 0; index < frame.count; ++index) {
+            ID3D12GraphicsCommandList* const list = lists[index].Get();
+            if (FAILED(allocators[index]->Reset()) || FAILED(list->Reset(allocators[index].Get(), nullptr))) return Fail("offscreen interface: reset");
+            ID3D12DescriptorHeap* const heaps[] = {reads.Get()};
+            list->SetDescriptorHeaps(1, heaps);
+            list->SetGraphicsRootSignature(root.Get());
+            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list->RSSetViewports(1, &whole);
+            list->RSSetScissorRects(1, &scissor);
+            const auto change = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+                const D3D12_RESOURCE_BARRIER barrier = Transition(resource, from, to);
+                list->ResourceBarrier(1, &barrier);
+            };
+            const auto bind = [&](UINT which) {
+                const auto handle = target(which);
+                list->OMSetRenderTargets(1, &handle, FALSE, nullptr);
+            };
+            const auto hud = [&] {
+                list->SetPipelineState(panel.Get());
+                list->RSSetViewports(1, &part);
+                list->DrawInstanced(6, 1, 0, 0);
+                list->DrawInstanced(6, 1, 0, 0);
+                list->RSSetViewports(1, &whole);
+            };
+            list->SetGraphicsRootDescriptorTable(0, read(0));
+            if (!index) {
+                const float colour[4] = {0.25f, 0.25f, 0.5f, 1.0f};
+                change(world.Get(), kRead, kTarget);
+                list->ClearRenderTargetView(target(0), colour, 0, nullptr);
+                change(world.Get(), kTarget, kRead);
+                change(finished.Get(), kRead, kTarget);
+                bind(1);
+                list->SetPipelineState(plain.Get());
+                list->DrawInstanced(3, 1, 0, 0);
+            } else bind(1);                                  // it is a render target since the list before
+            if ((frame.what & eHud) && index == (frame.count > 1 ? 1 : 0)) hud();
+            if ((frame.what & eSecondHud) && index == frame.count - 1) hud();
+            if (index == frame.count - 1) {
+                if (frame.what & eCopy) {
+                    change(finished.Get(), kTarget, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    change(screen.Get(), kRead, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->CopyResource(screen.Get(), finished.Get());
+                    change(finished.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kRead);
+                    change(screen.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kRead);
+                } else {
+                    change(finished.Get(), kTarget, kRead);
+                    change(screen.Get(), kRead, kTarget);
+                    bind(2);
+                    list->SetPipelineState(frame.what & eCurve ? curve.Get() : plain.Get());
+                    list->SetGraphicsRootDescriptorTable(0, read(1));
+                    list->DrawInstanced(3, 1, 0, 0);
+                    if (frame.what & eMore) {
+                        // Without another bind: what the game had bound is bound again after the second copy.
+                        list->SetPipelineState(panel.Get());
+                        list->DrawInstanced(6, 1, 0, 0);
+                    }
+                    change(screen.Get(), kTarget, kRead);
+                }
+            }
+            if (FAILED(list->Close())) return Fail("offscreen interface: close");
+        }
+        ID3D12CommandList* game[3] = {lists[0].Get(), lists[1].Get(), lists[2].Get()};
+        queue->ExecuteCommandLists(UINT(frame.count), game);
+        live12::PresentedTexture(screen.Get());
+        scene_feed::live::SceneCapture capture;
+        if (FAILED(allocators[3]->Reset()) || FAILED(feed->Reset(allocators[3].Get(), nullptr))) return Fail("offscreen interface: feed");
+        live12::Capture(feed, capture);
+        Readback clean, shown, own;
+        if ((capture.beforeUi && !RecordReadback(device.Get(), feed, capture.beforeUi, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, clean))
+            || !RecordReadback(device.Get(), feed, screen.Get(), kRead, shown)
+            || !RecordReadback(device.Get(), feed, finished.Get(), kRead, own)) return Fail("offscreen interface: readbacks");
+        if (FAILED(feed->Close())) return Fail("offscreen interface: feed close");
+        ID3D12CommandList* const feedLists[] = {feed};
+        queue->ExecuteCommandLists(1, feedLists);
+        if (FAILED(queue->Signal(fence.Get(), ++fenceValue)) || FAILED(fence->SetEventOnCompletion(fenceValue, nullptr))) return Fail("offscreen interface: wait");
+        live12::EndFrame();
+        char line[1400]{};
+        live12::Describe(line, sizeof(line));
+        const char* const said = std::strstr(line, " before_interface=");
+        std::printf("DX12 interface in a texture of the game's own, %s: %s\n", frame.name, said ? said + 1 : "not described");
+        if (!said || std::strcmp(said + 17, frame.said) || bool(capture.beforeUi) != frame.kept || capture.beforeUiRaw != frame.raw
+            || capture.nothingOver != frame.nothing) return Fail("offscreen interface: whether the picture before it was kept");
+        std::vector<uint8_t> screenTexels, ownTexels, cleanTexels;
+        if (!Texels(shown, screenTexels) || !Texels(own, ownTexels) || (frame.kept && !Texels(clean, cleanTexels))) return Fail("offscreen interface: map");
+        const auto near8 = [](int a, int b) { return std::abs(a - b) <= 1; };
+        // The game's own pictures are what they are without the mod: the panel in both, and red turned over by the last copy alone.
+        const size_t inside = (size_t(10) * kWidth + 10) * 4, outside = (size_t(kHeight - 10) * kWidth + kWidth - 10) * 4;
+        const bool turned = (frame.what & eCurve) != 0, covered = (frame.what & eMore) != 0;
+        const int red = turned ? 191 : 64;
+        if (!near8(ownTexels[outside], 64) || !near8(ownTexels[inside + 1], frame.what & eHud ? 255 : 64)
+            || !near8(screenTexels[outside], covered ? 0 : red) || !near8(screenTexels[outside + 1], covered ? 255 : 64)
+            || !near8(screenTexels[inside + 1], covered || (frame.what & eHud) ? 255 : 64)) return Fail("offscreen interface: the game's own pictures");
+        for (size_t at = 0; at < cleanTexels.size(); at += 4)
+            if (!near8(cleanTexels[at], frame.red) || !near8(cleanTexels[at + 1], 64) || !near8(cleanTexels[at + 2], 128)) {
+                std::printf("texel %zu is %u %u %u\n", at / 4, cleanTexels[at], cleanTexels[at + 1], cleanTexels[at + 2]);
+                return Fail("offscreen interface: the picture before it");
+            }
+    }
+    live12::SetGameEffects(false, false);
+    live12::Detach();
+    live12::testing::Reset();
+    if (device->GetDeviceRemovedReason() != S_OK) return Fail("offscreen interface: the device was removed");
+    if (checked && LayerErrors()) return Fail("offscreen interface: the debug layer reported errors");
+    std::printf("live D3D12 observer, an interface in a texture of the game's own on WARP: passed\n");
+    return 0;
+}
+
+// apartlayer.1: a game that draws its interface into a texture of its own and lays it over the scene in the pass that fills the screen,
+// or a texture the last copy reads. On one list or two. The pass turns red over, so that only drawing it again gives the right picture,
+// and its pipeline, made either way, asks for a depth test it has no buffer for and for a blend that keeps nothing.
+const char kApartShaders[] = R"(
+Texture2D<float4> scene : register(t0);
+Texture2D<float4> over : register(t1);
+float4 FullVS(uint id : SV_VertexID) : SV_Position
+{
+    const float2 p = float2(id & 1, id >> 1);
+    return float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}
+float4 JoinPS(float4 position : SV_Position) : SV_Target
+{
+    const float4 s = scene.Load(int3(position.xy, 0)), o = over.Load(int3(position.xy, 0));
+    return float4(float3(1.0 - s.r, s.gb) * (1.0 - o.a) + o.rgb, 1.0);
+}
+float4 CopyPS(float4 position : SV_Position) : SV_Target { return float4(scene.Load(int3(position.xy, 0)).rgb, 1.0); }
+float4 PanelPS(float4 position : SV_Position) : SV_Target { return float4(0.0, 1.0, 0.0, 1.0); }
+)";
+
+int RunApart(bool checked)
+{
+    live12::testing::Reset();
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))
+        || FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return Skip("interface apart: no Direct3D 12 device on WARP");
+    ComPtr<ID3D12InfoQueue> infoQueue;
+    struct InfoQueueScope { ~InfoQueueScope() { gInfoQueue = nullptr; } } infoQueueScope;
+    if (checked && SUCCEEDED(device.As(&infoQueue)) && infoQueue) gInfoQueue = infoQueue.Get();
+    if (!live12::testing::Force(device.Get())) return Fail("interface apart: the hooks");
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12CommandAllocator> allocators[3];
+    ComPtr<ID3D12GraphicsCommandList> lists[3];          // two of the game's, and the feed's
+    if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue)))
+        || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return Fail("interface apart: queue and fence");
+    for (int index = 0; index < 3; ++index)
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocators[index])))
+            || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[index].Get(), nullptr, IID_PPV_ARGS(&lists[index])))
+            || FAILED(lists[index]->Close())) return Fail("interface apart: lists");
+    ID3D12GraphicsCommandList* const feed = lists[2].Get();
+
+    D3D12_DESCRIPTOR_RANGE range{};
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range.NumDescriptors = 2;
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameter.DescriptorTable.NumDescriptorRanges = 1;
+    parameter.DescriptorTable.pDescriptorRanges = &range;
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.NumParameters = 1;
+    rootDesc.pParameters = &parameter;
+    ComPtr<ID3DBlob> blob, errors;
+    ComPtr<ID3D12RootSignature> root;
+    if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors))
+        || FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
+        return Fail("interface apart: root signature");
+    const auto compile = [](const char* entry, const char* target) {
+        ComPtr<ID3DBlob> code, said;
+        if (FAILED(D3DCompile(kApartShaders, sizeof(kApartShaders) - 1, nullptr, nullptr, nullptr, entry, target, 0, 0, &code, &said)))
+            std::printf("shader %s: %s\n", entry, said ? static_cast<const char*>(said->GetBufferPointer()) : "");
+        return code;
+    };
+    const auto fullVs = compile("FullVS", "vs_5_0");
+    if (!fullVs) return Fail("interface apart: vertex shader");
+    constexpr DXGI_FORMAT kShown = DXGI_FORMAT_R8G8B8A8_UNORM, kScene = DXGI_FORMAT_R10G10B10A2_UNORM;
+    ComPtr<ID3D12Device2> device2;
+    device.As(&device2);
+    const auto pipeline = [&](const char* entry, bool over, bool tested, bool stream, ComPtr<ID3D12PipelineState>& made) {
+        const auto code = compile(entry, "ps_5_0");
+        if (!code) return false;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root.Get();
+        desc.VS = {fullVs->GetBufferPointer(), fullVs->GetBufferSize()};
+        desc.PS = {code->GetBufferPointer(), code->GetBufferSize()};
+        auto& blend = desc.BlendState.RenderTarget[0];
+        blend.BlendEnable = over || tested;
+        blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+        blend.DestBlend = blend.DestBlendAlpha = over ? D3D12_BLEND_INV_SRC_ALPHA : D3D12_BLEND_ZERO;
+        blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        desc.SampleMask = UINT_MAX;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.RasterizerState.DepthClipEnable = TRUE;
+        desc.DepthStencilState.DepthEnable = tested && !checked;   // the debug layer may have something to say about it
+        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = kShown;
+        desc.SampleDesc.Count = 1;
+        if (!stream || !device2) return SUCCEEDED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&made)));
+        struct alignas(void*) Root { UINT tag; ID3D12RootSignature* value; };
+        struct alignas(void*) Stage { UINT tag; D3D12_SHADER_BYTECODE value; };
+        struct alignas(void*) Raster { UINT tag; D3D12_RASTERIZER_DESC value; };
+        struct alignas(void*) Depth { UINT tag; D3D12_DEPTH_STENCIL_DESC value; };
+        struct alignas(void*) Formats { UINT tag; D3D12_RT_FORMAT_ARRAY value; };
+        struct alignas(void*) Topology { UINT tag; D3D12_PRIMITIVE_TOPOLOGY_TYPE value; };
+        // Its blend is left out: nothing is blended then.
+        struct { Root root; Stage vs, ps; Raster raster; Depth depth; Formats formats; Topology topology; } parts{};
+        parts.root = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.Get()};
+        parts.vs = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, desc.VS};
+        parts.ps = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, desc.PS};
+        parts.raster = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, desc.RasterizerState};
+        parts.depth = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, desc.DepthStencilState};
+        parts.formats.tag = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+        parts.formats.value.NumRenderTargets = 1;
+        parts.formats.value.RTFormats[0] = kShown;
+        parts.topology = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, desc.PrimitiveTopologyType};
+        const D3D12_PIPELINE_STATE_STREAM_DESC streamed{sizeof(parts), &parts};
+        return SUCCEEDED(device2->CreatePipelineState(&streamed, IID_PPV_ARGS(&made)));
+    };
+    ComPtr<ID3D12PipelineState> join, streamJoin, plain, panel;
+    if (!pipeline("JoinPS", false, true, false, join) || !pipeline("JoinPS", false, true, true, streamJoin) || !pipeline("CopyPS", false, false, false, plain)
+        || !pipeline("PanelPS", true, false, false, panel)) return Fail("interface apart: pipelines");
+
+    constexpr auto kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    constexpr auto kTarget = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    const auto texture = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& made) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = kWidth;
+        desc.Height = kHeight;
+        desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, kRead, nullptr, IID_PPV_ARGS(&made)));
+    };
+    ComPtr<ID3D12Resource> images[4];                    // the scene, the interface, a finished picture of the game's own, the screen
+    ComPtr<ID3D12DescriptorHeap> targets, reads;
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    heapDesc.NumDescriptors = 4;
+    if (!texture(kScene, images[0]) || !texture(kShown, images[1]) || !texture(kShown, images[2]) || !texture(kShown, images[3])
+        || FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&targets)))) return Fail("interface apart: textures");
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&reads)))) return Fail("interface apart: views");
+    const auto target = [&](UINT index) {
+        auto handle = targets->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += SIZE_T(index) * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        return handle;
+    };
+    const UINT readBytes = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const auto read = [&](UINT index) {
+        auto handle = reads->GetGPUDescriptorHandleForHeapStart();
+        handle.ptr += UINT64(index) * readBytes;
+        return handle;
+    };
+    for (UINT index = 0; index < 4; ++index) device->CreateRenderTargetView(images[index].Get(), nullptr, target(index));
+    // Two tables: the scene and the interface, and the finished picture twice.
+    for (UINT index = 0; index < 4; ++index) {
+        auto into = reads->GetCPUDescriptorHandleForHeapStart();
+        into.ptr += SIZE_T(index) * readBytes;
+        device->CreateShaderResourceView(images[index < 2 ? index : 2].Get(), nullptr, into);
+    }
+
+    alignas(void*) char chainStub[64]{};
+    ID3D12Resource* const screen = images[3].Get();
+    if (!live12::Attach(reinterpret_cast<IDXGISwapChain*>(chainStub), queue.Get(), kWidth, kHeight)) return Fail("interface apart: Attach");
+    live12::SetGameEffects(true, false);
+    live12::PresentedTexture(screen);
+    const D3D12_VIEWPORT whole{0.0f, 0.0f, float(kWidth), float(kHeight), 0.0f, 1.0f}, part{4.0f, 4.0f, float(kWidth / 4), float(kHeight / 4), 0.0f, 1.0f};
+    const D3D12_RECT scissor{0, 0, LONG(kWidth), LONG(kHeight)};
+    enum : unsigned { eHud = 1, eStream = 2, eInside = 4, eMore = 8 };
+    const struct { const char* name; int count; unsigned what; const char* said; bool kept; } frames[] = {
+        {"the first pass", 1, eHud, "=several_pictures_joined", false},
+        {"the second", 1, eHud, "=several_pictures_joined", false},
+        {"the third", 1, eHud, "=several_pictures_joined", false},
+        {"known by what is done to it", 1, eHud, "=yes_drawn_without_it", true},
+        {"nothing in it", 1, 0, "=yes_drawn_without_it", true},
+        {"drawn on another list", 2, eHud, "=yes_drawn_without_it", true},
+        {"a pipeline made from a stream", 1, eHud | eStream, "=yes_drawn_without_it", true},
+        {"more over the screen", 1, eHud | eMore, "=yes_drawn_without_it", true},
+        {"joined in a texture, whose copy is new", 1, eHud | eInside, "=no_last_copy_seen", false},
+        {"joined in a texture", 1, eHud | eInside, "=yes_offscreen", true},
+        {"on another list", 2, eHud | eInside, "=yes_offscreen", true}};
+    UINT64 fenceValue = 0;
+    for (const auto& frame : frames) {
+        for (int index = 0; index < frame.count; ++index) {
+            ID3D12GraphicsCommandList* const list = lists[index].Get();
+            if (FAILED(allocators[index]->Reset()) || FAILED(list->Reset(allocators[index].Get(), nullptr))) return Fail("interface apart: reset");
+            ID3D12DescriptorHeap* const heaps[] = {reads.Get()};
+            list->SetDescriptorHeaps(1, heaps);
+            list->SetGraphicsRootSignature(root.Get());
+            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            list->RSSetViewports(1, &whole);
+            list->RSSetScissorRects(1, &scissor);
+            const auto change = [&](UINT which, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+                const D3D12_RESOURCE_BARRIER barrier = Transition(images[which].Get(), from, to);
+                list->ResourceBarrier(1, &barrier);
+            };
+            const auto bind = [&](UINT which) {
+                const auto handle = target(which);
+                list->OMSetRenderTargets(1, &handle, FALSE, nullptr);
+            };
+            if (!index) {
+                const float colour[4] = {0.25f, 0.25f, 0.5f, 1.0f}, nothing[4]{};
+                change(0, kRead, kTarget);
+                list->ClearRenderTargetView(target(0), colour, 0, nullptr);
+                change(0, kTarget, kRead);
+                change(1, kRead, kTarget);
+                list->ClearRenderTargetView(target(1), nothing, 0, nullptr);
+                bind(1);
+                if (frame.what & eHud) {
+                    list->SetPipelineState(panel.Get());
+                    list->RSSetViewports(1, &part);
+                    list->DrawInstanced(4, 1, 0, 0);
+                    list->DrawInstanced(4, 1, 0, 0);
+                    list->RSSetViewports(1, &whole);
+                }
+                change(1, kTarget, kRead);
+            }
+            if (index == frame.count - 1) {
+                const UINT into = frame.what & eInside ? 2 : 3;
+                change(into, kRead, kTarget);
+                bind(into);
+                list->SetPipelineState(frame.what & eStream ? streamJoin.Get() : join.Get());
+                list->SetGraphicsRootDescriptorTable(0, read(0));
+                list->DrawInstanced(4, 1, 0, 0);
+                if (frame.what & eMore) {
+                    // Without another bind: what the game had bound is bound again after the second pass.
+                    list->SetPipelineState(panel.Get());
+                    list->RSSetViewports(1, &part);
+                    list->DrawInstanced(4, 1, 0, 0);
+                    list->RSSetViewports(1, &whole);
+                }
+                change(into, kTarget, kRead);
+                if (frame.what & eInside) {
+                    change(3, kRead, kTarget);
+                    bind(3);
+                    list->SetPipelineState(plain.Get());
+                    list->SetGraphicsRootDescriptorTable(0, read(2));
+                    list->DrawInstanced(4, 1, 0, 0);
+                    change(3, kTarget, kRead);
+                }
+            }
+            if (FAILED(list->Close())) return Fail("interface apart: close");
+        }
+        ID3D12CommandList* game[2] = {lists[0].Get(), lists[1].Get()};
+        queue->ExecuteCommandLists(UINT(frame.count), game);
+        live12::PresentedTexture(screen);
+        scene_feed::live::SceneCapture capture;
+        if (FAILED(allocators[2]->Reset()) || FAILED(feed->Reset(allocators[2].Get(), nullptr))) return Fail("interface apart: feed");
+        live12::Capture(feed, capture);
+        Readback clean, shown, own;
+        if ((capture.beforeUi && !RecordReadback(device.Get(), feed, capture.beforeUi, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, clean))
+            || !RecordReadback(device.Get(), feed, screen, kRead, shown)
+            || !RecordReadback(device.Get(), feed, images[1].Get(), kRead, own)) return Fail("interface apart: readbacks");
+        if (FAILED(feed->Close())) return Fail("interface apart: feed close");
+        ID3D12CommandList* const feedLists[] = {feed};
+        queue->ExecuteCommandLists(1, feedLists);
+        if (FAILED(queue->Signal(fence.Get(), ++fenceValue)) || FAILED(fence->SetEventOnCompletion(fenceValue, nullptr))) return Fail("interface apart: wait");
+        live12::EndFrame();
+        char line[1400]{};
+        live12::Describe(line, sizeof(line));
+        const char* const said = std::strstr(line, " before_interface=");
+        std::printf("DX12 interface in a texture of its own, %s: %s\n", frame.name, said ? said + 1 : "not described");
+        if (!said || std::strcmp(said + 17, frame.said) || bool(capture.beforeUi) != frame.kept || capture.nothingOver)
+            return Fail("interface apart: whether the picture without it was made");
+        std::vector<uint8_t> screenTexels, ownTexels, cleanTexels;
+        if (!Texels(shown, screenTexels) || !Texels(own, ownTexels) || (frame.kept && !Texels(clean, cleanTexels))) return Fail("interface apart: map");
+        const auto near8 = [](int a, int b) { return std::abs(a - b) <= 1; };
+        // The game's own pictures are what they are without the mod: the panel on the screen, and in its own texture still.
+        const size_t inside = (size_t(10) * kWidth + 10) * 4, outside = (size_t(kHeight - 10) * kWidth + kWidth - 10) * 4;
+        const bool hud = (frame.what & eHud) != 0;
+        if (ownTexels[outside + 3] || ownTexels[inside + 1] != (hud ? 255 : 0) || ownTexels[inside + 3] != (hud ? 255 : 0)
+            || !near8(screenTexels[outside], 191) || !near8(screenTexels[outside + 1], 64) || !near8(screenTexels[inside], hud ? 0 : 191)
+            || !near8(screenTexels[inside + 1], hud ? 255 : 64)) return Fail("interface apart: the game's own pictures");
+        for (size_t at = 0; at < cleanTexels.size(); at += 4)
+            if (!near8(cleanTexels[at], 191) || !near8(cleanTexels[at + 1], 64) || !near8(cleanTexels[at + 2], 128)) {
+                std::printf("texel %zu is %u %u %u\n", at / 4, cleanTexels[at], cleanTexels[at + 1], cleanTexels[at + 2]);
+                return Fail("interface apart: the picture without it");
+            }
+    }
+    live12::SetGameEffects(false, false);
+    live12::Detach();
+    live12::testing::Reset();
+    if (device->GetDeviceRemovedReason() != S_OK) return Fail("interface apart: the device was removed");
+    if (checked && LayerErrors()) return Fail("interface apart: the debug layer reported errors");
+    std::printf("live D3D12 observer, an interface in a texture of its own on WARP: passed\n");
     return 0;
 }
 
@@ -2537,6 +3889,14 @@ int main(int argc, char** argv)
     const bool checked = argc > 1 && !std::strcmp(argv[1], "--debug-layer");
     const int observer = Run(checked);
     if (observer == 1) return observer;
+    const int samplers = RunSamplers(checked);
+    if (samplers != 0) return samplers;
+    const int camera = RunCamera(checked);
+    if (camera != 0) return camera;
+    const int offscreen = RunOffscreen(checked);
+    if (offscreen != 0) return offscreen;
+    const int apart = RunApart(checked);
+    if (apart != 0) return apart;
     const int taa = RunTaa(checked);
     if (taa != 0) return taa;
     const int upscaler = RunUpscaler(checked);

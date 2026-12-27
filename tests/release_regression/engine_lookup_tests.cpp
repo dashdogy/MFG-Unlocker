@@ -1,4 +1,6 @@
 #include "common.h"
+#include "display_scaling.h"
+#include "engine_hidden_fixture.h"
 #include <cstdint>
 using namespace harness;
 // enginedll.1: a game whose executable only loads an engine DLL, which looks DirectX up itself (engine_lookup_fixture.cpp).
@@ -10,6 +12,9 @@ using Start = int (WINAPI*)();
 using Entry = FARPROC (WINAPI*)(unsigned);
 using Lookup = FARPROC (WINAPI*)(HMODULE, LPCSTR);
 using Factory = HRESULT (WINAPI*)(REFIID, void**);
+using Slot = void** (WINAPI*)(unsigned);
+using Device = HRESULT (WINAPI*)(IUnknown**);
+using ParentFactory = HRESULT (WINAPI*)(IUnknown*, REFIID, void**);
 
 HMODULE LoadAs(const wchar_t* fixture, const wchar_t* folder, const wchar_t* name)
 {
@@ -18,6 +23,23 @@ HMODULE LoadAs(const wchar_t* fixture, const wchar_t* folder, const wchar_t* nam
     swprintf_s(relative, L"%s\\%s", folder, name);
     if (!CopyFileW(fixture, relative, FALSE) || !GetFullPathNameW(relative, MAX_PATH, path, nullptr)) return nullptr;
     return LoadLibraryExW(path, nullptr, 0);   // by full path: Windows' own DLL of that name may be loaded as well
+}
+
+// A protected engine DLL (engine_hidden_fixture.h), loaded by full path.
+HMODULE LoadProtected(const wchar_t* name, Protection protection)
+{
+    wchar_t relative[MAX_PATH]{}, path[MAX_PATH]{};
+    CreateDirectoryW(L"protected", nullptr);
+    swprintf_s(relative, L"protected\\%s", name);
+    if (!ProtectEngine(L"EngineHiddenFixture.dll", relative, protection)
+        || !GetFullPathNameW(relative, MAX_PATH, path, nullptr)) return nullptr;
+    return LoadLibraryExW(path, nullptr, 0);
+}
+
+DWORD PageOf(void** slot)
+{
+    MEMORY_BASIC_INFORMATION memory{};
+    return VirtualQuery(slot, &memory, sizeof(memory)) == sizeof(memory) ? memory.Protect : 0;
 }
 
 // An export read by hand. This executable's GetProcAddress is how the candidate learns that the game uses a DLL.
@@ -54,7 +76,8 @@ int wmain(int argc, wchar_t** argv)
     const FARPROC native[3] = {GetProcAddress(dxgi, "CreateDXGIFactory1"), GetProcAddress(d3d11, "D3D11CreateDevice"),
         GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain")};
     const FARPROC tick = GetProcAddress(kernel, "GetTickCount64");
-    if (!Check(native[0] && native[1] && native[2] && tick, "Windows' own entries read")) return 1;
+    const FARPROC metrics = GetProcAddress(SystemModule(L"user32.dll"), "GetSystemMetrics");
+    if (!Check(native[0] && native[1] && native[2] && tick && metrics, "Windows' own entries read")) return 1;
     // Loaded before the candidate, and used by nobody yet.
     const HMODULE early = LoadAs(L"EngineLookupFixture.dll", L"early", L"EarlyEngine.dll");
     const HMODULE candidate = LoadCandidate(argv[2]);
@@ -97,10 +120,78 @@ int wmain(int argc, wchar_t** argv)
     stays(LoadAs(L"EngineLookupFixture.dll", L"mods", L"version.dll"), "a DLL named as one of Windows' own stays native");
     stays(LoadAs(L"EngineLookupFixture.dll", L"mods", L"SDL2.dll"), "a known library that makes its own devices stays native");
     stays(LoadAs(L"EngineWrapperFixture.dll", L"mods", L"Wrapper.dll"), "a wrapper that exports a factory itself stays native");
+
+    // linkeddx11.1: a renderer that links D3D11CreateDevice, which another DLL of the game's loads and calls (Titanfall 2).
+    // The executable asks nothing of it here, so that its slots are read as they are when LoadLibrary returns.
+    const auto device = [](HMODULE module) {
+        const auto slots = ByHand<Slot>(module, "EngineSlot");
+        return slots ? *slots(1) : nullptr;
+    };
+    Check(device(LoadAs(L"EngineLinkedFixture.dll", L"mods", L"d3dcompiler_47.dll")) == reinterpret_cast<void*>(native[1]),
+        "one that links D3D11 under the name of one of Windows' own stays native");
+    Check(device(LoadAs(L"EngineLinkedFixture.dll", L"mods", L"bink2w64.dll")) == reinterpret_cast<void*>(native[1]),
+        "so does a known library that links it");
+    const int scaling = display_scaling::Awareness();
+    Check(scaling == 0, "this program does not know display scaling, and none of those changed that");
     const HMODULE linked = LoadAs(L"EngineLinkedFixture.dll", L"linked", L"Linked.dll");
+    void* const linkedDevice = device(linked);
+    Check(linkedDevice && linkedDevice != reinterpret_cast<void*>(native[1]) && linkedDevice == reinterpret_cast<void*>(entry(1)),
+        "a renderer's linked D3D11CreateDevice holds the menu's gateway when LoadLibrary returns");
+    Check(display_scaling::Awareness() == 2, "the game gets real pixels with it (displayscaling.2)");
+    {
+        const auto create = ByHand<Device>(linked, "EngineLinkedDevice");
+        const auto parent = ByHand<ParentFactory>(linked, "EngineParentFactory");
+        const auto made = Status(candidate).factoryWrappersCreated;
+        ComPtr<IUnknown> own;
+        ComPtr<IDXGIFactory1> factoryOfOwn;
+        Check(create && parent && SUCCEEDED(create(&own)) && own && SUCCEEDED(parent(own.Get(), IID_PPV_ARGS(&factoryOfOwn)))
+            && Status(candidate).factoryWrappersCreated == made + 1, "the factory of its device's adapter is the menu's proxy");
+    }
     const auto linkedLookup = ByHand<Lookup>(linked, "EngineLookup");
     Check(Uses(linked) && linkedLookup && linkedLookup(dxgi, "CreateDXGIFactory1") == native[0],
         "a name in the import table alone is no lookup");
+
+    // hiddenimports.1: protected engine DLLs. Their calls go through an import table that the PE header does not name.
+    const auto holds = [](void** slot, FARPROC entry) { return *slot == reinterpret_cast<void*>(entry); };
+    const HMODULE hidden = LoadProtected(L"ProtectedEngine.dll", Protection::eFilled);
+    const auto slot = ByHand<Slot>(hidden, "EngineSlot");
+    const auto hiddenEntry = ByHand<Entry>(hidden, "EngineEntry");
+    const auto hiddenLookup = ByHand<Lookup>(hidden, "EngineLookup");
+    if (!Check(slot && hiddenEntry && hiddenLookup, "a protected engine DLL loads")) return 1;
+    Check(holds(slot(0), native[0]) && holds(slot(1), native[1]) && holds(slot(2), native[2]) && holds(slot(3), metrics),
+        "its hidden imports are Windows' own until the executable uses it");
+    const DWORD page = PageOf(slot(0));
+    Check(Uses(hidden) && holds(slot(0), factory), "its hidden CreateDXGIFactory1 import gets the menu's gateway");
+    Check(!holds(slot(1), native[1]) && holds(slot(1), entry(1)), "its hidden D3D11CreateDevice import gets the menu's gateway");
+    Check(!holds(slot(2), native[2]) && holds(slot(2), entry(2)),
+        "its hidden D3D11CreateDeviceAndSwapChain import gets the menu's gateway");
+    Check(holds(slot(3), metrics), "a hidden import that is no DirectX stays native");
+    Check(page && PageOf(slot(0)) == page, "the table's page keeps its protection");
+    Check(hiddenLookup(dxgi, "CreateDXGIFactory1") == factory, "its lookups get the gateways too");
+    const auto wrappers = Status(candidate).factoryWrappersCreated;
+    ComPtr<IDXGIFactory1> called;
+    Check(SUCCEEDED(reinterpret_cast<Factory>(hiddenEntry(0))(IID_PPV_ARGS(&called))) && called
+        && Status(candidate).factoryWrappersCreated == wrappers + 1, "the factory it creates is the menu's proxy");
+
+    const HMODULE writable = LoadProtected(L"ExecutableEngine.dll", Protection::eExecutablePage);
+    const auto writableSlot = ByHand<Slot>(writable, "EngineSlot");
+    const auto executable = [](void** at) { return (PageOf(at) & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0; };
+    Check(writableSlot && holds(writableSlot(0), native[0]) && executable(writableSlot(0)) && Uses(writable)
+        && holds(writableSlot(0), factory) && holds(writableSlot(1), entry(1)) && executable(writableSlot(0)),
+        "a hidden table on an executable page gets them, and the page stays executable");
+
+    const HMODULE stubbed = LoadProtected(L"StubEngine.dll", Protection::eOwnStub);
+    const auto stubSlot = ByHand<Slot>(stubbed, "EngineSlot");
+    void* const stub = stubSlot ? *stubSlot(0) : nullptr;
+    Check(stub && !holds(stubSlot(0), native[0]) && Uses(stubbed) && *stubSlot(0) == stub && holds(stubSlot(1), entry(1)),
+        "a slot that holds the protector's own function is left alone, the others get the gateways");
+
+    const HMODULE unfilled = LoadProtected(L"UnfilledEngine.dll", Protection::eNotFilled);
+    const auto unfilledSlot = ByHand<Slot>(unfilled, "EngineSlot");
+    void* const raw[3] = {unfilledSlot ? *unfilledSlot(0) : nullptr, unfilledSlot ? *unfilledSlot(1) : nullptr,
+        unfilledSlot ? *unfilledSlot(2) : nullptr};
+    Check(raw[0] && Uses(unfilled) && *unfilledSlot(0) == raw[0] && *unfilledSlot(1) == raw[1] && *unfilledSlot(2) == raw[2],
+        "a table nobody filled is left alone");
     Sleep(500);   // the candidate's worker writes the lines run.py looks for
     return gFailures ? 1 : 0;
 }

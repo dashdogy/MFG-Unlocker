@@ -3,6 +3,7 @@
 #include "entry_detour.h"
 #include "ampere_diagnostics.h"
 #include "fg_lifetime_tracker.h"
+#include "gpu_pass_timer.h"
 
 namespace ampere_backend
 {
@@ -63,6 +64,13 @@ bool FrameGenerationQuiescent() noexcept;
 // nvngxcap.1: OptiScaler holds a live FG feature that NVIDIA's runtime did not make: one of its Nvngx replacements
 // (DLSS Enabler, Nukem's, FSR FG, a custom DLL) generates. False until OptiScaler's NGX exports are hooked.
 bool AnotherGeneratorLive() noexcept;
+// dlssquality.9: frame generation went off for another preset or to start anew, and was asked for again: the log gets how
+// long it was away, step by step, with its first generated frame.
+void GenerationOff() noexcept;
+void GenerationOn() noexcept;
+// dlssquality.9: the GPU time of the game's DLSS and DLSS-G calls (D3D12, RTX 40 and 50), since the last call.
+void TimeGpuPasses(bool on) noexcept;
+gpu_pass_timer::Totals TakeGpuPasses() noexcept;
 bool ObserveD3D12Device(void*) noexcept;
 // RTX 30 Vulkan hosts: the VkPhysicalDevice selects and verifies the adapter
 // (CUDA LUID and compute capability 8.6, as for a D3D12 device). The VkDevice

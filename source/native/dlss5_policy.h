@@ -657,7 +657,13 @@ enum class State : uint32_t
     eMissingInputs = 9,
     // The selected Hook Method is not available in this build.
     eStageUnavailable = 10,
+    // queueshare.1: another hook stands on the game's queue submissions and DLSS 5 cannot go behind it (the log names it).
+    eHookBlocked = 11,
+    // Another part of the game's DirectX 12 set-up DLSS 5 does not start on (the log names the step).
+    eSetupFailed = 12,
 };
+// The refusals the log explains and dlss5Result does not.
+constexpr bool LogExplains(State state) noexcept { return state == State::eHookBlocked || state == State::eSetupFailed; }
 
 // NVSDK_NGX_Result values (nvsdk_ngx_defs.h) a failed Create maps to.
 inline constexpr uint32_t kResultFeatureNotSupported = 0xBAD00001u;

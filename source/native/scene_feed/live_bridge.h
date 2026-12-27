@@ -40,6 +40,9 @@ struct Request
     // back buffer in both dimensions and larger in at least one; otherwise, and when false, it is the game's size as
     // before. The window is followed while the chain lives. Everything the game sees keeps the game's size.
     bool outputAtWindow = false;
+    // sekirores.1: with outputAtWindow, a game in fullscreen is told the size it asks of ResizeTarget by a WM_SIZE, as the
+    // display mode change it does not get would tell it (TellSize). For engines that resize their buffers on it alone.
+    bool tellSize = false;
     // A game whose back buffer is FP16 (scRGB, linear BT.709) is presented on an R10G10B10A2 chain in HDR10 (PQ,
     // BT.2020), its image converted on the way: DLSS-G generates no frames on FP16 and scRGB (DLSS-G Programming Guide,
     // 11.0; STAR WARS Jedi: Fallen Order with HDR on, 24 Nov). The game still sees its FP16 chain. False: FP16 is
@@ -67,9 +70,21 @@ bool Capture(live::SceneCapture& out) noexcept;
 // same size or no bridge is active. Valid inside the presentation chain's Present, like Capture.
 bool Color(live::SceneColor& out) noexcept;
 
+// bridgequeue.1: from the feed, after the presentation chain's Present returned and before anything of the next frame
+// (Reflex's sleep, its simulation start): the presenting thread waits until no more of the game's frames are out than
+// its limit allows (bridge_queue.h). Nothing on any other thread. `presented`: what the Present returned.
+void HoldQueue(HRESULT presented) noexcept;
+// sharedread.1: from the feed, right after it has submitted a list that reads the capture. The game's next frame writes its depth,
+// vectors and picture into the same textures: it waits on the graphics card until this one is through with them.
+void ReadDone() noexcept;
+// [SceneFeed] FrameQueue, read again while the game runs: 1 to 3 frames, 0 the game's own limit, or one without any.
+void SetFrameQueue(uint32_t frames) noexcept;
+
 // gameprofile.4: the game's anti-aliasing passes that draw the screen themselves (live11::ColourPass::direct) and were
 // filled in by DLSS, or stretched where it did not run, since the process started.
 uint64_t DirectPasses() noexcept;
+// The game's anti-aliasing passes DLSS took the place of so far (dunia.1).
+uint64_t TaaPasses() noexcept;
 
 // One line for the feed's periodic log entry (sizes, formats, copy path, what the DirectX 11 observer saw).
 void Describe(char* text, size_t count) noexcept;

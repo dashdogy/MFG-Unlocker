@@ -28,6 +28,8 @@ namespace xess_host_unlock
 // XeLL 1.2.x (SDK 2.1.0/2.1.1, what OptiScaler master pairs its XeFG with when the game
 // ships one) has no count gate. Its layout family witnesses the whole setter and binds only its entry
 // (0xD1B0); the ll site is left out, that module is not written, and the setter must still match.
+// xefgcopy.1: without a libxell (null) only the fg sites are written: the Nvngx providers' own XeFG image, whose XeLL-gated
+// swap chain nobody creates.
 inline constexpr uint32_t kLlGate = 0xD1C9;
 inline constexpr uint32_t kLlUngatedSetter = 0xD1B0;
 struct Site
@@ -148,5 +150,26 @@ private:
     uint8_t* sete{};
     uint32_t rva{}, contextOffset{};
     DWORD protection{};
+};
+
+// xefgcopy.1: XeFG raises the residency priority of every heap it creates (ID3D12Device1::SetResidencyPriority, vtable
+// +170h, in its heap creation: fg78 0x1DBA00, fg95 0x1D7730) and reports the heap as failed when that call fails, although
+// CreateHeap succeeded. The priority is a hint only, and newer AMD drivers refuse it for some heaps. OptiScaler answers
+// success for a refused call, but only to callers it knows as XeFG or XeSS by their module, so the providers' own copy
+// (private_runtime.h) would meet the driver's refusal. The function reaches the call only with CreateHeap's S_OK in r15d
+// (test eax,eax / jne on the same value, no write to r15 in between); the `mov r15d,eax` after the call becomes a 3-byte
+// nop, so the heap's own result stands. Found by exact bytes (displacements aside) in the executable sections, unique, in
+// the two families' identical code; no base relocation may touch it. Never written to OptiScaler's shared image. Throws
+// std::runtime_error with the reason.
+class ResidencyHint
+{
+public:
+    explicit ResidencyHint(HMODULE fg);
+    ~ResidencyHint() = default; // production keeps it for the process lifetime
+    ResidencyHint(const ResidencyHint&) = delete;
+    ResidencyHint& operator=(const ResidencyHint&) = delete;
+    uint32_t Rva() const noexcept { return rva; } // the mov
+private:
+    uint32_t rva{};
 };
 }

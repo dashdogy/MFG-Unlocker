@@ -136,6 +136,55 @@ void ProviderPair()
     CHECK(Is(selected(Find(bases, order)), plugin / L"RTXMFG-XeSS"));
 }
 
+// Titanfall 2: the EXE in the game's root, OptiScaler's proxy and its package in bin\x64_retail.
+void HostElsewhere()
+{
+    const Layout game(L"host-elsewhere");
+    const auto proxy = game.game / L"bin" / L"x64_retail";
+    const auto opti = proxy / L"OptiScaler";
+    const auto plugin = opti / L"plugins";
+    const auto known = ReadBases((plugin / L"MFGUnlocker.asi").wstring(), (game.game / L"Titanfall2.exe").wstring());
+    auto bases = known;
+    AddHost(bases, proxy / L"dxgi.dll");
+    CHECK(Is(bases.host, proxy));
+    const auto order = ProviderOrder(bases, proxy / L"dxgi.dll");
+    CHECK(order == Order::eVulkan);
+    const auto selected = [](const Result& r) {
+        return r.found < r.folders.size() ? r.folders[r.found].path : fs::path{};
+    };
+    // The module's three, the host's three, the game's three.
+    const auto folders = Folders(bases, order);
+    CHECK(folders.size() == 9);
+    CHECK(Is(folders[2].path, plugin / L"OptiScaler") && Is(folders[3].path, proxy / L"RTXMFG-XeSS")
+        && Is(folders[4].path, opti) && Is(folders[5].path, proxy) && Is(folders[6].path, game.game));
+    CHECK(!wcscmp(folders[4].base, L"host") && !wcscmp(folders[4].sub, L"OptiScaler"));
+    // Half a pair there is named, and the log line still holds every folder.
+    Touch(opti / kLl);
+    const auto half = Find(bases, order);
+    CHECK(half.reason == "runtime_missing_libxess_fg");
+    const auto json = Json(bases, half);
+    CHECK(json.find("{\"folder\":\"host/OptiScaler\",\"fg\":false,\"ll\":true}") != std::string::npos);
+    CHECK(json.size() < 600 + 2 * JsonText(gRoot.wstring()).size());
+    // The whole pair is found there, and only with the host known.
+    Touch(opti / kFg);
+    CHECK(Is(selected(Find(bases, order)), opti));
+    CHECK(Find(known, order).reason == "runtime_not_found");
+    // It wins over the game's own older pair beside the EXE; the player's folder beside the plugin wins over it.
+    Touch(game.game / kFg);
+    Touch(game.game / kLl);
+    CHECK(Is(selected(Find(bases, order)), opti));
+    Touch(plugin / L"RTXMFG-XeSS" / kFg);
+    Touch(plugin / L"RTXMFG-XeSS" / kLl);
+    CHECK(Is(selected(Find(bases, order)), plugin / L"RTXMFG-XeSS"));
+    // A host beside the EXE or an unknown one adds no folder.
+    for (const fs::path& host : {game.game / L"dxgi.dll", fs::path{}, fs::path(L"dxgi.dll")})
+    {
+        bases = known;
+        AddHost(bases, host);
+        CHECK(bases.host.empty() && Folders(bases, order).size() == 6);
+    }
+}
+
 void Missing()
 {
     const Layout none(L"missing-none");
@@ -293,6 +342,7 @@ int main()
     Orders();
     Found();
     ProviderPair();
+    HostElsewhere();
     Missing();
     Misnamed();
     TooLong();

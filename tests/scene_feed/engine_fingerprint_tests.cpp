@@ -101,6 +101,28 @@ void Flavours()
     fallout[Place::eExeDir] = {"data\\", "game_default.ini"};
     Check(Identify(fallout).engine.empty(), "a data folder and a default ini alone claim nothing");
 
+    // Far Cry 5, as its log of 26 Dec 2026 lists the folders.
+    Observation farcry;
+    farcry.stem = "farcry5";
+    farcry[Place::eExe] = {"farcry5.exe"};
+    farcry[Place::eExeDir] = {"amd_ags_x64.dll", "arcadeeditor64.exe", "bink2w64.dll", "d3dcompiler_47.dll", "farcry5.exe", "fc_m64.dll", "steam_api64.dll"};
+    farcry[Place::eRoot] = {"bin\\", "data_final\\", "support\\"};
+    verdict = Identify(farcry);
+    Check(verdict.engine == "dunia" && verdict.confidence == Confidence::eKnown, "Dunia is identified");
+    farcry[Place::eExeDir] = {"game.exe"};
+    Check(Identify(farcry).engine.empty(), "a data_final folder alone claims nothing");
+
+    // respawn.1: Titanfall 2, as its card of 26 Dec 2026 has it: Source, and Respawn's branch of it by its material system.
+    Observation titanfall;
+    titanfall.stem = "titanfall2";
+    titanfall[Place::eModule] = {"engine.dll", "tier0.dll", "materialsystem_dx11.dll"};
+    titanfall[Place::eExeDir] = {"platform\\"};
+    verdict = Identify(titanfall);
+    Check(verdict.engine == "source" && verdict.flavour == "respawn" && verdict.confidence == Confidence::eKnown, "Respawn's Source is identified");
+    titanfall[Place::eModule].pop_back();
+    verdict = Identify(titanfall);
+    Check(verdict.engine == "source" && verdict.flavour.empty(), "another Source game is not Respawn's");
+
     Observation ue5;
     ue5[Place::eLayout] = {"binaries"};
     ue5[Place::eExe] = {"game-win64-shipping.exe"};
