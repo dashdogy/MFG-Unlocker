@@ -742,6 +742,7 @@ struct Feed
     // runtime, calls taken and DLSS runs in their place, and the last reason one was not taken (said when it changes).
     uint64_t gameFrame = 0;
     uint32_t gameRuntime = 0;
+    uint64_t builtFrame = 0;        // the last frame FSR 2 built into the engine was read (its passes stay watched)
     uint64_t gameCalls = 0, gameReplaced = 0, gameFgFrames = 0;
     const char* gameRefused = "";
     uint64_t gameDlss11Frame = 0;   // dlss11input.1: the frame whose inputs the game's DirectX 11 DLSS call brought
@@ -977,7 +978,7 @@ void DetachLocked(Feed& feed, const char* why) noexcept
     feed.uiFormat = DXGI_FORMAT_UNKNOWN;
     feed.uiFailed = false;
     feed.uiLogged = "";
-    feed.gameFrame = feed.gameDlss11Frame = 0;
+    feed.gameFrame = feed.gameDlss11Frame = feed.builtFrame = 0;
     feed.gameRefused = "";
     feed.gameFgSeen = feed.gameFgOn = false;
     compose::Destroy();
@@ -1011,6 +1012,8 @@ bool OnSceneColour(const SceneColor& scene, ID3D12Resource* target) noexcept;
 void OnUnitySceneEvent();
 // A DirectX 12 game's anti-aliasing pass, DLSS's place (d3d12taa.1, defined with the frame's work below).
 live12::TaaAnswer OnTaaPass12(const live12::TaaPass& pass) noexcept;
+// FSR 2 built into the engine, read off its passes: a call of the game's like any other.
+game_inputs::Answer OnBuiltUpscale12(const game_inputs::Call& call) noexcept;
 // optigaps.1: Unreal's DirectX 11 anti-aliasing pass on OptiScaler's route (defined with the frame's work below).
 bool OnTaaPass11(const live11::TaaPass& pass) noexcept;
 bool OnScaleDraw11(const live11::ColourPass& pass, ID3D11ShaderResourceView** read) noexcept;
@@ -1142,7 +1145,10 @@ bool AttachLocked(Feed& feed, IDXGISwapChain* chain, IUnknown* queue, Seat seat,
         unity_screen::SetSceneDone(&OnUnitySceneEvent);
         // optigaps.1: Unreal's anti-aliasing pass, DLSS's place as behind the bridge (alpha.29).
         live11::SetTaaHandler(&OnTaaPass11);
-    } else live12::SetTaaHandler(&OnTaaPass12);   // d3d12taa.1; on OptiScaler's route with its upscaler (optiupscale.1)
+    } else {
+        live12::SetTaaHandler(&OnTaaPass12);   // d3d12taa.1; on OptiScaler's route with its upscaler (optiupscale.1)
+        if (!opti) live12::SetUpscalerHandler(&OnBuiltUpscale12);   // OptiScaler runs the game's upscaler itself
+    }
     // optiupscale.1: OptiScaler's upscale entry points, if its attach brought them (optigaps.1: and its features).
     if (opti) live_opti::NoteUpscaler(*opti);
     if (independent) {
@@ -3833,7 +3839,8 @@ void RunFrameLocked(Feed& feed, OptiIo* opti = nullptr) noexcept
     // out as the DirectX 11 one is, and DLSS takes its place on the game's list while a DLSS mode is picked (any
     // engine: the pass is found by how it is wired). Not on OptiScaler's D3D11 route, which has no D3D12 observer.
     if (!Observes11(feed)) {
-        live12::SetGameEffects(dlssAsked || !gameRecent, takeTaa);
+        const bool built = feed.builtFrame && feed.frame < feed.builtFrame + kGameRecentFrames;
+        live12::SetGameEffects(dlssAsked || !gameRecent || built, takeTaa);
         const bool event12 = !feed.ngx && dlssAsked && !feed.switches.gameTaa && ModeLocked(feed) != live_policy::DlssMode::eGame;
         live12::SetTaaEvent(event12);
         // V1.8.1: the picked mode's size, as on DirectX 11 below, but set only while DLSS is seen to take the pass and only
@@ -4590,6 +4597,17 @@ game_inputs::Answer OnGameCall(const game_inputs::Call& call) noexcept
         std::lock_guard lock(feed.mutex);
         return GameCallLocked(feed, call);
     } catch (...) { return game_inputs::Answer::eNotTaken; }
+}
+
+// FSR 2 built into the engine (live_d3d12.h, SetUpscalerHandler): the same call as from its DLL.
+game_inputs::Answer OnBuiltUpscale12(const game_inputs::Call& call) noexcept
+{
+    const game_inputs::Answer answer = OnGameCall(call);
+    if (answer != game_inputs::Answer::eNotTaken) {
+        std::lock_guard lock(gFeed.mutex);
+        gFeed.builtFrame = gFeed.frame + 1;
+    }
+    return answer;
 }
 
 // XeSS on DirectX 11 (game_inputs::Call11), on the game's render thread: the observer copies the call's depth and
