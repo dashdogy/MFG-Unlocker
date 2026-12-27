@@ -51,9 +51,6 @@ filename, upgrading and uninstalling. To use OptiScaler, see
   internal render resolution.
 - **[Dynamic DLSS](docs/menu.md#dlss-quality)** automatically adjusts the DLSS
   internal render resolution to maintain a target frame rate.
-- **[Live switching](docs/optiscaler.md#switch-while-you-play)** allows a user to
-  change OptiScaler's frame generation input and output without restarting the
-  game. It requires the updated OptiScaler build.
 - The menu now allows a user to select the DLSS quality mode in games with native
   DLSS.
 - DLSS upscaling is now supported in Skyrim Special Edition, Titanfall 2, Far Cry 5

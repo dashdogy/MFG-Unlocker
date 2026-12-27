@@ -28,13 +28,9 @@ in DirectX 11 games when frame generation is disabled, and path traced hair in
 The Witcher 3 uses less VRAM
 ([#261](https://github.com/dashdogy/MFG-Unlocker/issues/261), [#271](https://github.com/dashdogy/MFG-Unlocker/issues/271)).
 
-**Live switching** allows a user to change the frame generation input and output
-[without restarting the game](docs/optiscaler.md#switch-while-you-play). It
-requires the
-[updated OptiScaler build](docs/optiscaler.md#which-optiscaler-build). Titanfall 2
-no longer crashes at launch when OptiScaler is installed, XeMFG and FakeXEMFG can
-be installed in the same game, and RTX 30 and RTX 20 cards can again use
-multipliers above 2x alongside OptiScaler.
+Titanfall 2 no longer crashes at launch when OptiScaler is installed, XeMFG and
+FakeXEMFG can be installed in the same game, and RTX 30 and RTX 20 cards can
+again use multipliers above 2x alongside OptiScaler.
 
 The menu now opens in more DirectX 11 games, and its mouse input works alongside
 other overlays and Windows display scaling
