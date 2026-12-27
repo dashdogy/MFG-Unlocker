@@ -284,6 +284,7 @@ void TestFormats()
     CHECK(VelocityRank(DXGI_FORMAT_R16G16_SNORM) == 5u);
     CHECK(VelocityRank(DXGI_FORMAT_R32G32_FLOAT) == 4u);
     CHECK(VelocityRank(DXGI_FORMAT_R16G16B16A16_UNORM) == 3u);
+    CHECK(VelocityRank(DXGI_FORMAT_R16G16B16A16_SNORM) == 3u && !UnormVelocity(DXGI_FORMAT_R16G16B16A16_SNORM));
     CHECK(VelocityRank(DXGI_FORMAT_R8G8_UNORM) == 2u);
     CHECK(VelocityRank(DXGI_FORMAT_R8G8_SNORM) == 2u);
     // Scene colour, integer and typeless formats are no candidates.
