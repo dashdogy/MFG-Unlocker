@@ -87,16 +87,12 @@ the Spanish translation, and to tyfa-sys for the Korean translation.
 The dedicated Cyberpunk 2077 mod is also available on
 [Nexus Mods](https://www.nexusmods.com/cyberpunk2077/mods/33286).
 
-Original project code, in all past and future versions, is licensed under the
-[Apache License 2.0](LICENSE). Anyone who redistributes it, modified or not,
-must include the licence and keep the credit to MFG Unlocker in
-[NOTICE](NOTICE). Copies received under the earlier MIT License
-[keep that licence](NOTICE.md).
+Original project code is licensed under the [MIT License](LICENSE).
 For source builds, see [BUILD.md](BUILD.md).
 
 Third party components retain their respective licences and notices.
 `MFGUnlocker.dll` also embeds XeSS Frame Generation program data derived from
-Intel's XeSS SDK. That data is Intel's work, is not covered by the Apache License,
+Intel's XeSS SDK. That data is Intel's work, is not covered by the MIT License,
 and remains subject to Intel's licence terms. The ZIP's folder for games
 without DLSS holds NVIDIA's `sl.interposer.dll`, unmodified, under its own MIT
 License. See [NOTICE.md](NOTICE.md).

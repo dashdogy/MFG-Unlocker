@@ -1,37 +1,4 @@
-# Notices
-
-MFG Unlocker's own code, in all past and future versions, is licensed under the Apache License 2.0 in
-[LICENSE](LICENSE), with the attribution in [NOTICE](NOTICE). The sections below cover copies received under the earlier
-licence and the parts that come from others.
-
-## Copies and contributions under the MIT License
-
-V1.2 to V1.8.2 were first published under the MIT License. Copies received under it keep it.
-
-Contributions merged before the change were made under the MIT License. They remain the copyright of their authors:
-Mateus Jorge, imagodata, thalixte, Andresodev and Giovanni-Eduard Lica.
-
-> MIT License
->
-> Copyright (c) 2026 Michael Robles
->
-> Permission is hereby granted, free of charge, to any person obtaining a copy
-> of this software and associated documentation files (the "Software"), to deal
-> in the Software without restriction, including without limitation the rights
-> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-> copies of the Software, and to permit persons to whom the Software is
-> furnished to do so, subject to the following conditions:
->
-> The above copyright notice and this permission notice shall be included in all
-> copies or substantial portions of the Software.
->
-> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-> SOFTWARE.
+# Third-party notices
 
 ## Intel XeSS Frame Generation program data
 
@@ -42,7 +9,7 @@ project; the others are this project's own.
 For XeMFG on Vulkan it also embeds SPIR-V translations of the programs XeSS Frame Generation creates there: 83
 programs, 57 of them translated from programs in Intel's XeSS SDK, the others from this project's own programs.
 
-The Intel-derived program data is Intel's work. It is not covered by this project's Apache License and remains subject to
+The Intel-derived program data is Intel's work. It is not covered by this project's MIT License and remains subject to
 Intel's licence terms for the XeSS SDK. MFG Unlocker does not include Intel's XeSS SDK binaries, model weights or tensors;
 it uses the XeSS Frame Generation copy that comes with the game or OptiScaler.
 
