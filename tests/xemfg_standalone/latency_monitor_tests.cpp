@@ -239,9 +239,10 @@ Hitch RunHitch(int frames)
 
 // flipfloor.1: an RTX 30 at 4x behind the DirectX 11 bridge (Metro Last Light Redux, GitHub issue 252): a frame every
 // 34.5 ms, the batch handed over at once, and samples that only ever name a batch's last output, 19.5 ms after its first
-// Present. The refresh follows the flips, so every sample reads as exact. `named`: a sample names the first output too.
+// Present. The refresh follows the flips, so every sample reads as exact. Every `namedEvery` frames a sample names
+// the first output too (0: never).
 constexpr int64_t kFlooredFrame = 345'000;
-std::vector<Event> RunFloored(int frames, bool named)
+std::vector<Event> RunFloored(int frames, int namedEvery)
 {
     std::vector<Timed> timed;
     const auto push = [&](int64_t at, const Event& event) { timed.push_back({at, timed.size(), event}); };
@@ -258,7 +259,7 @@ std::vector<Event> RunFloored(int frames, bool named)
             push(present + 500, Make(Kind::eOutputPresent, present, kPresenter, kRoleStreamlineBase,
                 uint64_t(present + 500), 0, kChain, 0));
             ++count;
-            if (named && index == 3) { shown = count - 3; shownFlip = first + 5'000; }
+            if (namedEvery && frame % namedEvery == 0 && index == 3) { shown = count - 3; shownFlip = first + 5'000; }
             if (shown)
                 push(now, Make(Kind::eFrameStats, now, kPresenter, kStatsCount | kStatsFrame,
                     (uint64_t(count) << 32) | shown, 1000 + shown, 1000 + shown, uint64_t(shownFlip)));
@@ -456,10 +457,10 @@ void HitchFrames()
         double(stats.meanFirst) * 1000.0 / kFrequency, double(hitch.truth) * 1000.0 / kFrequency);
 }
 
-// flipfloor.1: a first flip that is only ever "not before its Present" is no reading; one that is read is.
+// A window dominated by first flips placed at their Presents gives no reliable latency reading.
 void Floored()
 {
-    const auto floored = Fed(RunFloored(240, false));
+    const auto floored = Fed(RunFloored(240, 0));
     const auto none = floored->Read(241 * kFlooredFrame, kFrequency);
     const auto counters = floored->ReadCounters();
     CHECK(none.state == State::eNoFlipTimes);
@@ -467,7 +468,14 @@ void Floored()
     CHECK(none.exactPermille == 0);
     CHECK(none.meanDisplay == 0);              // what the log of issue 252 shows
     CHECK(counters.floored >= 230);
-    const auto read = Fed(RunFloored(240, true));
+    // Metro Last Light Redux (#286): an occasional exact first flip amid lower bounds.
+    const auto sparse = Fed(RunFloored(240, 20))->Read(241 * kFlooredFrame, kFrequency);
+    CHECK(sparse.frames >= 25 && sparse.exactPermille > 0 && sparse.exactPermille < 100);
+    CHECK(sparse.state == State::eNoFlipTimes);
+    const auto mixed = Fed(RunFloored(240, 4))->Read(241 * kFlooredFrame, kFrequency);
+    CHECK(mixed.exactPermille > 100 && mixed.exactPermille < 500);
+    CHECK(mixed.state == State::eLive);
+    const auto read = Fed(RunFloored(240, 1));
     const auto live = read->Read(241 * kFlooredFrame, kFrequency);
     CHECK(live.state == State::eLive);
     CHECK(live.exactPermille > 900);
@@ -514,6 +522,18 @@ void Resync()
     const auto stats = estimator->Read(EndOf(options), kFrequency);
     CHECK(stats.state == State::eLive);
     CHECK(stats.meanFirst == 3 * kVblank);
+
+    // A gap can swallow a simulation-start marker. The hand-over after it must not use an unmatched start
+    // from before the gap, even if the frame token is the same.
+    auto gap = std::make_unique<Estimator>();
+    gap->SetFrequency(kFrequency);
+    gap->Feed(Make(Kind::eMarker, kVblank, kGame, 0, 1, kSourcePcl, 0, 0));
+    gap->Resync();
+    options.quietFrom = options.quietTo = 1;
+    for (const auto& event : Run(options)) gap->Feed(event);
+    CHECK(gap->ReadCounters().noStart == 1);
+    CHECK(gap->ReadCounters().frames + 1 == estimator->ReadCounters().frames);
+    CHECK(gap->Read(EndOf(options), kFrequency).state == State::eLive);
 }
 
 // seatlatency.2: the game window's message pumps (Kind::eInputPump) beside the seat's frames.

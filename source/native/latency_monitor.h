@@ -35,7 +35,7 @@ enum class State : uint32_t
     eLive = 2,
     eNoMarkers = 3,   // the game sends no Reflex simulation-start markers we can see
     eNoOutputs = 4,   // no output Presents we can time on this route
-    eNoFlipTimes = 5, // outputs, but Windows reports no flip times for them, or none for any frame's first (flipfloor.1)
+    eNoFlipTimes = 5, // outputs, but too few usable flip times for the first output of each frame (flipfloor.1)
 };
 
 struct Stats
@@ -71,6 +71,7 @@ public:
     {
         outputs_ = {};
         frames_ = {};
+        sims_ = {};
         threads_ = {};
         marks_ = {};
         hasAnchor_ = false;
@@ -160,11 +161,10 @@ public:
             const size_t rank = (static_cast<size_t>(tailCount) * 99 + 99) / 100 - 1; // 99th percentile, nearest rank
             std::nth_element(tail.begin(), tail.begin() + rank, tail.begin() + tailCount);
             stats.p99First = tail[rank];
-            // flipfloor.1: no first flip was read, and nearly all were put at their Present because the spread between the
-            // samples came out before it. That is the earliest the frame can have been up, not when it was: Metro Last
-            // Light Redux at 4x on an RTX 3080 read 4.3 ms with a frame every 34.5 ms (GitHub issue 252). The figures
-            // stay for the log.
-            if (!window.exact && window.floored * 10ull >= count * 9ull) stats.state = State::eNoFlipTimes;
+            // Interpolation put nearly every first flip before its Present, so these samples only give the earliest
+            // possible display time. A few exact flips cannot validate the rest (Metro Last Light Redux, #252 and
+            // #286). Keep the figures for the log.
+            if (window.floored * 10ull >= count * 9ull) stats.state = State::eNoFlipTimes;
             return stats;
         }
         const int64_t quiet = 2 * frequency;

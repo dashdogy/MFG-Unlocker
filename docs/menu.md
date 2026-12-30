@@ -92,8 +92,15 @@ unavailable while Dynamic is selected or active.
 
 ### Latency
 
-**Latency** shows the game's latency and its 1% high while the game runs
-Reflex. **Pin** keeps it on screen next to the FPS readout.
+**Latency** estimates the time from the start of a game frame to its first
+output on screen. It shows the average and the 1% high. **Pin** keeps it on
+screen next to the FPS readout.
+
+At higher multipliers, Windows may report only the last output in each group.
+When at least 90% of first outputs in the measurement window have only a
+lower bound on their display time, the menu shows **Unavailable**. To compare
+input response at the same displayed FPS, try a lower multiplier. At 120 FPS,
+for example, 4x means roughly 30 game frames per second and 2x means 60.
 
 ## Game FG option (RTX 30 and RTX 20)
 
