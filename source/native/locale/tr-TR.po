@@ -105,8 +105,8 @@ msgstr "oyun Reflex işaretçisi göndermiyor"
 msgid "no frames to time on this route"
 msgstr "bu yolda ölçülecek kare yok"
 
-msgid "Windows reports no flip times here"
-msgstr "Windows burada gösterim zamanlarını bildirmiyor"
+msgid "Windows reports too few flip times"
+msgstr "Windows yeterli kare gösterim zamanı bildirmiyor"
 
 msgid "Measuring..."
 msgstr "Ölçülüyor..."

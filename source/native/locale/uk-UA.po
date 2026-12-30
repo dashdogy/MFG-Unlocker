@@ -105,8 +105,8 @@ msgstr "гра не надсилає маркерів Reflex"
 msgid "no frames to time on this route"
 msgstr "на цьому маршруті немає кадрів для вимірювання"
 
-msgid "Windows reports no flip times here"
-msgstr "Windows не повідомляє тут часу виведення кадрів"
+msgid "Windows reports too few flip times"
+msgstr "Windows надає замало даних про час виведення кадрів"
 
 msgid "Measuring..."
 msgstr "Вимірювання…"

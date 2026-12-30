@@ -1898,7 +1898,7 @@ void LatencyStatusRow()
     else if (live.state == kLatencyNoOutputs)
         StatusDetail(label, Tone::Pending, T("Unavailable"), T("no frames to time on this route"));
     else if (live.state == kLatencyNoFlipTimes)
-        StatusDetail(label, Tone::Pending, T("Unavailable"), T("Windows reports no flip times here"));
+        StatusDetail(label, Tone::Pending, T("Unavailable"), T("Windows reports too few flip times"));
     else
         StatusRow(label, Tone::Dim, "%s", T("Measuring..."));
     PinnedLatencyToggle();

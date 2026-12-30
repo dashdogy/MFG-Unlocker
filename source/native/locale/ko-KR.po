@@ -107,8 +107,8 @@ msgstr "게임이 Reflex 마커를 보내지 않음"
 msgid "no frames to time on this route"
 msgstr "이 경로에서 측정할 프레임이 없음"
 
-msgid "Windows reports no flip times here"
-msgstr "Windows가 여기에서 플립 시간을 보고하지 않음"
+msgid "Windows reports too few flip times"
+msgstr "Windows가 보고한 프레임 표시 시각이 부족함"
 
 msgid "Measuring..."
 msgstr "측정 중..."

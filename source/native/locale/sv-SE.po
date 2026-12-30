@@ -105,8 +105,8 @@ msgstr "spelet skickar inga Reflex-markörer"
 msgid "no frames to time on this route"
 msgstr "inga bilder att mäta på den här vägen"
 
-msgid "Windows reports no flip times here"
-msgstr "Windows rapporterar inga visningstider här"
+msgid "Windows reports too few flip times"
+msgstr "Windows rapporterar för få visningstider"
 
 msgid "Measuring..."
 msgstr "Mäter..."
