@@ -4785,7 +4785,7 @@ void SceneFeedResolutionNotes(const scene_feed::live::Status& status)
             Note(Tone::Dim, "%s", T("This game pauses for a moment at every new resolution, so Dynamic changes it seldom and in large steps."));
         else if (status.sizeRoute == scene_feed::dynamic_size::Route::eNone && status.resolutionWhy
             && (!strcmp(status.resolutionWhy, "game_sets_resolution") || !strcmp(status.resolutionWhy, "screen_percentage")
-                || !strcmp(status.resolutionWhy, "d3d12_dlaa_only")))
+                || !strcmp(status.resolutionWhy, "d3d12_dlaa_only") || !strcmp(status.resolutionWhy, "output_follows_game")))
             Note(Tone::Dim, "%s", T("The mod cannot change this game's resolution, so Dynamic has no effect here."));
     }
     char size[32]{}, text[128]{};
@@ -4820,8 +4820,13 @@ void SceneFeedResolutionStatusRow(const scene_feed::live::Status& status)
     // dynamic mode's, which is asked for in one frame and there in the next.
     if ((!strcmp(why, "at_mode") || status.dynamicPercent) && SceneFeedDlssRuns(status))
         return;
+    // An engine's depth can reach the requested size while its only available color is still the full output.
+    // The DLSS row reports the refusal and both sizes. Do not also claim that the quality was applied.
+    if (!strcmp(why, "at_mode") && status.dlss == scene_feed::live_policy::DlssState::eUnsupported) return;
     if (!strcmp(why, "at_mode"))
         StatusDetail(label, Tone::Good, T("Applied"), size);
+    else if (!strcmp(why, "output_follows_game"))
+        StatusDetail(label, Tone::Dim, T("Native size"), why);
     else if (!strcmp(why, "asking"))
     {
         snprintf(text, sizeof(text), T("Asking the game for %s"), size);
@@ -5137,6 +5142,15 @@ void DlssQualityStatusRow()
     StatusDetail(T("Size requests"), Tone::Normal, value, detail);
 }
 
+// Show what failed to match without losing the diagnostic code used in the log.
+const char* SceneFeedUnavailableDetail(const scene_feed::live::Status& status, char (&detail)[192])
+{
+    if (!status.dlssWhy || strcmp(status.dlssWhy, "depth_size")) return status.dlssWhy;
+    snprintf(detail, sizeof(detail), "%s %ux%u, %s %ux%u (%s)", T("Depth"), status.width, status.height,
+        T("Render resolution"), status.dlssRenderWidth, status.dlssRenderHeight, status.dlssWhy);
+    return detail;
+}
+
 // Status rows of the feed's DLSS controls, in their order. The reason codes (dlssWhy) are diagnostics and stay English.
 void SceneFeedDlssStatusRows(const scene_feed::live::Status& status)
 {
@@ -5173,7 +5187,10 @@ void SceneFeedDlssStatusRows(const scene_feed::live::Status& status)
     else if (status.dlss == DlssState::eWaitingMotion)
         StatusDetail(label, Tone::Pending, T("Waiting for proven motion vectors"), "");
     else if (status.dlss == DlssState::eUnavailable || status.dlss == DlssState::eUnsupported)
-        StatusDetail(label, Tone::Normal, T("Unavailable"), status.dlssWhy);
+    {
+        char detail[192]{};
+        StatusDetail(label, Tone::Normal, T("Unavailable"), SceneFeedUnavailableDetail(status, detail));
+    }
     else
         StatusDetail(label, Tone::Pending, T("Starting"), "");
 
@@ -5680,9 +5697,13 @@ void DrawOptiSceneFeed(const OptiPluginApi* api, const scene_feed::live::Status&
         else if (status.dlss == DlssState::eWaitingDepth) row(upscalerName, T("Waiting for the game's depth"), "");
         else if (status.dlss == DlssState::eWaitingMotion) row(upscalerName, T("Waiting for proven motion vectors"), "");
         else if (status.dlss == DlssState::eUnavailable || status.dlss == DlssState::eUnsupported)
-            row(upscalerName, T("Unavailable"), status.dlssWhy);
+        {
+            char reason[192]{};
+            row(upscalerName, T("Unavailable"), SceneFeedUnavailableDetail(status, reason));
+        }
         else row(upscalerName, T("Starting"), "");
-        if (status.optiOutputAtWindow && status.dlss == DlssState::eRunning && !route.game && shown.dlss)
+        if (status.optiOutputAtWindow && status.dlss == DlssState::eRunning && status.dlssQuality != DlssQuality::eDlaa
+            && !route.game && shown.dlss)
             note(T("The window's size is presented; DLSS upscales the game's smaller frame to it."));
         if (status.generatorFovDegrees > 0.0f)
         {
@@ -5702,6 +5723,7 @@ void DrawOptiSceneFeed(const OptiPluginApi* api, const scene_feed::live::Status&
                 snprintf(target, sizeof(target), "%ux%u", status.resolutionWidth, status.resolutionHeight);
             if (settling) row(labels.quality.name, T("Waiting"));
             else if (route.nativeOnly) row(labels.quality.name, dlssNamed ? "DLAA" : T("Native size"), T("this game picks its own resolution"));
+            else if (!strcmp(why, "output_follows_game")) row(labels.quality.name, T("Native size"), why);
             else if (!strcmp(why, "game_sets_resolution") && *target)
                 snprintf(instruction, sizeof(instruction), T("Set the game's resolution to %s"), target);
             else if (!strcmp(why, "screen_percentage")) {

@@ -616,6 +616,7 @@ struct Feed
     bool resolutionReached = false;
     uint32_t resolutionAsks = 0;
     live_policy::ResolutionStep resolution;
+    live_policy::ResolutionAdvice resolutionAdvice;
     const char* resolutionLogged = "";
     live_policy::ScaleRecovery scaleRecovery;
     live_policy::OwnScene ownScene;      // indiefix.2: a URP game's scene at a size of the game's own
@@ -1411,6 +1412,7 @@ bool AttachLocked(Feed& feed, IDXGISwapChain* chain, IUnknown* queue, Seat seat,
     feed.resolutionReached = false;
     feed.resolutionAsks = 0;
     feed.resolution = live_policy::ResolutionStep{};
+    feed.resolutionAdvice = {};
     feed.resolutionLogged = "";
     feed.scaleRecovery = {};
     feed.ownScene = {};
@@ -2792,6 +2794,7 @@ void ResolutionLocked(Feed& feed, const DlssOutcome& dlss, const Prepared& prepa
             recovery = {feed.ownScene.width, feed.ownScene.height, in.windowWidth, in.windowHeight};
     }
     feed.resolution = live_policy::PlanResolution(in);
+    feed.resolutionAdvice.Update(in, feed.resolution);
     // feeddynamic.1: how another size would reach this game, and whether the scene has the one that was asked for.
     feed.sizeRoute = (!in.bridged && !in.scaledOutput) || (urpBridge && feed.ownScene.on) ? dynamic_size::Route::eNone
         : feed.unreal ? (!unreal_cvars::Snapshot().found ? dynamic_size::Route::eNone

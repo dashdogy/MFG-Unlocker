@@ -74,8 +74,20 @@ change while you play.
 In 2D games DLSS stays off, because there is no depth for it. Frame generation
 works from the picture there.
 
-In DirectX 12 games, a game running full screen below the display's resolution
-is upscaled to the display. At the display's own resolution DLSS runs as DLAA.
+In DirectX 12 games, DLSS can upscale a smaller frame when the game runs full
+screen and the output stays at the display's resolution. Check the DLSS
+status in the menu if the quality you picked does not take effect.
+
+- **Native size (`output_follows_game`)** means changing the game's resolution
+  also resized the output. For example, Performance on a 4K display needs a
+  1920x1080 frame and a 3840x2160 output. With both at 1920x1080, DLSS runs as
+  DLAA. Restore the display's resolution and try full screen. If the output
+  keeps shrinking with the frame, lowering the resolution again won't help.
+- **Unavailable (`depth_size`)** means the depth buffer and the picture
+  available to DLSS have different sizes. Some games stretch the picture to
+  the output size before the mod sees it. Restore the game's render scale to
+  100% and pick **DLAA** to try matching them again. Frame generation can keep
+  working while upscaling is unavailable.
 
 Fallout 4 and Skyrim tie their physics to the frame rate and run too fast above
 60 FPS. The mod holds the game itself at 60 FPS there, and frame generation adds

@@ -3866,6 +3866,43 @@ void TestPlanOutput()
     in.mode = DlssMode::ePerformance;
     step = PlanResolution(in);
     CHECK(Same(step.why, "game_sets_resolution") && step.width == 1920 && step.height == 1080);
+    // Sniper Elite Resistance: the player follows the 1080p hint and the output shrinks along with the render.
+    // The resize may briefly leave motion unproven or the window at its previous size.
+    ResolutionAdvice advice;
+    auto manual = in;
+    manual.gameWidth = 3840;
+    manual.gameHeight = 2160;
+    const auto next = [&] {
+        auto result = PlanResolution(manual);
+        advice.Update(manual, result);
+        return result;
+    };
+    CHECK(Same(next().why, "game_sets_resolution"));
+    manual.atWindow = false;
+    manual.gameWidth = 1920;
+    manual.gameHeight = 1080;
+    CHECK(Same(next().why, "not_at_window"));
+    manual.atWindow = true;
+    manual.windowWidth = 1920;
+    manual.windowHeight = 1080;
+    manual.ready = false;
+    CHECK(Same(next().why, "waiting_for_motion"));
+    manual.ready = true;
+    for (int i = 0; i < 2; ++i) {
+        const auto followed = next();
+        CHECK(!followed.ask && Same(followed.why, "output_follows_game"));
+        CHECK(followed.width == 960 && followed.height == 540);   // leave the mode's actual target intact
+    }
+    manual.windowWidth = 3840;
+    manual.windowHeight = 2160;
+    CHECK(Same(next().why, "at_mode"));   // the output stayed at 4K this time
+    manual.windowWidth = 1920;
+    manual.windowHeight = 1080;
+    CHECK(Same(next().why, "game_sets_resolution"));
+    manual.mode = DlssMode::eQuality;
+    manual.windowWidth = manual.gameWidth = 960;
+    manual.windowHeight = manual.gameHeight = 540;
+    CHECK(Same(next().why, "game_sets_resolution"));   // a fresh selection gets its own advice
     in.mode = DlssMode::eQuality;
     in.ready = false;   // until the vectors are proven: the window's size (DLAA's), as for every game the mod does not set
     step = PlanResolution(in);
