@@ -245,8 +245,10 @@ public:
                 presentFormat_ == innerFormat_ ? DXGI_FORMAT_UNKNOWN : presentFormat_, innerFlags_);
             if (FAILED(hr)) return Failed(why, "present_resize", hr);
         }
-        copyReady_ = InnerMatches();
-        if (copyReady_) SettleColour();
+        const char* mismatch = InnerMismatch();
+        copyReady_ = !mismatch;
+        if (mismatch) return Failed(why, mismatch, E_FAIL);
+        SettleColour();
         if (!copyReady_) return Failed(why, "present_chain_desc", E_FAIL);
         live_ = &set;
         Created(request, set, same ? L"made again" : L"resized");

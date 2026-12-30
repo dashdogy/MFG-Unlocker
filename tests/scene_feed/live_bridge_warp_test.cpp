@@ -89,6 +89,7 @@ ID3D12Device* gSeatDevice = nullptr;
 // The outputAtWindow cases put a PresentProbe between the bridge and the presentation chain. What it saw at the
 // last Present of that chain:
 bool gProbe = false;
+bool gUpgradePresentation = false;
 struct Probed
 {
     int presents = 0;
@@ -159,7 +160,12 @@ public:
     HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* count) override { return real_->GetLastPresentCount(count); }
 
     // ---- IDXGISwapChain1
-    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1* desc) override { return real_->GetDesc1(desc); }
+    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1* desc) override
+    {
+        const HRESULT hr = real_->GetDesc1(desc);
+        if (SUCCEEDED(hr) && gUpgradePresentation) desc->Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        return hr;
+    }
     HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* desc) override { return real_->GetFullscreenDesc(desc); }
     HRESULT STDMETHODCALLTYPE GetHwnd(HWND* window) override { return real_->GetHwnd(window); }
     HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID iid, void** unknown) override { return real_->GetCoreWindow(iid, unknown); }
@@ -254,7 +260,9 @@ namespace scene_feed::live_host
 HRESULT CreatePresentChain(IDXGIFactory2* factory, IUnknown* queue, HWND window, const DXGI_SWAP_CHAIN_DESC1& desc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGISwapChain1** chain) noexcept
 {
-    const HRESULT hr = factory->CreateSwapChainForHwnd(queue, window, &desc, fullscreen, nullptr, chain);
+    DXGI_SWAP_CHAIN_DESC1 actual = desc;
+    if (gUpgradePresentation) actual.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    const HRESULT hr = factory->CreateSwapChainForHwnd(queue, window, &actual, fullscreen, nullptr, chain);
     gPresentChain = SUCCEEDED(hr) ? *chain : nullptr;
     if (FAILED(hr) || !gProbe) return hr;
     // The bridge gets the probe. The test keeps looking at the real chain, which the probe keeps alive.
@@ -662,6 +670,25 @@ int QuartersFrame(IDXGISwapChain1* chain, ID3D11Device* device, ID3D11DeviceCont
     }
     if (!GameChainIs(chain, gameWidth, gameHeight)) return Fail("the game does not see its own size (GetDesc1, GetDesc, the observer)");
     return CheckQuarters(pixels, width, height, name);
+}
+
+// An add-on changes only the visible chain to 10-bit HDR, but reports the requested 8-bit format (#276).
+int ChangedPresentation(ID3D11Device* device, IDXGIFactory2* factory, HINSTANCE instance)
+{
+    const HWND window = PlainWindow(instance, kGameWidth, kGameHeight);
+    if (!window) return Fail("the HDR add-on test window");
+    const auto request = Asked(factory, device, window, kGameWidth, kGameHeight);
+    IDXGISwapChain1* chain = nullptr;
+    const char* why = "";
+    gUpgradePresentation = true;
+    const bool created = bridge::Create(request, &chain, why);
+    gUpgradePresentation = false;
+    gPresentChain = nullptr;
+    if (chain) chain->Release();
+    DestroyWindow(window);
+    if (created || chain || bridge::Active() || !why || std::strcmp(why, "picture_format_changed"))
+        return Fail("an incompatible presentation buffer must give the chain back to the game");
+    return 0;
 }
 
 // A window larger than the back buffer.
@@ -1599,6 +1626,7 @@ int Run()
 
     // Request::outputAtWindow: a bridge and a window per case, the presentation chain behind the probe.
     gProbe = true;
+    if (const int result = ChangedPresentation(device.Get(), factory.Get(), instance)) return result;
     if (const int result = Queue(device.Get(), factory.Get(), instance)) return result;
     if (const int result = Upscaled(device.Get(), context.Get(), factory.Get(), instance)) return result;
     if (const int result = NotLarger(device.Get(), context.Get(), factory.Get(), instance)) return result;

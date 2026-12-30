@@ -228,9 +228,10 @@ bool Back::MakePresentChain(const char*& why)
     hr = inner_.As(&inner3_);
     if (FAILED(hr) || !inner3_) return Failed(why, "present_chain3", hr);
     inner_.As(&inner4_);
-    if (!InnerMatches()) return Failed(why, "present_chain_desc", E_FAIL);
+    if (const char* mismatch = InnerMismatch()) return Failed(why, mismatch, E_FAIL);
     copyReady_ = true;
     SettleColour();
+    if (!copyReady_) return Failed(why, "present_chain_desc", E_FAIL);
     // Alt+Enter would take the presentation chain into a real fullscreen state behind the game's back, and a flip
     // chain does not present again until it is resized for it.
     factory_->MakeWindowAssociation(window_, DXGI_MWA_NO_ALT_ENTER);
@@ -310,13 +311,25 @@ ID3D12Resource* Back::Open(Opened& slot, const SharedTexture& shared, uint32_t r
 }
 
 // ---------------------------------------------------------------- the presentation chain's size, format, colour space
-// The presentation chain is what the copy needs: the size decided for it, the shared texture's format.
-bool Back::InnerMatches() noexcept
+// Check at creation and resize, before any copy or draw. An HDR add-on can keep the requested description
+// while replacing the visible chain's actual buffers (#276). The hidden chain and shared texture can still match.
+const char* Back::InnerMismatch() noexcept
 {
     DXGI_SWAP_CHAIN_DESC1 presented{};
-    if (FAILED(inner_->GetDesc1(&presented))) return false;
+    if (FAILED(inner_->GetDesc1(&presented))) return "present_chain_desc";
     innerFormat_ = presented.Format;
-    return presented.Width == outputWidth_ && presented.Height == outputHeight_ && presented.Format == presentFormat_;
+    ComPtr<ID3D12Resource> buffer;
+    if (FAILED(inner3_->GetBuffer(0, IID_PPV_ARGS(&buffer))) || !buffer) return "present_chain_desc";
+    const auto actual = buffer->GetDesc();
+    if (presented.Format != presentFormat_ || !live_policy::CopiesTo(actual.Format, presentFormat_)) {
+        Log(L"presentation format changed: asked %u, chain reports %u, back buffer %u",
+            unsigned(presentFormat_), unsigned(presented.Format), unsigned(actual.Format));
+        return "picture_format_changed";
+    }
+    if (presented.Width != outputWidth_ || presented.Height != outputHeight_
+        || actual.Width != outputWidth_ || actual.Height != outputHeight_ || actual.SampleDesc.Count != 1)
+        return "present_chain_desc";
+    return nullptr;
 }
 
 // Request::outputAtWindow's rule for the game's buffers and the window as they are now: the client area when it
@@ -405,7 +418,7 @@ void Back::SettleColour() noexcept
     presentFormat_ = twin_;
     if (scaled_ || outputAtWindow_) PrepareStretch();
     if (SUCCEEDED(inner_->ResizeBuffers(0, outputWidth_, outputHeight_, presentFormat_, innerFlags_))) {
-        copyReady_ = copyReady_ && InnerMatches();
+        copyReady_ = copyReady_ && !InnerMismatch();
         PutGameSpace();
     } else copyReady_ = false;
 }

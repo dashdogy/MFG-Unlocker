@@ -1009,17 +1009,14 @@ private:
         twin_ = twin;
         DecideFormat();
         const HRESULT colour = game ? CreateColour() : S_OK;
-        if (game && SUCCEEDED(colour)) PictureFormatKept();   // said in the log
+        const bool pictureKept = SUCCEEDED(colour) && (!game || PictureFormatKept());
         DecideOutput();
         const HRESULT presented = inner_->ResizeBuffers(0, outputWidth_, outputHeight_,
             presentFormat_ == innerFormat_ ? DXGI_FORMAT_UNKNOWN : presentFormat_, innerFlags_);
         if (game && observer_) live11::Resized(gameDesc_.Width, gameDesc_.Height);
-        bool matches = SUCCEEDED(presented) && InnerMatches();
-        copyReady_ = SUCCEEDED(colour) && matches;
-        if (SUCCEEDED(presented)) {
-            SettleColour();
-            matches = matches && InnerMatches();
-        }
+        const bool matches = SUCCEEDED(presented) && !InnerMismatch();
+        copyReady_ = pictureKept && matches;
+        if (copyReady_) SettleColour();
         Publish();
         wchar_t output[32];
         OutputText(output, std::size(output));
