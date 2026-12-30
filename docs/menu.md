@@ -25,8 +25,12 @@ layer view controls described there.
 
 ## Frame generation
 
-**MFG mode** sets the multiplier. The default, **Follow game**, keeps the
-game's requested multiplier; you can also choose a fixed multiplier, **Off**
+**MFG mode** sets the multiplier. The default, **Follow game**, uses the
+game's request up to the current limit. When the game requests a known
+fixed multiplier, **Requested** shows it beside **Follow game**. Compare
+it with **Applied** and **Limit** to see whether the request was capped.
+
+You can also choose a fixed multiplier, **Off**
 for no generated frames, or **Dynamic** when available. Dynamic's **Dynamic
 target** is the **Display refresh rate** or a custom FPS value, and **Up to**
 is the highest multiplier it may use. It starts from the limit set in the

@@ -24,6 +24,19 @@ int main()
         "a rejected 4x request preserves the accepted 3x and saved 2x");
     history.Submit(Generated(1), true);
     check(history.Read().accepted == Choice::X2 && history.Read().host == Choice::X4, "provider cap distinct from host");
+    check(history.Read().FollowLimited(2, true), "Darktide: Follow asked for 4x and accepted the 2x ceiling");
+    check(!history.Read().FollowLimited(4, true), "a different count alone does not establish a limit");
+    check(!history.Read().FollowLimited(2, false), "ignore the old acceptance during a pending or rejected change");
+    check(!Snapshot{Choice::X4, Choice::X4}.FollowLimited(2, true), "a new limit is not applied retroactively");
+    for (auto mode : {Choice::Unknown, Choice::Off, Choice::Auto, Choice::Dynamic}) {
+        check(!Snapshot{Choice::X4, mode}.FollowLimited(2, true), "no accepted fixed count");
+        check(!Snapshot{mode, Choice::X2}.FollowLimited(2, true), "no requested fixed count");
+    }
+    check(HostMultiplier("2x") == 2 && HostMultiplier("6x") == 6 && HostMultiplier("auto") == 0
+        && HostMultiplier("7x") == 0 && HostMultiplier("4") == 0 && HostMultiplier("4x!") == 0,
+        "show only known numeric requests");
+    check(!std::strcmp(Control(false, false, 1), "off") && !std::strcmp(Control(true, false, 1), "follow")
+        && !std::strcmp(Control(false, true, 1), "dynamic"), "report Off without overriding active modes");
     history.Request(Choice::Auto);
     history.Submit(Choice::Dynamic, true);
     check(!std::strcmp(Label(history.Read().accepted), "dynamic") &&

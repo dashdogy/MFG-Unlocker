@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace dlssg_reporting
 {
@@ -16,6 +17,11 @@ constexpr Choice Generated(uint32_t count) noexcept
 {
     return count < 6 ? Fixed(count + 1) : Choice::Unknown;
 }
+constexpr uint32_t HostMultiplier(std::string_view request) noexcept
+{
+    return request.size() == 2 && request[1] == 'x' && request[0] >= '2' && request[0] <= '6'
+        ? request[0] - '0' : 0;
+}
 inline const char* Label(Choice choice) noexcept
 {
     constexpr const char* names[]{"unknown","off","2x","3x","4x","5x","6x","auto","dynamic"};
@@ -26,6 +32,7 @@ inline const char* Control(bool follow, bool dynamic, uint32_t saved) noexcept
 {
     if (follow) return "follow";
     if (dynamic) return "dynamic";
+    if (saved == 1) return "off";
     constexpr const char* fixed[]{"fixed", "fixed", "fixed 2x", "fixed 3x", "fixed 4x", "fixed 5x", "fixed 6x"};
     return fixed[static_cast<unsigned>(Fixed(saved))];
 }
@@ -33,6 +40,12 @@ inline const char* Control(bool follow, bool dynamic, uint32_t saved) noexcept
 struct Snapshot
 {
     Choice host{}, accepted{};
+    constexpr bool FollowLimited(uint32_t limit, bool current) const noexcept
+    {
+        return current && host >= Choice::X2 && host <= Choice::X6 && accepted >= Choice::X2
+            && accepted <= Choice::X6 && static_cast<uint32_t>(host) > limit
+            && static_cast<uint32_t>(accepted) <= limit;
+    }
     std::string Json(uint32_t saved) const
     {
         return ",\"savedFixedMultiplier\":" + std::to_string(saved)

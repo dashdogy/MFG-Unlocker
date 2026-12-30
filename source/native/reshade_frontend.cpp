@@ -5,6 +5,7 @@
 #include "ampere_policy.h"
 #include "nvidia_mfg_policy.h"
 #include "ui_dlssg_preset.h"
+#include "dlssg_reporting.h"
 #include "ui_dynamic_mfg.h"
 #include "dynamic_max_policy.h"
 #include "universal_route_policy.h"
@@ -472,6 +473,7 @@ struct DynamicMaxUi
     uint32_t running = 0;   // dmfgmax.3: DLSS-G's own count + 1 on its latest evaluation, 0 unknown
 };
 DynamicMaxUi gDynamicMaxUi;
+uint32_t gDlssgHostMultiplier = 0;
 bool gDynamicMaxSaveFailed = false;
 
 void ParseDynamicMaxUi(const std::string& status) noexcept
@@ -583,6 +585,9 @@ BOOL WINAPI NativeFileGetSnapshot(MfgUnlockReShadeSnapshot* snapshot)
         gGpuFamily.store(output.gpuFamily, std::memory_order_release);
         ParseXessUiState(status);
         ParseDynamicMaxUi(status);
+        std::string hostRequest;
+        gDlssgHostMultiplier = ParseJsonString(status, "dlssgHostRequest", hostRequest)
+            ? dlssg_reporting::HostMultiplier(hostRequest) : 0;
         ParseDlssQualityUi(status);
         if (UiAmpere())
         {
@@ -8016,7 +8021,14 @@ void DrawSettings(reshade::api::effect_runtime* runtime)
                 else
                     StatusDetail(T("FG state"), !fgKnown ? Tone::Dim : snapshot.appliedFrameGenerationOn ? Tone::Good : Tone::Normal,
                         !fgKnown ? T("Unknown") : snapshot.appliedFrameGenerationOn ? T("On") : T("Off"), detail);
-                if (snapshot.followGameMode)
+                if (snapshot.followGameMode && BackendUsesNativeFile() && snapshot.setOptionsSeen
+                    && snapshot.gameFrameGenerationOn && gDlssgHostMultiplier)
+                {
+                    snprintf(detail, sizeof(detail), "%ux", gDlssgHostMultiplier);
+                    StatusDetail(T("Requested"), !fgKnown || snapshot.requestedMultiplierLimited ? Tone::Pending : Tone::Normal,
+                        T("Follow game"), detail);
+                }
+                else if (snapshot.followGameMode)
                     StatusRow(T("Requested"), Tone::Normal, "%s", T("Follow game"));
                 else if (snapshot.appliedRevision == 0 || snapshot.dynamicMode != snapshot.appliedDynamicMode
                     || (!snapshot.dynamicMode && snapshot.desiredMultiplier != snapshot.appliedMultiplier))
