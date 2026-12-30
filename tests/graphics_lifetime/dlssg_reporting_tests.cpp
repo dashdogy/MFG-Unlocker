@@ -1,4 +1,5 @@
 #include "dlssg_reporting.h"
+#include "ui_dlssg_preset.h"
 #include <cstring>
 #include <cstdio>
 
@@ -32,5 +33,54 @@ int main()
     history.Release();
     check(history.Read().accepted == Choice::Unknown && Generated(0) == Choice::Unknown &&
         Generated(UINT32_MAX) == Choice::Unknown && Generated(5) == Choice::X6, "no stale value, wrap or clamp");
+
+    namespace preset = ui_dlssg_preset;
+    using preset::Status;
+    MfgUnlockReShadeSnapshot view{};
+    check(!preset::Shown(view), "no preset control without a DLSS-G provider");
+    view.ampereProgramReadyMfg = TRUE;
+    check(preset::Shown(view), "OptiScaler shows a prepared RTX 20/30 provider before its first read");
+    view.ampereProgramReadyMfg = FALSE;
+    view.activeProviderVersionMajor = 310;
+    check(preset::Shown(view), "the selected provider remains visible");
+    view.activeProviderVersionMajor = 0;
+    view.dlssgPresetReadCount = 1;
+    check(preset::Shown(view) && preset::Readback(view) == Status::GameDriver, "game / driver preset read");
+
+    // #280: the configuration accepted C, but the created feature reported A.
+    view.dlssgPresetSelectionFrozen = TRUE;
+    view.dlssgPresetRequested = view.dlssgPresetLatched = view.dlssgPresetObserved = 3;
+    view.dlssgPresetObservedValid = view.dlssgPresetCAvailable = TRUE;
+    view.dlssgPresetReadCount = 4;
+    view.dlssgPresetOverrideReadCount = 2;
+    view.dlssgPresetInUse = 1;
+    check(preset::Readback(view) == Status::Different, "a differing feature takes precedence over the supplied C");
+    view.dlssgPresetSwitching = TRUE;
+    check(preset::Readback(view) != Status::Different, "no mismatch during recreation");
+    view.dlssgPresetSwitching = FALSE;
+    view.dlssgPresetRequested = 2;
+    check(preset::Readback(view) != Status::Different, "a pending choice is not a mismatch");
+    view.dlssgPresetRequested = 3;
+    view.dlssgPresetInUse = 0;
+    check(preset::Readback(view) == Status::Supplied, "unknown feature preset confirms only the override");
+    view.dlssgPresetInUse = 3;
+    check(preset::Readback(view) == Status::Supplied, "matching feature preset");
+    view.dlssgPresetObservedValid = FALSE;
+    check(preset::Readback(view) == Status::Waiting, "a previous read alone does not confirm the override");
+    view.dlssgPresetOverrideFailure = 1;
+    check(preset::Readback(view) == Status::Failed, "failed override is reported");
+    view.dlssgPresetCAvailable = FALSE;
+    check(preset::Readback(view) == Status::UnsupportedC, "unavailable C keeps the version explanation");
+
+    view.activeWrapperObserved = view.nvidiaCompatibilityResolved = TRUE;
+    view.wrapperNativeMaximumMultiplier = 6;
+    view.nvidiaCompatibilityTier = view.nvidiaPolicyCeilingMultiplier = view.safeMaximumMultiplier = 4;
+    check(preset::LimitedByProfile(view), "OptiScaler can explain the 4x game limit on a 6x wrapper");
+    view.safeMaximumMultiplier = 2;
+    check(!preset::LimitedByProfile(view), "a lower runtime fallback is not the game's listed limit");
+    view.nvidiaCompatibilityTier = view.nvidiaPolicyCeilingMultiplier = 2;
+    check(preset::LimitedByProfile(view), "ordinary FG gets the conservative limit explanation");
+    view.nvidiaCompatibilityResolved = FALSE;
+    check(!preset::LimitedByProfile(view), "unresolved list is not a policy limit");
     return failures ? 1 : 0;
 }
