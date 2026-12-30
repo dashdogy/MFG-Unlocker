@@ -106,6 +106,8 @@ void OptiPluginReady() noexcept;
 bool OptiUpscaleOnly() noexcept;
 // Why not, for the log and the menu ("" when wanted).
 const char* Refusal() noexcept;
+// Last generator refusal, if any. Safe to read for a report without probing files or starting a download.
+const char* NoSeatReason() noexcept;
 
 // ---- creation: called by the menu's DXGI layer and the device gateways
 // A DirectX 12 device the game created (D3D12CreateDevice gateway).

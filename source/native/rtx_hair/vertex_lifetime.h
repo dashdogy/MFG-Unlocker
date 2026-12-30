@@ -82,6 +82,8 @@ public:
         if (!use) untracked_ = true; // an uninstrumented caller such as the standalone probe
         else if (!untracked_ && (uses_.empty() || uses_.back() != use)) uses_.push_back(use);
     }
+    // The collector already checked the fences. A gap also empties the list, but never proves completion.
+    bool Drained() const noexcept { return !untracked_ && uses_.empty(); }
     bool Drain()
     {
         // A gap prevents releasing the buffer. Do not accumulate tracking

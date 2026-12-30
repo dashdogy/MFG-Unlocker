@@ -114,6 +114,11 @@ int main()
     check(!merged.active && merged.retiring == 100 && merged.merged == 1 && !merged.evictions && !merged.growths, "a buffer that is not needed any more is neither");
     VertexUses probe;
     probe.Record({});
-    check(!probe.Drain(), "no lifetime provided");
+    check(!probe.Drain() && !probe.Drained(), "no lifetime provided");
+    VertexUses discarded;
+    auto unused = std::make_shared<VertexRecording>();
+    discarded.Record(unused);
+    unused->Detach();
+    check(!discarded.Drain() && !discarded.Drained(), "a retained recording cannot donate its buffer");
     return failures ? 1 : 0;
 }

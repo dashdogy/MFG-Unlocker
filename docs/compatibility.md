@@ -116,6 +116,7 @@ install it there too if you have problems.
 | The First Descendant | `dxgi.dll` | | |
 | The Forest \* | `winmm.dll` | | |
 | The Last of Us Part II | `dinput8.dll` | | |
+| [The Outer Worlds 2](https://github.com/dashdogy/MFG-Unlocker/issues/3#issuecomment-6723120173) (Battle.net, Xbox PC build, DX12, V1.7.0) | `version.dll` in `Arkansas\Binaries\Win64` beside `TheOuterWorlds2-Win64-Shipping.exe` | | |
 | The Witcher 3 | `winmm.dll` | `version.dll`, `d3d11.dll` | `dxgi.dll` if ReShade uses it |
 | Vampire Survivors \* | `winmm.dll` | | |
 | Where Winds Meet | `winmm.dll` | | |

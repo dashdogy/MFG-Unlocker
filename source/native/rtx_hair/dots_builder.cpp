@@ -353,6 +353,22 @@ nvapi::Status DotsBuilder::Build(ID3D12GraphicsCommandList4* list, const nvapi::
                 // The largest of those there are becomes the shared one: no other is made while all of them are still there.
                 if (pool.own.buffer && !pool.twoKinds && pool.own.bytes > shared.place.bytes) std::swap(pool.own, shared.place);
                 if (pool.own.buffer) Retire(pool.own, Why::eMerged);
+                // A new model can arrive before the largest model is built again. Before growing, look for
+                // a suitable private buffer whose recordings the collector has already drained (#271).
+                if (!shared.place.buffer || shared.place.bytes < bytes)
+                {
+                    Vertices* largest = nullptr;
+                    for (auto& [address, other] : pools_)
+                        if (other.kind == kind && !other.twoKinds && other.own.buffer && other.own.bytes >= bytes
+                            && (!largest || other.own.bytes > largest->bytes) && other.own.uses.Drained())
+                            largest = &other.own;
+                    if (largest)
+                    {
+                        if (shared.place.buffer) Retire(shared.place, Why::eMerged);
+                        std::swap(*largest, shared.place);
+                        shared.smallSince = 0;
+                    }
+                }
                 shared.lastUse = now;
                 place = &shared.place;
             }

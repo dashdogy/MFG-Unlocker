@@ -2768,6 +2768,34 @@ inline ResolutionStep PlanResolution(const ResolutionInputs& in) noexcept
     return out;
 }
 
+// A manual resolution change can resize the output itself. If both sizes followed the last suggestion
+// (e.g. 4K -> 1080p for Performance), asking for half of the new output again will only produce another DLAA frame.
+// Keep the advice separate from the engine's resolution requests and reset it when the selection or chain changes.
+struct ResolutionAdvice
+{
+    DlssMode mode = DlssMode::eGame;
+    double scale = 0.0;
+    uint32_t width = 0, height = 0;
+
+    void Update(const ResolutionInputs& in, ResolutionStep& step) noexcept
+    {
+        if (!in.dlss || !in.scaledOutput || in.engine || in.unreal) {
+            *this = {};
+            return;
+        }
+        if (in.mode != mode || in.scale != scale) *this = {};
+        if (!in.atWindow || !in.ready) return;
+        if (std::strcmp(step.why, "game_sets_resolution")) {
+            *this = {};
+            return;
+        }
+        if (width && in.windowWidth == width && in.windowHeight == height && in.gameWidth == width && in.gameHeight == height)
+            step.why = "output_follows_game";
+        else if (step.width < in.windowWidth && step.height < in.windowHeight)
+            *this = {in.mode, in.scale, step.width, step.height};
+    }
+};
+
 // The scene event (V1.8 alpha.4, unity_screen.h): a command buffer on the game's main camera that calls the feed when
 // the scene is finished and the interface not yet drawn, so DLSS sees the scene alone and the interface is drawn at
 // the window's size. Wanted while the menu's mode is one of DLSS's own in a game the feed can ask (a Unity game behind

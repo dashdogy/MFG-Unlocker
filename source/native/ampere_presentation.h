@@ -41,7 +41,7 @@ struct Config
 struct Evaluation
 {
     uint64_t generation{}, serial{};
-    bool reuse{};
+    bool reuse{}, occluded{};
 };
 struct Present
 {
@@ -92,7 +92,7 @@ class Presentation
     Delivery data{};
     uint64_t generation{}, serial{}, configuring{}, activePresent{}, statsTicket{}, completedAt{};
     uint32_t configs{}, presents{};
-    bool metered{}, awaiting{}, ordered{}, enabled{true}, overflow{};
+    bool metered{}, awaiting{}, ordered{}, occluded{}, enabled{true}, overflow{};
     Binding binding = Binding::NoFeature;
 
     void Rebind() noexcept
@@ -102,7 +102,7 @@ class Presentation
         configuring = activePresent = statsTicket = 0;
         configs = presents = 0;
         completedAt = 0;
-        metered = awaiting = ordered = false;
+        metered = awaiting = ordered = occluded = false;
         data = {};
         binding = overflow ? Binding::Overflow : !enabled ? Binding::FgOff
             : !feature.Valid() ? Binding::NoFeature : Binding::NoPresenter;
@@ -137,7 +137,8 @@ public:
         {
             if (slot.chain) continue;
             slot = entry;
-            if (feature.device == entry.device) Rebind();
+            // A presenter on another device also ends the no-presenter fallback.
+            if (feature.device == entry.device || binding == Binding::NoPresenter) Rebind();
             return;
         }
         // Do not make an ambiguous presentation look unique on overflow.
@@ -153,7 +154,7 @@ public:
             if (slot.chain != chain) continue;
             const bool relevant = feature.device == slot.device;
             slot = {};
-            if (relevant) Rebind();
+            if (relevant || binding == Binding::OtherDevice) Rebind();
             return;
         }
     }
@@ -175,7 +176,7 @@ public:
         if (!selected.load(std::memory_order_acquire)) return {};
         std::lock_guard lock(mutex);
         if (!owner.chain) return {};
-        metered = ordered = false;
+        metered = ordered = occluded = false;
         const auto id = ++serial;
         ++configs;
         if (!queue || (queue != owner.queue && queue != owner.applicationQueue)
@@ -204,15 +205,17 @@ public:
         if (feature != key)
         {
             ++data.mismatches;
-            metered = ordered = awaiting = false;
+            metered = ordered = awaiting = occluded = false;
             return {};
         }
-        const bool sequential = metered && ordered && !presents && !configs
+        const bool next = !presents && !configs
             && data.frame == frame && data.count == count && data.index + 1 == index;
+        const bool sequential = next && metered && ordered;
+        const bool interrupted = next && occluded;
         if (repeat && !sequential) ++data.refusedRepeats;
         if ((index > 1 && !sequential) || awaiting || presents || configs) metered = false;
-        ordered = awaiting = false; // a successful return buys at most one subsequent index
-        return {data.generation, ++serial, repeat && sequential};
+        ordered = awaiting = occluded = false; // a return explains at most one subsequent index
+        return {data.generation, ++serial, repeat && sequential, repeat && interrupted};
     }
     bool StillCurrent(Evaluation ticket) noexcept
     {
@@ -245,6 +248,7 @@ public:
         if (chain != owner.chain) return {};
         ++data.forwarded;
         statsTicket = 0;
+        occluded = false;
         if (presents++ || configs || ordered)
         {
             ++data.mismatches;
@@ -274,6 +278,9 @@ public:
         activePresent = 0;
         if (!exact || result != Outcome::Success)
         {
+            // An occluded metered Present can explain a missing return during Alt-Tab (#281).
+            // It never authorizes reuse, even if the window becomes visible immediately.
+            occluded = exact && result == Outcome::Occluded && metered && awaiting;
             metered = ordered = awaiting = false;
             return;
         }

@@ -911,12 +911,17 @@ try
     // What stands in the way, named so the issue can be sorted at a glance.
     std::string blockers;
     const auto block = [&](const char* text) { blockers += (blockers.empty() ? "" : "; ") + std::string(text); };
-    if (!wanted) block(("feed_off:" + refusal).c_str());
-    if (wanted && !chainCount) block("no_swap_chain_seen (the mod may load too late, or the game is not DirectX 11/12)");
+    if (!chainCount && (wanted || refusal == "no_swap_chain_reached_the_mod"))
+        block("no_swap_chain_seen (no DirectX 11, DirectX 12 or Vulkan swap chain reached the mod; check way_in and graphics)");
+    else if (!wanted) block(("feed_off:" + refusal).c_str());
     if (chainCount && chain.format == DXGI_FORMAT_R16G16B16A16_FLOAT)
         block(!strcmp(chain.api, "d3d11") ? "fp16_back_buffer (DirectX 11: presented as HDR10 while [SceneFeed] Hdr10=1)"
             : "fp16_back_buffer (DLSS-G generates nothing on an FP16 scRGB chain)");
-    if (wanted && chainCount && !haveFacts) block("feed_not_attached (no generator took the chain: see the feed's seat lines)");
+    if (wanted && chainCount && !haveFacts) {
+        const char* why = live::NoSeatReason();
+        if (*why) block((std::string("feed_not_attached:") + why).c_str());
+        else block("feed_not_attached (no generator took the chain: see the feed's seat lines)");
+    }
     // flat2d.4: a target the game never writes to is a 2D game, or a flat menu, and no fault.
     if (f.frames > 1800 && !f.depth) block(f.depthEmpty ? "2d_no_depth (expected: DLSS stays off, frame generation runs)" : "no_scene_depth");
     if (audit == "rejected") block("vectors_rejected");

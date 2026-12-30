@@ -106,8 +106,8 @@ msgstr "游戏未发送 Reflex 标记"
 msgid "no frames to time on this route"
 msgstr "此路径上没有可计时的帧"
 
-msgid "Windows reports no flip times here"
-msgstr "Windows 在此处不报告翻转时间"
+msgid "Windows reports too few flip times"
+msgstr "Windows 提供的帧显示时间戳不足"
 
 msgid "Measuring..."
 msgstr "正在测量…"

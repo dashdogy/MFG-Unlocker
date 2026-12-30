@@ -274,7 +274,7 @@ void LogReadout(const latency_monitor::Stats& stats) noexcept
     // seatlatency.2: frames started at the game's input pump (input=/1000 of the window; input_starts= measured), how
     // their pump was found (same_thread, ahead = one frame back on the game thread, bumped), and hand-overs while the
     // pumps were not one per hand-over (uneven).
-    // flipfloor.1: flips known only not to be before their Present (floored=); with every first flip such a one, state=5.
+    // flipfloor.1: flips placed at their Present (floored=). At least 90% of first flips in the window: state=5.
     wchar_t line[928]{};
     swprintf_s(line, L"Latency monitor: state=%u frames=%u widened=%u mean=%.1f ms 1%%high=%.1f ms real=%.1f ms "
         L"game=%.1f fg=%.1f display=%.1f ms exact=%u/1000 measured=%llu no_start=%llu no_flip=%llu no_outputs=%llu "

@@ -106,8 +106,8 @@ msgstr "el juego no envía marcadores de Reflex"
 msgid "no frames to time on this route"
 msgstr "no hay fotogramas que medir en esta ruta"
 
-msgid "Windows reports no flip times here"
-msgstr "Windows no informa tiempos de presentación aquí"
+msgid "Windows reports too few flip times"
+msgstr "Windows no proporciona suficientes marcas de tiempo de presentación"
 
 msgid "Measuring..."
 msgstr "Midiendo..."

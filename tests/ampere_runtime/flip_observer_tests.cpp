@@ -87,11 +87,20 @@ void PresentationCases()
     for (auto result : {Outcome::Occluded, Outcome::Failure, Outcome::Other})
     {
         first(); meter(); flip(result);
-        Check(!repeat().reuse, "only S_OK counts as a successful ordered return");
+        const auto step = repeat();
+        Check(!step.reuse && step.occluded == (result == Outcome::Occluded),
+            "only S_OK orders a repeat, and only an occlusion interrupts a metered batch");
     }
     const auto outcomes = flow.Read();
     Check(outcomes.occluded == 1 && outcomes.failed == 1 && outcomes.other == 1 &&
         outcomes.forwarded == outcomes.succeeded + 3, "separate return classes");
+    first(); meter(999); flip(Outcome::Occluded);
+    Check(!repeat().occluded, "occlusion on an unmatched queue gives no allowance");
+    first(); meter(); flip(Outcome::Occluded); flip(Outcome::Failure);
+    Check(!repeat().occluded, "an intervening failed Present supersedes occlusion");
+    first(); meter(); flip(Outcome::Occluded);
+    Check(!flow.BeginEvaluation(original, 102, 2, 2, true).occluded && !repeat().occluded,
+        "occlusion cannot cross frames or survive another evaluation");
     first(); meter(); flip();
     Check(!flow.BeginEvaluation(original, 102, 2, 2, true).reuse, "cannot cross frames");
     first(); meter(201); flip();
@@ -201,8 +210,17 @@ void Bindings()
     for (const auto other : {Binding::NoFeature, Binding::FgOff, Binding::Overflow, Binding::OtherDevice, Binding::Ambiguous,
             Binding::Matched})
         Check(!AdmitsUnobserved(other, true), "a layer that is there has to prove it");
+    flow.Register({3, 61, 400, 401, 11});
+    Check(flow.Bound() == Binding::OtherDevice, "a new presenter on another device ends the no-presenter fallback");
+    flow.Bind(key);
+    flow.Retire(3);
+    Check(flow.Bound() == Binding::NoPresenter, "closing the last unrelated presenter restores the no-presenter state");
     flow.Register({1, 60, 200, 201, 10});
     Check(flow.Bound() == Binding::Matched, "its presenter");
+    const auto generation = flow.Read().generation;
+    flow.Register({3, 61, 400, 401, 11});
+    flow.Retire(3);
+    Check(flow.Read().generation == generation, "an unrelated presenter leaves a matched batch intact");
     flow.Register({2, 60, 300, 301, 10});
     Check(flow.Bound() == Binding::Ambiguous, "two presenters on its device");
     flow.Retire(2);
@@ -251,6 +269,24 @@ void ManualStreamlineBatch()
     flow.Register(base);
     flow.Bind(key);
     ampere_policy::Feature feature{};
+    // #281: a run of occluded Presents while tabbed away must not permanently cap the feature at 2x.
+    for (unsigned n = 0; n <= ampere_policy::Feature::kUnmeteredRepeatAllowance; ++n)
+    {
+        const auto first = flow.BeginEvaluation(key, frame + n, 5, 1, false);
+        flow.Submitted(first, frame + n, 5, 1);
+        flow.EndConfig(flow.BeginConfig(nativeQueue, key.wrapper), true);
+        flow.Returned(flow.Forward(output), Outcome::Occluded, DXGI_STATUS_OCCLUDED);
+        const auto step = flow.BeginEvaluation(key, frame + n, 5, 2, true);
+        Check(step.occluded && !step.reuse && !flow.StillCurrent(step),
+            "an occluded interval is refused without spending the unmetered allowance");
+    }
+    const auto resumed = flow.BeginEvaluation(key, frame + 10, 5, 1, false);
+    flow.Submitted(resumed, frame + 10, 5, 1);
+    flow.EndConfig(flow.BeginConfig(nativeQueue, key.wrapper), true);
+    flow.Returned(flow.Forward(output), Outcome::Success, 0);
+    const auto next = flow.BeginEvaluation(key, frame + 10, 5, 2, true);
+    Check(!next.occluded && next.reuse && flow.StillCurrent(next), "a new metered batch can resume after Alt-Tab");
+    flow.Bind(key);
     for (int n = 0; n < 5; ++n)
     {
         const auto first = flow.BeginEvaluation(key, frame + n, 5, 1, false);
@@ -260,7 +296,7 @@ void ManualStreamlineBatch()
         // returns. Neither combination may authorize writing the shared texture.
         flow.Returned(flow.Forward(n == 0 ? output : game), Outcome::Success, 0);
         const auto step = flow.BeginEvaluation(key, frame + n, 5, 2, true);
-        Check(!step.reuse && feature.LatchRepeatedOutput() == (n == 4),
+        Check(!step.reuse && !step.occluded && feature.LatchRepeatedOutput() == (n == 4),
             "five missing proofs retain the existing per-feature 2x fallback");
     }
     Check(flow.Read().refusedRepeats == 5 && flow.Read().completed == 0,

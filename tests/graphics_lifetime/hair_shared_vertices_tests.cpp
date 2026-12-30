@@ -259,6 +259,50 @@ int main()
     builder.Collect(GetTickCount64() + 6000);
     stats = builder.Stats();
     Check(!stats.poolBuffers && !stats.poolBytes && !stats.retiredBuffers && !stats.retiredBytes, "idle hair holds no memory");
+
+    // A new model can be the first build after sharing becomes available (#271). The largest DIRECT buffer
+    // is still in flight, and the larger COMPUTE buffer belongs to a different queue.
+    gGiven.clear();
+    DotsBuilder zoom;
+    if (!zoom.Initialize(device.Get(), StandInPrebuild, StandInBuild,
+            std::span(static_cast<const std::byte*>(converter->GetBufferPointer()), converter->GetBufferSize()), error))
+        return fail(error.c_str());
+    for (uint32_t n = 0; n < OneQueue::kRecordings; ++n) {
+        auto use = std::make_shared<VertexRecording>();
+        const uint32_t primitives = n == 0 ? 40000 : n == 1 ? 42000 : 1000;
+        if (Hair(zoom, lists[0].Get(), n < 2 ? 0x10000ull * (n + 1) : 0x30000, primitives, use) != nvapi::kOk)
+            return fail("hair before sharing");
+        over(use, firstQueue, n == 0 ? 2 : 3);
+    }
+    auto separate = std::make_shared<VertexRecording>();
+    if (Hair(zoom, lists[1].Get(), 0x50000, 43000, separate) != nvapi::kOk) return fail("compute hair");
+    over(separate, secondQueue, 2);
+    zoom.Collect(GetTickCount64());
+    const auto prior = zoom.Stats();
+    auto fresh = std::make_shared<VertexRecording>();
+    if (Hair(zoom, lists[0].Get(), 0x40000, 12000, fresh) != nvapi::kOk) return fail("first shared build");
+    stats = zoom.Stats();
+    Check(gGiven.back().vertices == gGiven.front().vertices && stats.sharedBytes == Rounded(40000, kOwnStep),
+        "new model takes the largest completed buffer on its queue");
+    Check(stats.peakBytes == prior.peakBytes && stats.poolBuffers == prior.poolBuffers && !stats.retiredBuffers,
+        "starting to share without a duplicate allocation");
+    over(fresh, firstQueue, 4);
+    firstQueue = 3;
+    zoom.Collect(GetTickCount64());
+    auto larger = std::make_shared<VertexRecording>();
+    if (Hair(zoom, lists[0].Get(), 0x60000, 41000, larger) != nvapi::kOk) return fail("shared growth");
+    stats = zoom.Stats();
+    Check(gGiven.back().vertices == gGiven[1].vertices && stats.peakBytes == prior.peakBytes
+        && stats.retiredBuffers == 1 && stats.merged == 1, "a completed DIRECT buffer replaces the smaller shared one");
+    over(larger, firstQueue, 5);
+    zoom.Collect(GetTickCount64() + 6000);
+    Check(zoom.Stats().retiredBuffers == 2, "the old and new shared buffers keep their own readers");
+    firstQueue = 4;
+    zoom.Collect(GetTickCount64() + 6001);
+    Check(zoom.Stats().retiredBuffers == 1, "only the first shared buffer's reader has finished");
+    firstQueue = 5;
+    zoom.Collect(GetTickCount64() + 6002);
+    Check(!zoom.Stats().retiredBytes, "both buffers release when their readers finish");
     std::printf("%s\n", gFailures ? "failed" : "passed");
     return gFailures ? 1 : 0;
 }

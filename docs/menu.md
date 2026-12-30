@@ -25,8 +25,12 @@ layer view controls described there.
 
 ## Frame generation
 
-**MFG mode** sets the multiplier. The default, **Follow game**, keeps the
-game's requested multiplier; you can also choose a fixed multiplier, **Off**
+**MFG mode** sets the multiplier. The default, **Follow game**, uses the
+game's request up to the current limit. When the game requests a known
+fixed multiplier, **Requested** shows it beside **Follow game**. Compare
+it with **Applied** and **Limit** to see whether the request was capped.
+
+You can also choose a fixed multiplier, **Off**
 for no generated frames, or **Dynamic** when available. Dynamic's **Dynamic
 target** is the **Display refresh rate** or a custom FPS value, and **Up to**
 is the highest multiplier it may use. It starts from the limit set in the
@@ -92,8 +96,15 @@ unavailable while Dynamic is selected or active.
 
 ### Latency
 
-**Latency** shows the game's latency and its 1% high while the game runs
-Reflex. **Pin** keeps it on screen next to the FPS readout.
+**Latency** estimates the time from the start of a game frame to its first
+output on screen. It shows the average and the 1% high. **Pin** keeps it on
+screen next to the FPS readout.
+
+At higher multipliers, Windows may report only the last output in each group.
+When at least 90% of first outputs in the measurement window have only a
+lower bound on their display time, the menu shows **Unavailable**. To compare
+input response at the same displayed FPS, try a lower multiplier. At 120 FPS,
+for example, 4x means roughly 30 game frames per second and 2x means 60.
 
 ## Game FG option (RTX 30 and RTX 20)
 

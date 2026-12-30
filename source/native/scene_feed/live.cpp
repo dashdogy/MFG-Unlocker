@@ -616,6 +616,7 @@ struct Feed
     bool resolutionReached = false;
     uint32_t resolutionAsks = 0;
     live_policy::ResolutionStep resolution;
+    live_policy::ResolutionAdvice resolutionAdvice;
     const char* resolutionLogged = "";
     live_policy::ScaleRecovery scaleRecovery;
     live_policy::OwnScene ownScene;      // indiefix.2: a URP game's scene at a size of the game's own
@@ -1411,6 +1412,7 @@ bool AttachLocked(Feed& feed, IDXGISwapChain* chain, IUnknown* queue, Seat seat,
     feed.resolutionReached = false;
     feed.resolutionAsks = 0;
     feed.resolution = live_policy::ResolutionStep{};
+    feed.resolutionAdvice = {};
     feed.resolutionLogged = "";
     feed.scaleRecovery = {};
     feed.ownScene = {};
@@ -2792,6 +2794,7 @@ void ResolutionLocked(Feed& feed, const DlssOutcome& dlss, const Prepared& prepa
             recovery = {feed.ownScene.width, feed.ownScene.height, in.windowWidth, in.windowHeight};
     }
     feed.resolution = live_policy::PlanResolution(in);
+    feed.resolutionAdvice.Update(in, feed.resolution);
     // feeddynamic.1: how another size would reach this game, and whether the scene has the one that was asked for.
     feed.sizeRoute = (!in.bridged && !in.scaledOutput) || (urpBridge && feed.ownScene.on) ? dynamic_size::Route::eNone
         : feed.unreal ? (!unreal_cvars::Snapshot().found ? dynamic_size::Route::eNone
@@ -5374,6 +5377,11 @@ bool OptiUpscaleOnly() noexcept
         && Config().optiUpscaleOnly && TheGate().independent;
 }
 const char* Refusal() noexcept { return TheGate().refusal; }
+const char* NoSeatReason() noexcept
+{
+    const char* why = gNoSeatWhy.load();
+    return why ? why : "";
+}
 
 void OnDeviceD3D12(IUnknown* device) noexcept
 {
@@ -5603,7 +5611,15 @@ bool CreateVulkan(const vulkan_front::Request& asked, VkSwapchainKHR* chain) noe
             if (!told.exchange(true)) Log(L"Vulkan chain made inside the game's own frame generation: it stays that runtime's");
             return false;
         }
-        if (GetWindowLongPtrW(asked.window, GWL_STYLE) & WS_CHILD) return false;
+        if ((GetWindowLongPtrW(asked.window, GWL_STYLE) & WS_CHILD)
+            && !VulkanDisplayChild(asked.window, info.imageExtent.width, info.imageExtent.height)) {
+            gNoSeatWhy = "child_window";
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true))
+                Log(L"Vulkan chain left to the game: child_window (not a full client area display) %ux%u",
+                    info.imageExtent.width, info.imageExtent.height);
+            return false;
+        }
         // The game asks its XeSS what the device needs before it makes one, so the module is there by now.
         if (Config().gameInputs) game_inputs::SetFeedHandlerVk(&vulkan_inputs::OnCall);
         EnsureGameInputs();
@@ -5888,7 +5904,7 @@ Status Snapshot() noexcept
     status.refusal = gate.refusal;
     // A game with Streamline of its own has loaded it by the time a menu draws; one that has not may hold a leftover.
     status.refusalFile = GetModuleHandleW(L"sl.interposer.dll") ? "" : gate.file.c_str();
-    if (status.seat == Seat::eNone) status.seatWhy = gNoSeatWhy.load();
+    if (status.seat == Seat::eNone) status.seatWhy = NoSeatReason();
     if (!status.seatWhy) status.seatWhy = "";
     status.dlssgFilesWhy = "";
     status.dlssgStartWhy = "";

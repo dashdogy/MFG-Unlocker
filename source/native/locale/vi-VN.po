@@ -105,8 +105,8 @@ msgstr "game không gửi điểm đánh dấu Reflex"
 msgid "no frames to time on this route"
 msgstr "không có khung hình để đo trên tuyến này"
 
-msgid "Windows reports no flip times here"
-msgstr "Windows không báo thời điểm hiển thị ở đây"
+msgid "Windows reports too few flip times"
+msgstr "Windows không báo đủ mốc thời gian hiển thị khung hình"
 
 msgid "Measuring..."
 msgstr "Đang đo..."

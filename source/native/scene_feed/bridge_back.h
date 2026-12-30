@@ -168,7 +168,7 @@ protected:
     ID3D12Resource* Open(Opened& slot, const SharedTexture& shared, uint32_t reason, const wchar_t* name) noexcept;
 
     // ---- the presentation chain's size, format and colour space
-    bool InnerMatches() noexcept;
+    const char* InnerMismatch() noexcept;
     void WantedOutput(UINT& width, UINT& height) const noexcept;
     void DecideOutput() noexcept;
     void OutputText(wchar_t* text, size_t count) const noexcept;

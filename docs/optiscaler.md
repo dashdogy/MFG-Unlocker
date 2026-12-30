@@ -127,6 +127,14 @@ upstream nightly from 4 November 2026 on, open **MFG Unlocker** under
 **Plugins** for the DLSS presets, [DLSS 5](menu.md#dlss-5) and the
 [Scene feed](#scene-feed).
 
+For presets A, B and C, set **FG Output** to **DLSSG** and **FG Nvngx
+Replacement** to **None (Real DLSSG)**. Open **Plugins → MFG Unlocker →
+DLSS presets → DLSS-G preset**. The control shows your selection. If the
+provider reports a different preset, the status line shows the one in use
+and labels your choice **Requested**. Preset C needs DLSS-G 310.9.16 or newer.
+A separate **Limit** line explains when NVIDIA's game profile caps the
+multiplier below the wrapper's maximum. Changing the preset won't raise it.
+
 In `RTXMFG-Universal.json`, `"optiScalerUi": "shared"` puts the controls in
 MFG Unlocker's own menu beside OptiScaler. `"optiScalerUi": "optiscaler"`
 hides that separate menu. Older hosts and proxy installs need a running

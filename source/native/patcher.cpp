@@ -3325,9 +3325,10 @@ bool WriteBridgeStatus(const ControlConfig& control, DWORD pid, bool disk = true
     static_assert(downloadedPluginsMask
         == streamline_ota_policy::kLoadDownloadedPlugins);
     const uint32_t safeMaximumMultiplier = SafeMaximumMultiplier();
-    const bool requestedMultiplierLimited =
-        !control.followGame && !control.dynamic
-        && control.multiplier > safeMaximumMultiplier;
+    const auto dlssgChoices = gDlssgHistory.Read();
+    const bool requestedMultiplierLimited = control.followGame
+        ? dlssgChoices.FollowLimited(safeMaximumMultiplier, gameFrameGenerationOn && applied && !pending)
+        : !control.dynamic && control.multiplier > safeMaximumMultiplier;
     const bool setOptionsResolverFallbackActive =
         gSetOptionsResolverFallbackActive.load(std::memory_order_acquire);
     const uint64_t setOptionsResolverFallbackCalls =
@@ -3984,7 +3985,7 @@ bool WriteBridgeStatus(const ControlConfig& control, DWORD pid, bool disk = true
     if (const auto selection = dlssg_provider_selection::Read(); selection.prepared)
         serialized.insert(serialized.rfind('}'),
             ampere_status_fields::ProviderSelection(selection, JsonEscapeWide(selection.selected.path)));
-    serialized.insert(serialized.rfind('}'), gDlssgHistory.Read().Json(control.multiplier));
+    serialized.insert(serialized.rfind('}'), dlssgChoices.Json(control.multiplier));
     // dmfgmax.1: NVIDIA Dynamic MFG's limit, as Streamline's plug-in read it.
     serialized.insert(serialized.rfind('}'), DynamicMaxStatusJson(control.dynamicMaxMultiplier,
         gNumFramesToGenerateMax.load(std::memory_order_relaxed)));
