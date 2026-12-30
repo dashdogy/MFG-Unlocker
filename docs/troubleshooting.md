@@ -114,6 +114,17 @@ DLSS Frame Generation also needs **Hardware-accelerated GPU scheduling** on in
 Windows (**Settings** > **System** > **Display** > **Graphics** > **Advanced
 graphics settings**). Restart the PC after turning it on.
 
+## Frame generation stays off with failure 177
+
+If the log shows `failure=177`, the Streamline DLSS-G plug-in
+(`sl.dlss_g.dll`) was absent when the graphics device was set up. It may
+have failed to load or unloaded during Streamline startup. The file can
+still be present on disk. Check GPU support separately.
+
+Include the earlier Streamline startup lines, the full log and status file
+from the same run in your report. If you also see a hang with XeMFG,
+include a separate log from that run. Failure 177 concerns DLSS-G.
+
 ## Frame generation stays off on RTX 30 or RTX 20 with an older Streamline
 
 On RTX 30 and RTX 20, MFG Unlocker has to recognise the game's Streamline
