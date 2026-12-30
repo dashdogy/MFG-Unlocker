@@ -2298,9 +2298,10 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
     const auto delivery = ampere_flip_metering::gPresentation.BeginEvaluation(
         PresentationKey(*found), input.frame, input.count, input.index, repeatedOutput);
     // The successful Present must belong to the output we are about to overwrite.
-    const bool proven = delivery.reuse && found->batch.submitted
+    const bool sameOutput = found->batch.submitted
         && found->batch.submitted <= found->batch.outputs.size()
         && found->batch.outputs[found->batch.submitted - 1] == reinterpret_cast<uintptr_t>(input.output);
+    const bool proven = delivery.reuse && sameOutput;
     // nopresenter.1: no layer of the mod's on this output to order it against (OptiScaler's own Streamline).
     const bool unobserved = repeatedOutput && !proven && ampere_flip_metering::AdmitsUnobserved(
         ampere_flip_metering::gPresentation.Bound(), ampere_flip_metering::Active());
@@ -2325,7 +2326,9 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
         // feature keeps its capacity: the wrapper's first interval can share a
         // surface, and on the flip-metering path the interval before the first
         // metered SetFlipConfig does.
-        if (rejected == 0x20u && !found->outputReuseLatched
+        // A metered Present that returned DXGI_STATUS_OCCLUDED still fails this interval.
+        // Do not count the hidden window against the feature's lifetime reuse allowance.
+        if (rejected == 0x20u && !found->outputReuseLatched && !(sameOutput && delivery.occluded)
             && found->batch.DuplicateOutput(input.frame, input.count, input.index,
                 reinterpret_cast<uintptr_t>(input.output))
             && NoteRepeatedOutput(*found, input))
