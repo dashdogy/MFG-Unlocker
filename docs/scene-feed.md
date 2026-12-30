@@ -106,6 +106,10 @@ The setup is the same as above. Vulkan games may not load DirectX filenames, so
 start with `winmm.dll` or `dinput8.dll`. `BridgeVulkan=0` under `[SceneFeed]` in
 `MFG-Unlocker\RTX40MFG-UI.ini` leaves Vulkan games alone.
 
+Some emulators render into a child window. The Vulkan bridge can use a
+visible view that fills the main window's client area. If the log reports
+`child_window`, try full screen or hide any side panels and restart.
+
 ## Which games can I use it in?
 
 **Try it in any 64-bit DirectX 11, DirectX 12 or Vulkan game.** There is no list

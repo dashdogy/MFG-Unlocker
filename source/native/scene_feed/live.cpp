@@ -5603,7 +5603,15 @@ bool CreateVulkan(const vulkan_front::Request& asked, VkSwapchainKHR* chain) noe
             if (!told.exchange(true)) Log(L"Vulkan chain made inside the game's own frame generation: it stays that runtime's");
             return false;
         }
-        if (GetWindowLongPtrW(asked.window, GWL_STYLE) & WS_CHILD) return false;
+        if ((GetWindowLongPtrW(asked.window, GWL_STYLE) & WS_CHILD)
+            && !VulkanDisplayChild(asked.window, info.imageExtent.width, info.imageExtent.height)) {
+            gNoSeatWhy = "child_window";
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true))
+                Log(L"Vulkan chain left to the game: child_window (not a full client area display) %ux%u",
+                    info.imageExtent.width, info.imageExtent.height);
+            return false;
+        }
         // The game asks its XeSS what the device needs before it makes one, so the module is there by now.
         if (Config().gameInputs) game_inputs::SetFeedHandlerVk(&vulkan_inputs::OnCall);
         EnsureGameInputs();

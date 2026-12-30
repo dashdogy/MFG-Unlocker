@@ -1660,9 +1660,35 @@ int WindowPixels()
     return kept ? 0 : Fail("the thread's own view of the window was not put back");
 }
 
+int VulkanDisplayChild()
+{
+    const HWND parent = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 20, 30, 800, 600, nullptr, nullptr, nullptr, nullptr);
+    if (!parent) return Fail("Vulkan test parent");
+    const auto child = [](HWND owner, DWORD style, int x, int width) {
+        return CreateWindowExW(0, L"STATIC", L"", WS_CHILD | style, x, 0, width, 600, owner, nullptr, nullptr, nullptr);
+    };
+    const HWND view = child(parent, WS_VISIBLE, 0, 800);
+    const HWND hidden = child(parent, 0, 0, 800);
+    const HWND nested = view ? child(view, WS_VISIBLE, 0, 800) : nullptr;
+    const HWND offset = child(parent, WS_VISIBLE, 1, 800);
+    const HWND pane = child(parent, WS_VISIBLE, 0, 400);
+    uint32_t w = 0, h = 0, paneWidth = 0, paneHeight = 0;
+    const bool ok = view && hidden && nested && offset && pane && scene_feed::ClientPixels(parent, w, h)
+        && scene_feed::ClientPixels(pane, paneWidth, paneHeight)
+        && scene_feed::VulkanDisplayChild(view, w, h)
+        && !scene_feed::VulkanDisplayChild(view, w - 1, h)
+        && !scene_feed::VulkanDisplayChild(hidden, w, h)
+        && !scene_feed::VulkanDisplayChild(nested, w, h)
+        && !scene_feed::VulkanDisplayChild(offset, w, h)
+        && !scene_feed::VulkanDisplayChild(pane, paneWidth, paneHeight);
+    DestroyWindow(parent);
+    return ok ? 0 : Fail("only a visible Vulkan view filling the main window can take its chain");
+}
+
 int main()
 {
     if (const int pixels = WindowPixels()) return pixels;
+    if (const int child = VulkanDisplayChild()) return child;
     // The sizes below are pixels, on a scaled display too.
     using SetContext = HANDLE(WINAPI*)(HANDLE);
     if (const auto set = reinterpret_cast<SetContext>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext")))
