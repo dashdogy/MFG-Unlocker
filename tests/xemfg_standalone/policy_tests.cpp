@@ -642,7 +642,32 @@ void Dynamic()
     DynamicFrames cap;
     frames = RunDynamic(cap, s, 10.0, 60.0, 6);
     CHECK(cap.CapActive() && cap.CapFps() == 116.0 && frames >= 2);
+
+    // With only 2X available the host must still apply the cap, even if
+    // the previous uncapped selection was at 1X.
+    s.maxFrames = 2;
+    s.targetFps = 120;
+    s.limitFps = 100;
+    DynamicFrames two;
+    CHECK(RunDynamic(two, s, 10.0, 30.0, 1) == 2);
+    CHECK(two.CapActive() && two.CapFps() == 100.0);
+    s.targetAsCap = false;
+    CHECK(RunDynamic(two, s, 10.0, 30.0, 2) == 1);
+    CHECK(!two.CapActive() && two.CapFps() == 0.0);
+
+    // Ignore background timing, but respect live changes to both bounds.
+    DynamicFrames background;
+    CHECK(RunDynamic(background, s, 100.0, 1.0, 6, 0) == 2);
+    CHECK(RunDynamic(background, s, 100.0, 1.0, 1, -1) == 1);
+    s.allow1x = false;
+    CHECK(RunDynamic(background, s, 100.0, 1.0, 1, 0) == 2);
+    s.allow1x = true;
+    s.targetAsCap = true;
+    CHECK(RunDynamic(background, s, 100.0, 1.0, 1, 0) == 2);
+    CHECK(background.CapActive() && background.CapFps() == 100.0);
+
     // Switched off: everything goes, the most frames come back.
+    s.maxFrames = 6;
     s.enabled = false;
     CHECK(cap.Update({}, s) == 6 && !cap.Active() && cap.CapFps() == 0.0);
 }

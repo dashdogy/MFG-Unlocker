@@ -63,8 +63,9 @@ follows the **Dynamic target** (the FPS limit when one is set, otherwise just
 under the display's refresh rate, or a value you set), up to the **Up to**
 count. **Rounding** picks the count closest to the target, the fewest that
 reach it, or the most that stay under it. **Allow 1X** lets it turn frame
-generation off, and **Use target as cap** holds the frame rate at the target
-with the FPS limit.
+generation off. **Use target as cap** holds the frame rate at the target
+with the FPS limit and keeps generation at 2x or higher. With **Up to** set
+to 2x, the cap still applies and the count stays at 2x.
 
 Its limits for now: on Vulkan only DLSS upscaling inputs are used; games with
 display-resolution motion vectors are not supported; FSR 2 and FSR 3.0 built

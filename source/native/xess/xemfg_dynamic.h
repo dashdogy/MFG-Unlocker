@@ -73,17 +73,20 @@ public:
         }
         refresh_ = f.refreshFps;
         target_ = DynamicTargetFps(s, f.refreshFps);
-        const bool cap = s.targetAsCap && target_ > 0.0 && targetCount > 1;
+        // At a 2X maximum the count cannot step, but the host must still
+        // pace to the target and generation must stay on.
+        const bool cap = s.targetAsCap && target_ > 0.0;
         capFps_ = cap ? target_ : 0.0;
         if (!(settings_ == s)) settings_ = s;
 
         // Alt-Tab: in the background the game is throttled, so the count climbed to the most frames and every step
-        // down failed (stuck at 6X in the fork). It stays as it is meanwhile; back in front both controllers start over.
+        // down failed (stuck at 6X in the fork). Hold within the current settings, then start over in front.
         if (f.focus == 0 || (f.focus < 0 && unfocused_)) {
             if (!unfocused_) { reason_ = "background"; changed_ = true; }
             unfocused_ = true;
             active_ = true;
-            return f.frames;
+            capActive_ = cap;
+            return std::clamp(f.frames, cap || !s.allow1x ? 2u : 1u, uint32_t(targetCount + 1));
         }
         if (unfocused_) {
             unfocused_ = false;
