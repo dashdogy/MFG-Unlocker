@@ -5377,6 +5377,11 @@ bool OptiUpscaleOnly() noexcept
         && Config().optiUpscaleOnly && TheGate().independent;
 }
 const char* Refusal() noexcept { return TheGate().refusal; }
+const char* NoSeatReason() noexcept
+{
+    const char* why = gNoSeatWhy.load();
+    return why ? why : "";
+}
 
 void OnDeviceD3D12(IUnknown* device) noexcept
 {
@@ -5899,7 +5904,7 @@ Status Snapshot() noexcept
     status.refusal = gate.refusal;
     // A game with Streamline of its own has loaded it by the time a menu draws; one that has not may hold a leftover.
     status.refusalFile = GetModuleHandleW(L"sl.interposer.dll") ? "" : gate.file.c_str();
-    if (status.seat == Seat::eNone) status.seatWhy = gNoSeatWhy.load();
+    if (status.seat == Seat::eNone) status.seatWhy = NoSeatReason();
     if (!status.seatWhy) status.seatWhy = "";
     status.dlssgFilesWhy = "";
     status.dlssgStartWhy = "";

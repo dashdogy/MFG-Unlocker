@@ -18,6 +18,14 @@ that works in your game. Fully close the game before changing any files.
   OptiScaler's menu, or its menu shows beside OptiScaler's only in some cases;
   see [OptiScaler](optiscaler.md#menus).
 
+If the log says `no_swap_chain_seen` or `no_swap_chain_reached_the_mod`, the
+mod loaded but hadn't seen a game swap chain when it wrote the report.
+Check the latest `State` line after loading into gameplay. If `chains=0/0`
+and `presents=0` persist, changing the menu key won't help. Check
+`SCENEFEED_CARD way_in` for the file that actually loaded and `graphics` for
+other graphics mods. Test with one installation of MFG Unlocker and other
+overlays disabled. Include the log from that run in your report.
+
 ## The menu keeps waiting for frame generation
 
 **Waiting for the game to request frame generation** means MFG Unlocker has
@@ -52,9 +60,21 @@ send the log if it stays.
   motion vectors were found.
 - DirectX 9 and 32-bit games are not supported.
 
+If the report says `feed_not_attached`, a swap chain did reach the mod.
+Look for the reason after that code or the earlier `SCENEFEED_LIVE` lines.
+For example, `init_0x8` with `slInit returned eErrorNoPlugins` means
+Streamline could not start its plug-ins. Include any `Failed to load plugin`
+lines in your report, even if the driver cache lists the files as present.
+
 See [Games without DLSS](scene-feed.md).
 
 ## Frozen picture
+
+With ReShade and an HDR add-on, check the log for `picture_format_changed`.
+The game and the presentation bridge need compatible buffers. If the add-on
+changes the format, try disabling just the HDR add-on and restarting the
+game. To keep the add-on and turn off the bridge, set `BridgeD3D11=0` under
+`[SceneFeed]` in `MFG-Unlocker\RTX40MFG-UI.ini` for DirectX 11 games.
 
 For frozen presentation, some users reported that **Preset B** helped in
 [issue #6](https://github.com/dashdogy/MFG-Unlocker/issues/6). On RTX 30,
