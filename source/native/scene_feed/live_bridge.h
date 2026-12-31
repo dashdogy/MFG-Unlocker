@@ -48,6 +48,7 @@ struct Request
     // 11.0; STAR WARS Jedi: Fallen Order with HDR on, 24 Nov). The game still sees its FP16 chain. False: FP16 is
     // presented as FP16, as before ([SceneFeed] Hdr10=0).
     bool hdr10 = true;
+    bool ownHiddenWindow = false;  // For temporary swap-chain creation threads.
 };
 
 // True: *chain is the game's chain (one reference). False: nothing is left behind, `why` names the step, and the

@@ -177,6 +177,89 @@ HWND CreateHiddenWindow(UINT width, UINT height) noexcept
         nullptr, nullptr, instance, nullptr);
 }
 
+// A setup thread can exit before the first resize. The worker owns its HWND
+// and holds a module reference. Chain destruction only signals it, never joins.
+class HiddenOwner final
+{
+    struct State {
+        std::atomic<unsigned> refs{1};
+        HANDLE ready = nullptr, stop = nullptr;
+        HMODULE module = nullptr;
+        UINT width = 0, height = 0;
+        HWND window = nullptr;
+        DWORD error = ERROR_SUCCESS;
+        void Release() noexcept {
+            if (refs.fetch_sub(1) != 1) return;
+            if (ready) CloseHandle(ready);
+            if (stop) CloseHandle(stop);
+            delete this;
+        }
+    };
+    State* state_ = nullptr;
+    static DWORD WINAPI Run(void* arg) noexcept {
+        auto* s = static_cast<State*>(arg);
+        const HMODULE module = s->module;
+        HWND w = CreateHiddenWindow(s->width, s->height);
+        s->error = w ? ERROR_SUCCESS : GetLastError();
+        s->window = w;
+        SetEvent(s->ready);
+        while (w && IsWindow(w) &&
+               MsgWaitForMultipleObjectsEx(1, &s->stop, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+            MSG msg{};
+            if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) break;
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if (w && GetWindowThreadProcessId(w, nullptr) == GetCurrentThreadId()) DestroyWindow(w);
+        s->Release();
+        FreeLibraryAndExitThread(module, 0);
+        return 0;
+    }
+public:
+    HiddenOwner() = default;
+    HiddenOwner(const HiddenOwner&) = delete;
+    HiddenOwner& operator=(const HiddenOwner&) = delete;
+    bool Active() const noexcept { return state_ != nullptr; }
+    ~HiddenOwner() { Stop(); }
+    void Stop() noexcept {
+        if (!state_) return;
+        SetEvent(state_->stop);
+        state_->Release();
+        state_ = nullptr;
+    }
+    HWND Start(UINT width, UINT height) noexcept {
+        auto* s = state_ = new (std::nothrow) State;
+        if (!s) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        s->width = width;
+        s->height = height;
+        s->ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!s->ready) return nullptr;
+        s->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!s->stop) return nullptr;
+        static const WCHAR anchor = 0;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, &anchor, &s->module)) return nullptr;
+        ++s->refs;
+        HANDLE thread = CreateThread(nullptr, 0, Run, s, 0, nullptr);
+        if (!thread) {
+            const DWORD error = GetLastError();
+            FreeLibrary(s->module);
+            s->Release();
+            SetLastError(error);
+            return nullptr;
+        }
+        CloseHandle(thread);
+        const DWORD result = WaitForSingleObject(s->ready, 4000);
+        if (result == WAIT_OBJECT_0 && s->window) return s->window;
+        const DWORD error = result == WAIT_TIMEOUT ? ERROR_TIMEOUT :
+            (result == WAIT_OBJECT_0 ? s->error : GetLastError());
+        Stop();
+        SetLastError(error ? error : ERROR_GEN_FAILURE);
+        return nullptr;
+    }
+};
+
 // The game's predicate is suspended while the bridge copies on its context: DirectX 11 predicates copies and
 // resolves but not fence signals, so a predicated copy would present a stale image.
 struct Unpredicated
@@ -1174,6 +1257,7 @@ private:
     RECT savedRect_{};
 
     // The DirectX 11 chain the game renders into.
+    HiddenOwner owner_;
     HWND hidden_ = nullptr;
     ComPtr<IDXGISwapChain1> hiddenChain_;
     ComPtr<IDXGISwapChain3> hiddenChain3_;
@@ -1258,7 +1342,8 @@ bool Chain::Init(const Request& request, const char*& why)
 
     // d. The game's description as a real DirectX 11 chain on a window nobody sees: its buffer 0 is the game's back
     //    buffer, so views, multisampling and every GetBuffer and ResizeBuffers rule are the real ones.
-    hidden_ = CreateHiddenWindow(gameDesc_.Width, gameDesc_.Height);
+    hidden_ = request.ownHiddenWindow ? owner_.Start(gameDesc_.Width, gameDesc_.Height)
+                                      : CreateHiddenWindow(gameDesc_.Width, gameDesc_.Height);
     if (!hidden_) return failed("hidden_window", HRESULT_FROM_WIN32(GetLastError()));
     DXGI_SWAP_CHAIN_DESC1 hiddenDesc = gameDesc_;
     hiddenDesc.Flags &= ~kHiddenDropped;
@@ -1331,7 +1416,8 @@ Chain::~Chain()
     upscaled11_.Reset();
     hiddenChain3_.Reset();
     hiddenChain_.Reset();
-    if (hidden_ && !DestroyWindow(hidden_)) PostMessageW(hidden_, WM_CLOSE, 0, 0);
+    if (owner_.Active()) owner_.Stop();
+    else if (hidden_ && !DestroyWindow(hidden_)) PostMessageW(hidden_, WM_CLOSE, 0, 0);
     if (waitable_) CloseHandle(waitable_);
     context4_.Reset();
     context_.Reset();

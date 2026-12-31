@@ -52,6 +52,9 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+#ifdef MFG_OWNER_TEST
+static HWND testHidden=nullptr;
+#endif
 namespace bridge = scene_feed::bridge;
 
 namespace
@@ -269,6 +272,10 @@ HRESULT CreatePresentChain(IDXGIFactory2* factory, IUnknown* queue, HWND window,
 HRESULT CreateHiddenChain(IDXGIFactory2* factory, IUnknown* device, HWND hidden, const DXGI_SWAP_CHAIN_DESC1& desc,
     IDXGISwapChain1** chain) noexcept
 {
+#ifdef MFG_OWNER_TEST
+    testHidden=hidden;
+    std::printf("created hidden hwnd=%p thread=%lu\n",static_cast<void*>(hidden),GetWindowThreadProcessId(hidden,nullptr));
+#endif
     return factory->CreateSwapChainForHwnd(device, hidden, &desc, nullptr, nullptr, chain);
 }
 }
@@ -1395,6 +1402,132 @@ int ScaleDraw(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFactory2*
     return 0;
 }
 
+#ifdef MFG_OWNER_TEST
+int RunGPU(bool temporary)
+{
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &DefWindowProcW;
+    wc.hInstance = instance;
+    wc.lpszClassName = kWindowClass;
+    if (!RegisterClassExW(&wc)) return Fail("window class");
+    const HWND window = PlainWindow(instance, 1920, 1061);
+    if (!window || !ClientIs(window,1920,1061)) return Fail("client size");
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+        &device, nullptr, &context))) return Fail("D3D11 hardware device");
+    ComPtr<IDXGIDevice> dx;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory2> factory;
+    DXGI_ADAPTER_DESC desc{};
+    if (FAILED(device.As(&dx)) || FAILED(dx->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&desc))
+        || FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) return Fail("adapter");
+    std::printf("GPU=%ls mode=%s\n",desc.Description, temporary ? "temporary" : "persistent");
+    if (desc.VendorId != 0x10de) return Fail("Select NVIDIA GPU for this test in Windows Graphics settings");
+    auto request = Asked(factory.Get(),device.Get(),window,1920,1061);
+    request.desc.BufferCount = 2;
+    request.desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    request.desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    request.tellSize = false;
+    request.outputAtWindow = false;
+    request.ownHiddenWindow = temporary;
+    gProbe = true;
+    const char* why = "";
+    ComPtr<IDXGISwapChain1> chain;
+    bool created=false;
+    const auto create = [&] {
+        std::printf("create thread=%lu\n",GetCurrentThreadId());
+        created=bridge::Create(request,chain.GetAddressOf(),why);
+    };
+    if (temporary) {
+        std::thread setup(create);
+        // Allow DXGI messages to reach the real test window during creation.
+        HANDLE handle=setup.native_handle();
+        for (;;) {
+            DWORD r=MsgWaitForMultipleObjects(1,&handle,FALSE,30000,QS_ALLINPUT);
+            if (r==WAIT_OBJECT_0) break;
+            if (r!=WAIT_OBJECT_0+1) {std::puts("startup wait failed"); std::_Exit(3);}
+            MSG msg{};
+            while (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        setup.join();
+    } else create();
+    if (!created || !chain) return Fail(why ? why : "Create");
+    if (!IsWindow(testHidden)) return Fail("hidden HWND lost after creation");
+    std::printf("before first frame: hidden valid=%d owner=%lu main=%lu\n",
+        IsWindow(testHidden),GetWindowThreadProcessId(testHidden,nullptr),GetCurrentThreadId());
+
+    std::vector<uint8_t> pixels;
+    struct Extent { UINT w,h; };
+    constexpr Extent sequence[] = {{1920,1061},{1936,1100},{1920,1080},{1904,1041},{1920,1061}};
+    unsigned serial = 0;
+    const auto draw = [&](Extent size) -> int {
+        const bool red = (++serial % 2) != 0;
+        const FLOAT color[4]={red ? 1.f : 0.f,0.f,red ? 0.f : 1.f,1.f};
+        {
+            ComPtr<ID3D11Texture2D> back;
+            ComPtr<ID3D11RenderTargetView> view;
+            const HRESULT hr = chain->GetBuffer(0,IID_PPV_ARGS(&back));
+            if (FAILED(hr) || !back) {
+                std::printf("game GetBuffer 0x%08X\n",unsigned(hr));
+                return Fail("game GetBuffer");
+            }
+            if (FAILED(device->CreateRenderTargetView(back.Get(),nullptr,&view))) return Fail("view");
+            context->ClearRenderTargetView(view.Get(),color);
+        }
+        UINT w=0,h=0;
+        if (const int rc=Presented(chain.Get(),pixels,w,h,"GPU")) return rc;
+        if (w!=size.w || h!=size.h || !GameChainIs(chain.Get(),size.w,size.h)) return Fail("size");
+        if (!Near(TexelAt(pixels,w,w/2,h/2),red ? kRed : kBlue,1)) return Fail("stale pixel");
+        return 0;
+    };
+    if (const int rc=draw(sequence[0])) return rc;
+    for (unsigned cycle=0;cycle<3;++cycle) {
+        for (unsigned step=1;step<std::size(sequence);++step) {
+            const Extent size=sequence[step];
+            std::printf("cycle=%u step=%u target=%ux%u\n",cycle+1,step,size.w,size.h);
+            if (!SizeWindow(window,size.w,size.h)) return Fail("client size rejected");
+            const HRESULT hr=chain->ResizeBuffers(0,size.w,size.h,DXGI_FORMAT_UNKNOWN,request.desc.Flags);
+            std::printf("ResizeBuffers=0x%08X hiddenValid=%d\n",unsigned(hr),IsWindow(testHidden));
+            if (FAILED(hr)) {
+                ComPtr<ID3D11Texture2D> back;
+                const HRESULT got=chain->GetBuffer(0,IID_PPV_ARGS(&back));
+                std::printf("post-failure GetBuffer=0x%08X deviceRemoved=0x%08X\n", unsigned(got),unsigned(device->GetDeviceRemovedReason()));
+                back.Reset();
+                if (const int rc=draw(sequence[step-1])) return rc;
+                return Fail("resize refused but previous frame size still works");
+            }
+            for (unsigned frame=0;frame<3;++frame) if (const int rc=draw(size)) return rc;
+        }
+    }
+    chain.Reset();
+    for (unsigned i = 0; i < 200 && IsWindow(testHidden); ++i) Sleep(10);
+    if (IsWindow(testHidden)) return Fail("hidden HWND still alive");
+    DestroyWindow(window);
+    std::printf("PASS 3 cycles %u checked frames\n",serial);
+    return 0;
+}
+}
+int main(int argc, char**)
+{
+    std::setvbuf(stdout,nullptr,_IONBF,0);
+    // The sizes below are pixels, on a scaled display too.
+    using SetContext = HANDLE(WINAPI*)(HANDLE);
+    if (const auto set = reinterpret_cast<SetContext>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext")))
+        set(reinterpret_cast<HANDLE>(intptr_t(-4)));
+    std::thread([] {
+        Sleep(60000);
+        std::puts("TIMEOUT 60s in this test process");
+        std::_Exit(124);
+    }).detach();
+    return RunGPU(argc > 1);
+}
+#else
 int Run()
 {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -1641,3 +1774,4 @@ int main()
         set(reinterpret_cast<HANDLE>(intptr_t(-4)));
     return Run();
 }
+#endif

@@ -5445,6 +5445,24 @@ live_policy::Seat SeatForD3D12(IUnknown* queue, HWND window, const DXGI_SWAP_CHA
     } catch (...) { return Seat::eNone; }
 }
 
+// TRS22 Platinum 143832 presents to a child of the main game window.
+// Keep the normal child exclusion for launchers, UI controls and other games.
+static bool TrainzRenderChild(HWND window) noexcept
+{
+    WCHAR path[1024]{}, child[128]{}, parent[128]{};
+    const DWORD n = GetModuleFileNameW(nullptr, path, 1024);
+    if (!n || n >= 1024) return false;
+    const auto* slash = std::wcsrchr(path, L'\\');
+    if (lstrcmpiW(slash ? slash + 1 : path, L"TRS22.exe")) return false;
+    HWND root = GetAncestor(window, GA_ROOT);
+    DWORD childPid = 0, rootPid = 0;
+    if (!root || root == window || !GetWindowThreadProcessId(window, &childPid) ||
+        !GetWindowThreadProcessId(root, &rootPid) || childPid != GetCurrentProcessId() ||
+        rootPid != childPid) return false;
+    return GetClassNameW(window, child, 128) && GetClassNameW(root, parent, 128) &&
+        !std::wcscmp(child, L"UICustomControlNoPaint") && !std::wcscmp(parent, L"cage.CXUIWindow");
+}
+
 bool CreateD3D11(IDXGIFactory* factory, IUnknown* device, HWND window, const DXGI_SWAP_CHAIN_DESC1& desc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGISwapChain** chain, HRESULT& hr) noexcept
 {
@@ -5453,7 +5471,8 @@ bool CreateD3D11(IDXGIFactory* factory, IUnknown* device, HWND window, const DXG
     if (single_overlay::native::InsideLoader()) return false;
     // A DirectX 11 window of a DirectX 12 or Vulkan game (a launcher, a video player) is not the game.
     if (!gBridgedOnce.load() && !single_overlay::graphics_api::D3D11Game()) return false;
-    if (GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD) return false;
+    const bool child = (GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD) != 0;
+    if (child && !TrainzRenderChild(window)) return false;
     if (single_overlay::graphics_api::D3D12Helper()) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true))
@@ -5498,6 +5517,7 @@ bool CreateD3D11(IDXGIFactory* factory, IUnknown* device, HWND window, const DXG
         bridge::Request request;
         request.factory = factory2.Get();
         request.device = device11.Get();
+        request.ownHiddenWindow = child;
         request.window = window;
         request.desc = desc;
         request.fullscreenGiven = fullscreen != nullptr;
