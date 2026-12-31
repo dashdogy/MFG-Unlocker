@@ -266,3 +266,9 @@ if(MFG_UNIFIED_DLL)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/startup-optitab/$<0:>")
     add_dependencies(SceneFeedLoader_optitab SceneFeedOptiHost)
 endif()
+
+# Optional hardware fixture. Run on NVIDIA with a 1920x1080 desktop.
+scenefeed_live_warp(SceneFeedOwnerTest live_bridge_warp_test.cpp live_bridge.cpp SceneFeedMinHook d3d11 d3d12 dxgi)
+target_sources(SceneFeedOwnerTest PRIVATE "${NATIVE}/scene_feed/output_gamma.cpp" "${NATIVE}/scene_feed/bridge_back.cpp")
+target_compile_definitions(SceneFeedOwnerTest PRIVATE MFG_OWNER_TEST=1)
+set_target_properties(SceneFeedOwnerTest PROPERTIES EXCLUDE_FROM_ALL TRUE)
