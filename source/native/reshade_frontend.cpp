@@ -16,6 +16,7 @@
 #include "vsync_control.h"
 #include "dlss_sr_policy.h"
 #include "control_wake.h"
+#include "control_update.h"
 #include "dlss_quality_policy.h"
 #include "dynamic_resolution_policy.h"
 #include "dlss5_settings.h"
@@ -1015,36 +1016,31 @@ std::string NativeControlJson(uint32_t multiplier, BOOL followGame, BOOL dynamic
     return std::string(content, static_cast<size_t>(length));
 }
 
-// Carries a raw JSON value of name from the saved control into content when the
-// new content lacks it. Writers that rebuild the whole object (DLSS mode,
-// preset) then keep the saved XeSS model and UI owner.
-void CarryControlField(std::string& content, const std::string& saved, const char* name)
+bool ValidNativeControl(const std::string& content)
 {
-    size_t offset = 0, existing = 0;
-    if (FindJsonValue(content, name, offset) || !FindJsonValue(saved, name, existing)) return;
-    size_t end = existing;
-    while (end < saved.size() && saved[end] != ',' && saved[end] != '}'
-        && saved[end] != '\r' && saved[end] != '\n') ++end;
-    const size_t close = content.find_last_not_of(" \t\r\n");
-    if (end == existing || close == std::string::npos || content[close] != '}') return;
-    content.insert(close, std::string(",\"") + name + "\":" + saved.substr(existing, end-existing));
+    MfgUnlockReShadeSnapshot saved{};
+    return ParseNativeControlSnapshot(content, &saved) != FALSE;
 }
 
-BOOL WriteNativeControl(const std::string& input)
+control_update::Save ReadNativeForUpdate(std::string& content)
 {
-    std::string content = input;
-    std::string saved;
-    if (ReadTextFile(gNativeConfigPath, saved))
+    const auto save = control_update::ReadForUpdate(gNativeConfigPath, content, &ReadTextFile, &ValidNativeControl);
+    if (save == control_update::Save::Create)
     {
-        for (const char* name : {"xessModel", "optiScalerUi", "dlssSrPreset", "dlssRrPreset", "xessVulkan", "xessVulkanFrames",
-                 "xemfgStandalone", "xemfgBlockHudless", "xemfgFrames", "xemfgDynamic", "xemfgTargetFps", "xemfgRounding", "xemfgAllow1x",
-                 "xemfgTargetAsCap", "xemfgFlipQueue", "xemfgStreamline", "latencyPacing", "dlssgDefaults",
-                 "dynamicMaxMultiplier", "dlssQuality", "dlssQualityPercent", "dlssDynamicLow", "dlssDynamicHigh"})
-            CarryControlField(content, saved, name);
-        for (const auto& field : dlss5::settings_json::kFields)
-            CarryControlField(content, saved, field.key);
+        MfgUnlockReShadeSnapshot current{};
+        if (!NativeFileGetSnapshot(&current)) return control_update::Save::Refuse;
+        content = NativeControlJson(current.desiredMultiplier, current.followGameMode,
+            current.dynamicMode, current.dynamicTargetFrameRate, current.generatedOnlyDebug,
+            current.intervalLoggingEnabled, current.dlssgPresetRequested,
+            current.vsyncMode, current.reflexFrameLimitFps, current.vsyncChosen);
     }
-    if (content.empty() || content.size() > 4096) return FALSE;
+    return save;
+}
+
+BOOL WriteNativeControl(const std::string& content, control_update::Save save)
+{
+    if (save == control_update::Save::Refuse || content.empty() || content.size() > control_update::kMaximumBytes)
+        return FALSE;
     std::error_code error;
     std::filesystem::create_directories(
         std::filesystem::path(gNativeConfigPath).parent_path(), error);
@@ -1062,8 +1058,8 @@ BOOL WriteNativeControl(const std::string& input)
         && FlushFileBuffers(file);
     CloseHandle(file);
     // GitHub issue 197: retried while a game's DirectStorage scan holds the file for a moment.
-    if (!flushed || !file_replace::MoveRetrying(temporary.c_str(), gNativeConfigPath.c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (save == control_update::Save::Replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (!flushed || !file_replace::MoveRetrying(temporary.c_str(), gNativeConfigPath.c_str(), flags))
     {
         DeleteFileW(temporary.c_str());
         return FALSE;
@@ -1095,16 +1091,11 @@ BOOL WINAPI NativeFileApplyControl(uint32_t multiplier, BOOL dynamicMode,
     multiplier = followGame
         ? 2u : std::clamp(multiplier, 1u, safeMaximumMultiplier);   // 1: Off (fgoff.1)
     dynamicTargetFrameRate = std::min(dynamicTargetFrameRate, 1000u);
-    BOOL intervalLogging = UiAmpere() ? FALSE : TRUE;
-    if (UiAmpere())
-    {
-        std::string existingControl;
-        if (ReadTextFile(gNativeConfigPath, existingControl))
-            ParseJsonBool(existingControl, "intervalLogging", intervalLogging);
-    }
-    return WriteNativeControl(NativeControlJson(multiplier, followGame, dynamicMode,
-        dynamicTargetFrameRate, generatedOnlyDebug, intervalLogging,
-        current.dlssgPresetRequested, current.vsyncMode, current.reflexFrameLimitFps, current.vsyncChosen));
+    std::string content = NativeControlJson(multiplier, followGame, dynamicMode,
+        dynamicTargetFrameRate, generatedOnlyDebug, UiAmpere() ? FALSE : TRUE,
+        current.dlssgPresetRequested, current.vsyncMode, current.reflexFrameLimitFps, current.vsyncChosen);
+    const auto save = control_update::PrepareMode(gNativeConfigPath, content, &ReadTextFile, &ValidNativeControl);
+    return WriteNativeControl(content, save);
 }
 
 bool SetUnsignedControlField(std::string& content, const char* name, uint32_t value)
@@ -1127,31 +1118,13 @@ bool SetUnsignedControlField(std::string& content, const char* name, uint32_t va
     return true;
 }
 
-// key: "dlssgPreset" (0..3, checked here), "dlssSrPreset" or "dlssRrPreset"
-// (the caller validates those values).
+// The caller validates selections other than the DLSS-G preset.
 BOOL NativeFilePersistPreset(const char* key, uint32_t preset)
 {
     if (std::strcmp(key, "dlssgPreset") == 0 && preset > 3) return FALSE;
     std::string content;
-    if (ReadTextFile(gNativeConfigPath, content))
-    {
-        MfgUnlockReShadeSnapshot saved{};
-        if (!ParseNativeControlSnapshot(content, &saved)) return FALSE;
-    }
-    else
-    {
-        // Never overwrite an unreadable existing file as though it were absent.
-        const DWORD attributes = GetFileAttributesW(gNativeConfigPath.c_str());
-        const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-        if (attributes != INVALID_FILE_ATTRIBUTES
-            || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)) return FALSE;
-        MfgUnlockReShadeSnapshot current{};
-        if (!NativeFileGetSnapshot(&current)) return FALSE;
-        content = NativeControlJson(current.desiredMultiplier, current.followGameMode,
-            current.dynamicMode, current.dynamicTargetFrameRate, current.generatedOnlyDebug,
-            current.intervalLoggingEnabled, current.dlssgPresetRequested,
-            current.vsyncMode, current.reflexFrameLimitFps, current.vsyncChosen);
-    }
+    const auto save = ReadNativeForUpdate(content);
+    if (save == control_update::Save::Refuse) return FALSE;
     // Preset changes do not need Dynamic capability or an active FG or DLSS
     // feature. The backend's immutable preset state decides whether the saved
     // request belongs to this process or the next restart.
@@ -1159,24 +1132,16 @@ BOOL NativeFilePersistPreset(const char* key, uint32_t preset)
         || !SetUnsignedControlField(content, "version", 13)) return FALSE;
     // latency.1: a DLSS-G preset saved here is a choice, B included (TryParseControl's dlssgDefaults).
     if (std::strcmp(key, "dlssgPreset") == 0 && !SetUnsignedControlField(content, "dlssgDefaults", 1)) return FALSE;
-    return WriteNativeControl(content);
+    return WriteNativeControl(content, save);
 }
 
 BOOL NativeFilePersistDlss5(const dlss5::Settings& settings)
 {
     std::string content;
-    if(ReadTextFile(gNativeConfigPath,content)) {
-        MfgUnlockReShadeSnapshot saved{};if(!ParseNativeControlSnapshot(content,&saved))return FALSE;
-    }else{
-        const auto attributes=GetFileAttributesW(gNativeConfigPath.c_str());const auto error=GetLastError();
-        if(attributes!=INVALID_FILE_ATTRIBUTES || (error!=ERROR_FILE_NOT_FOUND && error!=ERROR_PATH_NOT_FOUND))return FALSE;
-        MfgUnlockReShadeSnapshot current{};if(!NativeFileGetSnapshot(&current))return FALSE;
-        content=NativeControlJson(current.desiredMultiplier,current.followGameMode,current.dynamicMode,
-            current.dynamicTargetFrameRate,current.generatedOnlyDebug,current.intervalLoggingEnabled,
-            current.dlssgPresetRequested,current.vsyncMode,current.reflexFrameLimitFps,current.vsyncChosen);
-    }
+    const auto save = ReadNativeForUpdate(content);
+    if (save == control_update::Save::Refuse) return FALSE;
     if(!dlss5::settings_json::Write(content,settings))return FALSE;
-    return WriteNativeControl(content);
+    return WriteNativeControl(content, save);
 }
 
 // vsyncChosen: the V-Sync combo itself was used, so the mode is the player's choice from now on (vsyncdefault.1);
@@ -1185,29 +1150,13 @@ BOOL NativeFilePersistPresentation(uint32_t vsyncMode, uint32_t reflexFrameLimit
 {
     if (vsyncMode > 2 || reflexFrameLimitFps > 1000) return FALSE;
     std::string content;
-    if (ReadTextFile(gNativeConfigPath, content))
-    {
-        MfgUnlockReShadeSnapshot saved{};
-        if (!ParseNativeControlSnapshot(content, &saved)
-            || !SetUnsignedControlField(content, "vsyncMode", vsyncMode)
-            || (vsyncChosen && !SetUnsignedControlField(content, "vsyncChosen", 1))
-            || !SetUnsignedControlField(content, "reflexFrameLimitFps", reflexFrameLimitFps)
-            || !SetUnsignedControlField(content, "version", 13)) return FALSE;
-    }
-    else
-    {
-        const DWORD attributes = GetFileAttributesW(gNativeConfigPath.c_str());
-        const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-        if (attributes != INVALID_FILE_ATTRIBUTES
-            || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)) return FALSE;
-        MfgUnlockReShadeSnapshot current{};
-        if (!NativeFileGetSnapshot(&current)) return FALSE;
-        content = NativeControlJson(current.desiredMultiplier, current.followGameMode,
-            current.dynamicMode, current.dynamicTargetFrameRate, current.generatedOnlyDebug,
-            current.intervalLoggingEnabled, current.dlssgPresetRequested,
-            vsyncMode, reflexFrameLimitFps, vsyncChosen || current.vsyncChosen ? TRUE : FALSE);
-    }
-    return WriteNativeControl(content);
+    const auto save = ReadNativeForUpdate(content);
+    if (save == control_update::Save::Refuse) return FALSE;
+    if (!SetUnsignedControlField(content, "vsyncMode", vsyncMode)
+        || (vsyncChosen && !SetUnsignedControlField(content, "vsyncChosen", 1))
+        || !SetUnsignedControlField(content, "reflexFrameLimitFps", reflexFrameLimitFps)
+        || !SetUnsignedControlField(content, "version", 13)) return FALSE;
+    return WriteNativeControl(content, save);
 }
 
 // The standalone switch and frame count remain live. An explicit change of
@@ -1216,24 +1165,8 @@ BOOL NativeFilePersistXemfg(bool on, uint32_t frames, const xess_ui::State& x)
 {
     frames = std::clamp<uint32_t>(frames, 1, 6);   // 1: Off (fgoff.1)
     std::string content;
-    if (ReadTextFile(gNativeConfigPath, content))
-    {
-        MfgUnlockReShadeSnapshot saved{};
-        if (!ParseNativeControlSnapshot(content, &saved)) return FALSE;
-    }
-    else
-    {
-        const DWORD attributes = GetFileAttributesW(gNativeConfigPath.c_str());
-        const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-        if (attributes != INVALID_FILE_ATTRIBUTES
-            || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)) return FALSE;
-        MfgUnlockReShadeSnapshot current{};
-        if (!NativeFileGetSnapshot(&current)) return FALSE;
-        content = NativeControlJson(current.desiredMultiplier, current.followGameMode,
-            current.dynamicMode, current.dynamicTargetFrameRate, current.generatedOnlyDebug,
-            current.intervalLoggingEnabled, current.dlssgPresetRequested,
-            current.vsyncMode, current.reflexFrameLimitFps, current.vsyncChosen);
-    }
+    const auto save = ReadNativeForUpdate(content);
+    if (save == control_update::Save::Refuse) return FALSE;
     size_t at = 0;
     const char* block = x.xemfgBlockHudless ? "true" : "false";
     if (FindJsonValue(content, "xemfgBlockHudless", at)) {
@@ -1255,7 +1188,7 @@ BOOL NativeFilePersistXemfg(bool on, uint32_t frames, const xess_ui::State& x)
         || !SetUnsignedControlField(content, "xemfgAllow1x", x.xemfgAllow1x ? 1u : 0u)
         || !SetUnsignedControlField(content, "xemfgTargetAsCap", x.xemfgTargetAsCap ? 1u : 0u)
         || !SetUnsignedControlField(content, "version", 13)) return FALSE;
-    return WriteNativeControl(content);
+    return WriteNativeControl(content, save);
 }
 
 // latency.1: low-latency pacing (0 auto, 1 on, 2 off). The backend applies it live (patcher.cpp ConfigureXemfg).
@@ -1263,27 +1196,11 @@ BOOL NativeFilePersistLatencyPacing(uint32_t mode)
 {
     if (mode > 2) return FALSE;
     std::string content;
-    if (ReadTextFile(gNativeConfigPath, content))
-    {
-        MfgUnlockReShadeSnapshot saved{};
-        if (!ParseNativeControlSnapshot(content, &saved)) return FALSE;
-    }
-    else
-    {
-        const DWORD attributes = GetFileAttributesW(gNativeConfigPath.c_str());
-        const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-        if (attributes != INVALID_FILE_ATTRIBUTES
-            || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)) return FALSE;
-        MfgUnlockReShadeSnapshot current{};
-        if (!NativeFileGetSnapshot(&current)) return FALSE;
-        content = NativeControlJson(current.desiredMultiplier, current.followGameMode,
-            current.dynamicMode, current.dynamicTargetFrameRate, current.generatedOnlyDebug,
-            current.intervalLoggingEnabled, current.dlssgPresetRequested,
-            current.vsyncMode, current.reflexFrameLimitFps, current.vsyncChosen);
-    }
+    const auto save = ReadNativeForUpdate(content);
+    if (save == control_update::Save::Refuse) return FALSE;
     if (!SetUnsignedControlField(content, "latencyPacing", mode)
         || !SetUnsignedControlField(content, "version", 13)) return FALSE;
-    return WriteNativeControl(content);
+    return WriteNativeControl(content, save);
 }
 
 // dmfgmax.1: NVIDIA Dynamic MFG's limit (0 or 2..6). The backend answers Streamline's read of it at the DLSS-G
@@ -1292,27 +1209,11 @@ BOOL NativeFilePersistDynamicMax(uint32_t multiplier)
 {
     if (multiplier != dynamic_max_policy::Normalize(multiplier)) return FALSE;
     std::string content;
-    if (ReadTextFile(gNativeConfigPath, content))
-    {
-        MfgUnlockReShadeSnapshot saved{};
-        if (!ParseNativeControlSnapshot(content, &saved)) return FALSE;
-    }
-    else
-    {
-        const DWORD attributes = GetFileAttributesW(gNativeConfigPath.c_str());
-        const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-        if (attributes != INVALID_FILE_ATTRIBUTES
-            || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)) return FALSE;
-        MfgUnlockReShadeSnapshot current{};
-        if (!NativeFileGetSnapshot(&current)) return FALSE;
-        content = NativeControlJson(current.desiredMultiplier, current.followGameMode,
-            current.dynamicMode, current.dynamicTargetFrameRate, current.generatedOnlyDebug,
-            current.intervalLoggingEnabled, current.dlssgPresetRequested,
-            current.vsyncMode, current.reflexFrameLimitFps, current.vsyncChosen);
-    }
+    const auto save = ReadNativeForUpdate(content);
+    if (save == control_update::Save::Refuse) return FALSE;
     if (!SetUnsignedControlField(content, "dynamicMaxMultiplier", multiplier)
         || !SetUnsignedControlField(content, "version", 13)) return FALSE;
-    return WriteNativeControl(content);
+    return WriteNativeControl(content, save);
 }
 
 void WINAPI NativeFileSetFrontendAttached(BOOL)

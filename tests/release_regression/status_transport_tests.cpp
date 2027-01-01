@@ -1,4 +1,5 @@
 #include "status_transport.h"
+#include "control_update.h"
 #include "ui_status_json.h"
 #include <cstdio>
 #include <filesystem>
@@ -12,7 +13,41 @@ static bool Read(const std::wstring& path,std::string& text){
     if(!size||size>1024*1024){CloseHandle(f);return false;}
     text.resize(size);const bool okay=ReadFile(f,text.data(),size,&read,nullptr)&&read==size;CloseHandle(f);return okay;
 }
+static void ControlModeSave(){
+    using control_update::Save;
+    const auto path=(std::filesystem::current_path()/L"transport.control.json").wstring();
+    const auto valid=[](const std::string& text){
+        return ui_status_json::CompleteObject(text)&&text.find("\"multiplier\"")!=std::string::npos;
+    };
+    const std::string fresh=R"({"multiplier":4,"mode":"fixed","followGame":false,"dynamicTargetFrameRate":0,"generatedOnlyDebug":false,"dlssgPreset":1,"dlssgDefaults":1,"version":13})";
+    std::string content=fresh;
+    Check(control_update::PrepareMode(path,content,&Read,valid)==Save::Create&&content==fresh,"first mode save keeps initial defaults");
+    const auto denied=[](const std::wstring&,std::string&){SetLastError(ERROR_ACCESS_DENIED);return false;};
+    Check(control_update::PrepareMode(path,content,denied,valid)==Save::Refuse,"a read error cannot authorize a first save");
+    HANDLE lock=CreateFileW(path.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+    Check(lock!=INVALID_HANDLE_VALUE,"create a control file with no read sharing");
+    if(lock!=INVALID_HANDLE_VALUE){
+        Check(control_update::PrepareMode(path,content,&Read,valid)==Save::Refuse,"a locked control file is not a first save");
+        CloseHandle(lock);
+    }
+    const auto prepare=[&](const std::string& saved){
+        content=fresh;
+        return control_update::PrepareMode(path,content,[&](const std::wstring&,std::string& out){out=saved;return true;},valid);
+    };
+    Check(prepare("")==Save::Refuse&&prepare("{}")==Save::Refuse&&prepare("{\"multiplier\":2")==Save::Refuse,
+        "empty, incomplete and invalid controls survive a mode change");
+    Check(prepare(fresh+std::string(4096,' '))==Save::Refuse,"do not truncate an oversized control");
+    const std::string saved=R"({"multiplier":2,"followGame":true,"mode":"follow","version":11,"dlssgPreset":3,"dlssSrPreset":10,"vsyncChosen":1,"xemfgFrames":5,"future":"x,y\"z"})";
+    Check(prepare(saved)==Save::Replace&&content==R"({"multiplier":4,"mode":"fixed","followGame":false,"dynamicTargetFrameRate":0,"generatedOnlyDebug":false,"version":13,"dlssgPreset":3,"dlssSrPreset":10,"vsyncChosen":1,"xemfgFrames":5,"future":"x,y\"z"})" "\n",
+        "mode save takes only the edited fields and preserves saved presets and unknown values");
+    Check(prepare(R"({"multiplier":2,"dlssgPreset":2})")==Save::Replace&&content.find("dlssgDefaults")==std::string::npos,
+        "changing mode does not turn a legacy default B into a preset choice");
+    Check(prepare(R"({"multiplier":2,"dynamicExperimental56":true,"selectiveOtaDlssgWrapper":true,"optiScalerUi":"shared"})")==Save::Replace
+        &&content.find("dynamicExperimental56")==std::string::npos&&content.find("selectiveOtaDlssgWrapper")==std::string::npos
+        &&content.find(R"("optiScalerUi":"shared")")!=std::string::npos,"retire obsolete mode switches but retain the menu owner");
+}
 int main(){
+    ControlModeSave();
     using namespace status_transport;
     const auto primary=(std::filesystem::current_path()/L"transport.status.json").wstring();
     const auto fallback=MemoryName(primary);

@@ -24,7 +24,10 @@ constexpr size_t kMaximumKeys = 2048;
 // Status protocols contain one flat object of strings, numeric measurements,
 // counters, booleans and nulls. Validate the entire document before the field
 // reader can publish it; a complete prefix is not a complete snapshot.
-inline bool CompleteObject(std::string_view text)
+// Callers may collect the raw scalar values, committing them only after the
+// entire object (including the duplicate-key check) has been accepted.
+template<class Visit>
+inline bool VisitObject(std::string_view text, Visit visit)
 {
     size_t offset = 0;
     auto space = [&] { while (offset < text.size() && Space(text[offset])) ++offset; };
@@ -72,6 +75,7 @@ inline bool CompleteObject(std::string_view text)
             if (offset == text.size() || text[offset++] != ':') return false;
             space();
             if (offset == text.size()) return false;
+            const size_t value = offset;
             if (text[offset] == '"')
             {
                 std::string_view ignored;
@@ -103,6 +107,7 @@ inline bool CompleteObject(std::string_view text)
                     if (offset == exponent) return false;
                 }
             }
+            visit(key, text.substr(value, offset - value));
             space();
             if (offset == text.size()) return false;
             if (text[offset] == '}') break;
@@ -115,5 +120,10 @@ inline bool CompleteObject(std::string_view text)
     if (offset != text.size()) return false;
     std::sort(keys.begin(), keys.end());
     return std::adjacent_find(keys.begin(), keys.end()) == keys.end();
+}
+
+inline bool CompleteObject(std::string_view text)
+{
+    return VisitObject(text, [](std::string_view, std::string_view) {});
 }
 }
