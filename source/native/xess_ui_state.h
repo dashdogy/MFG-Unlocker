@@ -116,6 +116,17 @@ inline bool XemfgInDlssgPlace(const State& state) noexcept
     return XemfgBehindStreamline(state) && state.xemfgState == "active";
 }
 
+// The host reports the saved manual limit even when Dynamic supplies a lower XeLL cap.
+// Return zero while the reported values disagree or the limit is not active yet.
+inline uint32_t XemfgOutputLimit(const State& state, uint32_t requested) noexcept
+{
+    if (!state.xemfgFpsLimited || state.xemfgFpsLimit != requested) return 0;
+    if (!state.xemfgDynamicCap) return requested;
+    if (!state.xemfgDynamicActive) return 0;
+    const uint32_t target = static_cast<uint32_t>((state.xemfgDynamicTargetMilli + 500ull) / 1000);
+    return target <= requested ? target : 0;
+}
+
 // Use the frontend's existing scalar readers. Absent fields stay false or zero,
 // so an older native snapshot cannot imply an applied count.
 template<class BoolReader, class IntegerReader, class StringReader>

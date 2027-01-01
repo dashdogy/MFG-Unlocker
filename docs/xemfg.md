@@ -51,6 +51,11 @@ multiplier and Dynamic target after the game resumes. The checkbox saves
 (`0`) at the next launch. This choice cannot move an existing swap chain.
 It has no effect on OptiScaler or Vulkan.
 
+When XeMFG controls presentation, **Use target as cap** can set a lower
+limit than the manual FPS limit. For example, with a 120 FPS limit and a
+90 FPS Dynamic target, **Status** shows the 120 FPS request alongside the
+90 FPS cap. Turning off the cap keeps the manual limit.
+
 **Block Hudless** in the XeMFG standalone panel makes DirectX 12 XeMFG
 ignore the game's HUD-less image on both the Streamline and swap chain
 routes. Try it if menus or the cursor still move at the base frame rate.

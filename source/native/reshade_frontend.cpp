@@ -3689,8 +3689,9 @@ void PresentationStatusRows(const MfgUnlockReShadeSnapshot& snapshot, bool statu
     if (xemfg && gXessUi.xemfgGenerating && !xess_ui::XemfgBehindStreamline(gXessUi) && gReflexFrameLimitFps > 0)
     {
         char value[48]{};
-        const auto& x = gXessUi;
-        if (!statusStale && !changed && x.xemfgFpsLimited && x.xemfgFpsLimit == static_cast<uint32_t>(gReflexFrameLimitFps))
+        const auto requested = static_cast<uint32_t>(gReflexFrameLimitFps);
+        const uint32_t limit = statusStale || changed ? 0 : xess_ui::XemfgOutputLimit(gXessUi, requested);
+        if (limit == requested)
         {
             snprintf(value, sizeof(value), "%d FPS", gReflexFrameLimitFps);
             StatusDetail(T("Reflex limit"), Tone::Good, value, T("applied by XeLL to XeMFG's output"));
@@ -3698,7 +3699,13 @@ void PresentationStatusRows(const MfgUnlockReShadeSnapshot& snapshot, bool statu
         else
         {
             snprintf(value, sizeof(value), T("%d FPS requested"), gReflexFrameLimitFps);
-            StatusDetail(T("Reflex limit"), Tone::Pending, value, T("applies with XeMFG's next frame"));
+            if (limit)
+            {
+                snprintf(detail, sizeof(detail), "%s (%u FPS)", T("Dynamic target"), limit);
+                StatusDetail(T("Reflex limit"), Tone::Normal, value, detail);
+            }
+            else
+                StatusDetail(T("Reflex limit"), Tone::Pending, value, T("applies with XeMFG's next frame"));
         }
         return;
     }
