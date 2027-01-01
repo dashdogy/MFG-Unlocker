@@ -1,6 +1,7 @@
 #pragma once
 #include "xess/host_activity.h"
 #include <Windows.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -61,6 +62,27 @@ struct State
     unsigned long long latencyPacingBackoffs = 0, latencyPacingIneffective = 0;
     double latencyPacingHeldMs = 0, latencyPacingSlackMs = 0, latencyPacingSleptMs = 0;
     long long latencyPacingAgeMs = -1;
+};
+
+// The saved target still has its old value on the frame DragInt reports the edit finished.
+// Keep the draft through that frame and remember the custom value while automatic is selected.
+struct TargetFpsEdit
+{
+    int fps = 120;
+    bool held = false;
+
+    void Begin(uint32_t saved) noexcept
+    {
+        if (!held && saved) fps = static_cast<int>(saved);
+        held = false;
+    }
+
+    uint32_t End(bool automatic, bool active) noexcept
+    {
+        held = !automatic && active;
+        fps = std::clamp(fps, 1, 1000);
+        return automatic ? 0u : static_cast<uint32_t>(fps);
+    }
 };
 
 // latency.1: the backend's latencyPacingDetail string (patcher.cpp LatencyPacingStatus).
