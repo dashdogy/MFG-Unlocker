@@ -179,7 +179,7 @@ def main():
               ('standalone', 'proxy', 'plugin', 'late', 'optin', 'hidden', 'shared', 'forza', 'forza-shared',
                'impostor', 'fakenvapi', 'streamline', 'second-streamline', 'streamline-device', 'streamline-warp',
                'menutab', 'menutab-plugin', 'menutab-shared', 'menutab-default',
-               'menutab-fork2')]
+               'menutab-fork2', 'menutab-refused')]
     cases += [(f'gpuname-{mode}', 'GpuNameStartupTests', mode, 'winmm.dll') for mode in ('off', 'on', 'invalid')]
     if args.session_diagnostics:
         cases.append(('session-diagnostics', 'SessionDiagnosticsTests', 'diagnostics', 'winmm.dll'))

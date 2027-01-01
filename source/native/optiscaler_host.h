@@ -28,8 +28,8 @@
 // DLSS presets and DLSS 5 and shows only while DLSS SR, DLAA, RR or DLSS 5 runs;
 // "optiscaler" = hidden (no factory, swapchain or input wrapping and no
 // executable import writes); "rtxmfg" = RTXMFG's own UI and controls; absent =
-// DefaultUiMode() (hidden with RTXMFG's tab once OptiScaler handed its plugin
-// API; until then, and without it, shared; hidden for a ForzaTech executable).
+// DefaultUiMode() (hidden with RTXMFG's tab, shared without it,
+// hidden for a ForzaTech executable).
 namespace optiscaler_host
 {
 enum class UiMode : uint32_t
@@ -80,13 +80,13 @@ void SetUiMode(UiMode mode) noexcept;
 // The mode without "optiScalerUi". Shared, except Hidden for a ForzaTech executable: Forza Motorsport ended after the
 // swapchain while the shared menu wrapped its DXGI factory, swapchain and input at startup (Forza Horizon 6 takes the
 // same path); "shared" still opts in there.
-// tabdefault.1: Hidden everywhere once OptiScaler handed RTXMFG its plugin API (NoteMenuTabOffered), which its loader
-// does before the game's first factory; every factory, swapchain and input decision after that reads the mode again.
+// tabdefault.1: Hidden while the plugin tab is being registered and after a successful registration.
+// If the host refuses the tab, use the same default as a host without tab support.
 // A sibling proxy is never offered the API and stays shared.
 // The executable rule is decided once; loader-lock safe (the version resource and process parameters are read in place).
 UiMode DefaultUiMode() noexcept;
-// optiscaler_menu_tab::AcceptApi: OptiScaler handed RTXMFG its plugin API. Never undone (OptiScaler has no unregister).
-void NoteMenuTabOffered() noexcept;
+// A refused tab does not invalidate the provider API or override an explicit menu choice.
+void SetMenuTabAvailable(bool available) noexcept;
 // The executable's version resource ProductName or FileDescription names Forza Motorsport or Forza Horizon, or its
 // file name starts with "forza" (forza_steamworks_release_final.exe, forzahorizon6.exe).
 bool ForzaTechExecutable() noexcept;

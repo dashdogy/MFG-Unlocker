@@ -40,6 +40,7 @@
 //               layout): OptiScaler never calls OptiPluginInit, so hidden behaves as without the API. menutab-default
 //               (plugin layout, no key): the API makes hidden the default. menutab-fork2 runs as menutab-plugin with
 //               our fork's earlier version 2 table instead of upstream's merged one, which RTXMFG adapts.
+//               menutab-refused accepts the API but the host declines the tab. The default stays shared.
 //               Every case: OptiPluginInit is exported; impostor: it refuses an API table from outside OptiScaler.
 // The Streamline modes check that RTXMFG routes and detours only the game's
 // interposer (and only slSetD3DDevice of OptiScaler's private one) and that
@@ -668,12 +669,12 @@ int wmain(int argc, wchar_t** argv)
         || mode == L"xefg-output" || mode == L"xefg-output-optin" || mode == L"xefg-output-hidden"
         || mode == L"xefg-output-factory" || mode == L"forza" || mode == L"forza-shared"
         || mode == L"menutab" || mode == L"menutab-plugin" || mode == L"menutab-shared" || mode == L"menutab-default"
-        || mode == L"menutab-fork2";
+        || mode == L"menutab-fork2" || mode == L"menutab-refused";
     const bool forza = mode == L"forza" || mode == L"forza-shared";
     const bool privateStartup = mode == L"streamline-device" || mode == L"streamline-warp";
     const bool menuTab = mode.starts_with(L"menutab");
     const bool pluginRoute = mode == L"plugin" || mode == L"menutab-plugin" || mode == L"menutab-shared"
-        || mode == L"menutab-default" || mode == L"menutab-fork2";
+        || mode == L"menutab-default" || mode == L"menutab-fork2" || mode == L"menutab-refused";
     // pluginabi.1: the stand-in offers our fork's version 2 table instead of upstream's.
     const bool fork2Api = mode == L"menutab-fork2";
     if (!known || std::filesystem::exists(config)) return 2;
@@ -734,6 +735,7 @@ int wmain(int argc, wchar_t** argv)
     {
         SetEnvironmentVariableW(L"RTXMFG_TEST_OPTISCALER_PLUGIN", plugin.c_str());
         if (fork2Api) SetEnvironmentVariableW(L"RTXMFG_TEST_OPTISCALER_API", L"fork2");
+        if (mode == L"menutab-refused") SetEnvironmentVariableW(L"RTXMFG_TEST_OPTISCALER_API", L"refuse");
         optiscaler = LoadLibraryW(host.c_str());
         SetEnvironmentVariableW(L"RTXMFG_TEST_OPTISCALER_PLUGIN", nullptr);
         SetEnvironmentVariableW(L"RTXMFG_TEST_OPTISCALER_API", nullptr);
@@ -917,6 +919,8 @@ int wmain(int argc, wchar_t** argv)
             "runtime log records the accepted plugin API");
         Check((log.find("OptiScaler menu tab registered") != std::string::npos) == tabExpected,
             "runtime log records the menu tab registration");
+        if (mode == L"menutab-refused")
+            Check(log.find("OptiScaler refused the menu tab") != std::string::npos, "host refused the tab");
         const char* layout = fork2Api ? "OptiScaler plugin API layout: MFG Unlocker fork version 2"
             : "OptiScaler plugin API layout: upstream.";
         Check((log.find(layout) != std::string::npos) == apiExpected, fork2Api

@@ -300,6 +300,9 @@ void Widget()
 bool TabRegister(OptiPlugin* plugin, const char* name, const char*, OptiDrawTabFn draw, void* userData)
 {
     if (plugin != &gPluginHandle || !name || !name[0] || !draw) return false;
+    wchar_t layout[16]{};
+    if (GetEnvironmentVariableW(L"RTXMFG_TEST_OPTISCALER_API", layout, 16) == 6
+        && !wcscmp(layout, L"refuse")) return false;
     AcquireSRWLockExclusive(&gTabLock);
     const bool added = !gTabRegistered;
     if (added)

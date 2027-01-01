@@ -136,7 +136,10 @@ void Register() noexcept
     if (api->RegisterTab(plugin, kLabel, nullptr, &Draw, nullptr))
         gRegistered.store(true, std::memory_order_release);
     else
+    {
+        optiscaler_host::SetMenuTabAvailable(false);
         gRefused.store(true, std::memory_order_release);
+    }
 }
 }
 
@@ -151,9 +154,10 @@ bool AcceptApi(const OptiPluginApi* api, OptiPlugin* plugin) noexcept
         gFork2Adapted.store(true, std::memory_order_release);
     }
     gPlugin.store(plugin, std::memory_order_release);
+    // Publish the provisional default before the worker can attempt registration.
+    // A refusal must remain visible even if the worker registers first.
+    optiscaler_host::SetMenuTabAvailable(true);
     gApi.store(api, std::memory_order_release);
-    // tabdefault.1: without "optiScalerUi" the mode is hidden from here on, so the tab registers now.
-    optiscaler_host::NoteMenuTabOffered();
     if (optiscaler_host::UiHidden()) Register();
     return true;
 }
