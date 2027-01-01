@@ -224,6 +224,10 @@ in English. To add a translation, see
 
 ## Settings files
 
+If another program briefly blocks reads of a saved control, MFG Unlocker
+keeps the previous selection and retries once a second. A newer save can
+still take effect immediately.
+
 MFG Unlocker keeps its files in an `MFG-Unlocker` folder beside the game's
 executable, which the first launch creates. Files an earlier version kept
 beside the executable are moved into it then, and an `RTX40MFG-UI.ini` put

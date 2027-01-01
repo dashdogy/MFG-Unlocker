@@ -1,10 +1,70 @@
 #include "status_transport.h"
 #include "ui_status_json.h"
+#include "control_file.h"
+#include <cstring>
 #include <cstdio>
 #include <filesystem>
 #include <thread>
 static bool okay=true;
 static void Check(bool value,const char* name){printf("%s %s\n",value?"PASS":"FAIL",name);fflush(stdout);okay&=value;}
+static void WatchControl(){
+    using control_file::Result;
+    const auto path=(std::filesystem::current_path()/L"transport.watch.json").wstring();
+    HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE|DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,CREATE_NEW,FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+    Check(file!=INVALID_HANDLE_VALUE,"create a temporary control file");
+    if(file==INVALID_HANDLE_VALUE)return;
+    DWORD stamp=28000000;
+    const auto save=[&](const char* text){
+        DWORD count=0;const FILETIME time{0,++stamp};
+        Check(SetFilePointer(file,0,nullptr,FILE_BEGIN)==0&&WriteFile(file,text,DWORD(strlen(text)),&count,nullptr)
+            &&count==strlen(text)&&SetEndOfFile(file)&&SetFileTime(file,nullptr,nullptr,&time),"save a new control revision");
+    };
+    const auto block=[&]{
+        return CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
+    };
+    unsigned parses=0;
+    const auto parse=[&](const char* bytes,size_t size,std::string& output){
+        ++parses;
+        if(!ui_status_json::CompleteObject({bytes,size}))return false;
+        output.assign(bytes,size);
+        return true;
+    };
+    control_file::Watch watch;
+    std::string current;
+    const auto poll=[&](ULONGLONG now){return watch.Poll(path,current,parse,now);};
+    save("{\"multiplier\":4}");
+    HANDLE lock=block();
+    Check(lock!=INVALID_HANDLE_VALUE&&poll(0)==Result::Pending&&current.empty(),"startup lock leaves defaults intact");
+    CloseHandle(lock);
+    Check(poll(100)==Result::Pending&&!parses,"a lock backs off instead of reading on every tick");
+    Check(poll(1000)==Result::Ready&&current=="{\"multiplier\":4}","startup lock recovers without a second save");
+    save("{\"multiplier\":1}");
+    lock=block();
+    Check(lock!=INVALID_HANDLE_VALUE&&poll(1100)==Result::Pending&&current=="{\"multiplier\":4}","hold last good control during a read lock");
+    CloseHandle(lock);
+    Check(poll(2100)==Result::Ready&&current=="{\"multiplier\":1}","apply Off after the lock clears");
+    Check(poll(3100)==Result::Pending&&parses==2,"the recovered control applies only once");
+    save("{");
+    Check(poll(3200)==Result::Invalid&&poll(5000)==Result::Pending&&parses==3&&current=="{\"multiplier\":1}",
+        "ignore an invalid document once, keeping the last valid selection");
+    save("{\"multiplier\":3}");
+    lock=block();
+    Check(lock!=INVALID_HANDLE_VALUE&&poll(5100)==Result::Pending,"start another retry");
+    CloseHandle(lock);
+    save("{\"multiplier\":2}");
+    Check(poll(5200)==Result::Ready&&current=="{\"multiplier\":2}","a newer save bypasses the retry delay");
+    std::string full="{\"multiplier\":1}";
+    full.resize(4096,' ');
+    save((full+"!").c_str());
+    lock=block();
+    Check(lock!=INVALID_HANDLE_VALUE&&poll(5300)==Result::Pending,"wait for an oversized control to unlock");
+    CloseHandle(lock);
+    Check(poll(6300)==Result::Invalid&&current=="{\"multiplier\":2}","do not apply just the valid prefix after a retry");
+    save(full.c_str());
+    Check(poll(6400)==Result::Ready&&current==full,"a complete 4096-byte control still fits");
+    CloseHandle(file);
+}
 static bool Read(const std::wstring& path,std::string& text){
     HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
     if(f==INVALID_HANDLE_VALUE)return false;
@@ -77,5 +137,6 @@ int main(){
     Check(status_transport::Read(primary,text,&::Read,fifth)==Source::Primary&&fifth(text),"reader falls back to the file when the memory copy is behind");
     auto missing=Publish((std::filesystem::current_path()/L"does-not-exist"/L"status.json").wstring(),"{}");
     Check(!missing.published&&!missing.fallback&&missing.primaryError==ERROR_PATH_NOT_FOUND,"unrelated path errors are not silently redirected");
+    WatchControl();
     printf("COMPLETE status transport passed=%u\n",okay?1:0);return okay?0:1;
 }
