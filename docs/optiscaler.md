@@ -133,6 +133,10 @@ hides that separate menu. Older hosts and proxy installs need a running
 DLSS feature to show the shared menu.
 Forza Motorsport and Forza Horizon hide the separate menu by default.
 
+If the log says **OptiScaler refused the menu tab**, the default setting
+keeps MFG Unlocker's shared menu available beside OptiScaler when a DLSS
+feature is running. Explicit menu choices and the Forza defaults still apply.
+
 ## Scene feed
 
 In [games without DLSS](scene-feed.md), MFG Unlocker can hand OptiScaler the

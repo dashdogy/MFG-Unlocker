@@ -16,7 +16,7 @@ std::atomic<uint32_t> gRoute{static_cast<uint32_t>(Route::None)};
 std::atomic<uint32_t> gUiMode{static_cast<uint32_t>(UiMode::Default)};
 constexpr uint32_t kUndecided = ~0u;
 std::atomic<uint32_t> gDefaultUiMode{kUndecided};
-std::atomic<bool> gMenuTabOffered{false};
+std::atomic<bool> gMenuTabAvailable{false};
 std::atomic<bool> gPluginCallerAccepted{false};
 std::atomic<bool> gPluginCallerRejected{false};
 std::atomic<bool> gStarted{false};
@@ -357,13 +357,13 @@ UiMode DefaultUiMode() noexcept
         gDefaultUiMode.store(mode, std::memory_order_release);
     }
     // tabdefault.1: RTXMFG's tab in OptiScaler's menu.
-    if (gMenuTabOffered.load(std::memory_order_acquire)) return UiMode::Hidden;
+    if (gMenuTabAvailable.load(std::memory_order_acquire)) return UiMode::Hidden;
     return static_cast<UiMode>(mode);
 }
 
-void NoteMenuTabOffered() noexcept
+void SetMenuTabAvailable(bool available) noexcept
 {
-    gMenuTabOffered.store(true, std::memory_order_release);
+    gMenuTabAvailable.store(available, std::memory_order_release);
 }
 
 bool Detected() noexcept
