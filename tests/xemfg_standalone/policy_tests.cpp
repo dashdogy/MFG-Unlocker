@@ -599,6 +599,27 @@ uint32_t RunDynamic(DynamicFrames& dynamic, const DynamicSettings& s, double gam
 
 void Dynamic()
 {
+    // Target FPS is saved on release. The menu still reads the old target on every drag frame.
+    xess_ui::TargetFpsEdit edit;
+    edit.Begin(120);
+    edit.fps += 10;
+    edit.End(false, true);
+    edit.Begin(120);
+    edit.fps += 10;
+    edit.End(false, true);
+    edit.Begin(120);
+    CHECK(edit.End(false, false) == 140);
+    edit.Begin(140);
+    CHECK(edit.End(true, false) == 0);
+    edit.Begin(0);
+    CHECK(edit.End(false, false) == 140); // switching back to custom
+    edit.Begin(80);
+    CHECK(edit.End(false, false) == 80);  // idle tracks the saved value
+    edit.fps = 2000;
+    CHECK(edit.End(false, false) == 1000);
+    edit.fps = -1;
+    CHECK(edit.End(false, false) == 1);
+
     // The target: the one set, at most the FPS limit; else the limit; else just under the refresh rate.
     DynamicSettings s;
     s.enabled = true;

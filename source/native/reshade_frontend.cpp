@@ -4209,7 +4209,7 @@ bool XemfgAvailable() noexcept
 }
 
 // The last custom Dynamic target, kept while "Display refresh rate" is ticked.
-int gXemfgCustomTargetFps = 120;
+xess_ui::TargetFpsEdit gXemfgTarget;
 
 // fgoff.1: XeMFG's MFG mode is Off (the saved frame count 1, never with Dynamic).
 bool XemfgOffSaved() noexcept
@@ -4221,6 +4221,7 @@ void XemfgControlRows()
 {
     auto& x = gXessUi;
     auto wanted = x;
+    gXemfgTarget.Begin(x.xemfgTargetFps);
     bool on = x.xemfgStandalone != FALSE;
     // fgoff.1: the frame count, 1 = Off; "Up to" below lists 2x-6x only.
     int frames = static_cast<int>(std::clamp<uint32_t>(x.xemfgSavedFrames ? x.xemfgSavedFrames : 2, 1, 6));
@@ -4261,18 +4262,16 @@ void XemfgControlRows()
             int index = std::clamp(frames, 2, 6) - 2;
             if (ImGui::Combo("##xemfgmost", &index, modes, IM_ARRAYSIZE(modes))) { frames = index + 2; changed = true; }
             bool automatic = x.xemfgTargetFps == 0;
-            if (x.xemfgTargetFps) gXemfgCustomTargetFps = static_cast<int>(x.xemfgTargetFps);
             ControlRow(T("Dynamic target"));
             if (ImGui::Checkbox(l10n::Label("Display refresh rate"), &automatic)) changed = true;
             HelpMarker(T("The FPS limit when one is set, otherwise just under the display's refresh rate."));
             if (!automatic)
             {
                 ControlRow(T("Target FPS"));
-                ImGui::DragInt("##xemfgtarget", &gXemfgCustomTargetFps, 1.0f, 1, 1000, "%d FPS");
+                ImGui::DragInt("##xemfgtarget", &gXemfgTarget.fps, 1.0f, 1, 1000, "%d FPS");
                 if (ImGui::IsItemDeactivatedAfterEdit()) changed = true;
             }
-            gXemfgCustomTargetFps = std::clamp(gXemfgCustomTargetFps, 1, 1000);
-            wanted.xemfgTargetFps = automatic ? 0u : static_cast<uint32_t>(gXemfgCustomTargetFps);
+            wanted.xemfgTargetFps = gXemfgTarget.End(automatic, ImGui::IsItemActive());
             // The controller's rounding values: 0 at most, 1 nearest, 2 at least.
             const char* roundings[] = {T("Closest"), T("At least"), T("At most")};
             static constexpr uint32_t kRounding[] = {1, 2, 0};
