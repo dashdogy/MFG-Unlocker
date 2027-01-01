@@ -23,6 +23,7 @@
 #include "dlss5_presets.h"
 #include "dlss5_import.h"
 #include "dlss5_other_mod.h"
+#include "dlss5_menu_edits.h"
 #include "physical_key.h"
 #include "optiscaler_plugin.h"
 
@@ -109,9 +110,8 @@ uint32_t gDlssSrPreset = 0;
 // DLSS 5 tab: the edited settings; sliders save while dragging at
 // most every 150 ms and once on release.
 dlss5::Settings gDlss5{};
-bool gDlss5SaveFailed=false,gDlss5Dirty=false;
-// nrscale.1: a Resolution Scale or Pass Count edit waiting for its slider's release (Dlss5ReleaseSave).
-bool gDlss5Held=false;
+dlss5::MenuEdits gDlss5Edits{};
+bool gDlss5SaveFailed=false;
 uint64_t gDlss5LastSave=0;
 bool gSrPresetSaveFailed = false;
 // DLSS Ray Reconstruction preset: 0 game/driver, 4..6 D..F.
@@ -2298,17 +2298,17 @@ bool ChoiceCombo(const char* id,uint32_t& value,const char* const* labels,uint32
 // A slider edit saves while dragging at most every 150 ms, and on release.
 bool Dlss5SliderSave(bool edited)
 {
-    if(edited)gDlss5Dirty=true;
-    return gDlss5Dirty && (ImGui::IsItemDeactivatedAfterEdit() || GetTickCount64()-gDlss5LastSave>=150);
+    if(edited)gDlss5Edits.dirty=true;
+    return gDlss5Edits.dirty && (ImGui::IsItemDeactivatedAfterEdit() || GetTickCount64()-gDlss5LastSave>=150);
 }
 
 // nrscale.1: a slider whose value replaces the feature (Resolution Scale, Pass Count) saves once, on release: each save
 // creates the network anew on the game's thread (up to 1.6 s at 4K).
 bool Dlss5ReleaseSave(bool edited)
 {
-    if(edited)gDlss5Held=true;
-    if(!gDlss5Held || !ImGui::IsItemDeactivatedAfterEdit())return false;
-    gDlss5Held=false;
+    if(edited)gDlss5Edits.held=true;
+    if(!gDlss5Edits.held || !ImGui::IsItemDeactivatedAfterEdit())return false;
+    gDlss5Edits.held=false;
     return true;
 }
 
@@ -2379,19 +2379,18 @@ bool FacesControl(const char* id,float& character,float structure,bool& mask,boo
 // Hold to show original: the key's name, Change key (the next key pressed
 // binds it, Esc cancels) and Clear. Keys are read below other mods' input
 // hooks, so binding also works while OptiScaler's menu is open.
-bool gCompareBinding=false;
 bool gCompareHeld[256]{};
 // keyColumn: the width the key's name takes before the buttons (keybinds.1's Keybinds tab lines them up); 0 none.
 // While binding: the next newly pressed allowed key binds, Esc cancels. True when a key was bound.
 bool PollCompareBinding(dlss5::Settings& s)
 {
     bool changed=false;
-    if(gCompareBinding){
-        if(PhysicalKeyDown(VK_ESCAPE))gCompareBinding=false;
-        for(int key=0x05;key<0xFF && gCompareBinding;++key){
+    if(gDlss5Edits.binding){
+        if(PhysicalKeyDown(VK_ESCAPE))gDlss5Edits.binding=false;
+        for(int key=0x05;key<0xFF && gDlss5Edits.binding;++key){
             const bool down=PhysicalKeyDown(key);
             if(down && !gCompareHeld[key] && dlss5::CompareKeyAllowed(static_cast<uint32_t>(key))){
-                s.compareKey=static_cast<uint32_t>(key);gCompareBinding=false;changed=true;
+                s.compareKey=static_cast<uint32_t>(key);gDlss5Edits.binding=false;changed=true;
             }
             gCompareHeld[key]=down;
         }
@@ -2401,17 +2400,17 @@ bool PollCompareBinding(dlss5::Settings& s)
 // Keys already down (the one that activated the button) do not bind.
 void BeginCompareBinding()
 {
-    gCompareBinding=true;
+    gDlss5Edits.binding=true;
     for(int key=0;key<256;++key)gCompareHeld[key]=PhysicalKeyDown(key);
 }
 bool CompareKeyControl(dlss5::Settings& s,float keyColumn=0.0f)
 {
     const bool changed=PollCompareBinding(s);
-    if(gCompareBinding){
+    if(gDlss5Edits.binding){
         ImGui::TextUnformatted(T("Press a key... Esc cancels"));
         if(keyColumn>ImGui::GetItemRectSize().x){ImGui::SameLine(0.0f,0.0f);ImGui::Dummy(ImVec2(keyColumn-ImGui::GetItemRectSize().x,0.0f));}
         ImGui::SameLine();
-        if(ImGui::Button(l10n::Label("Cancel")))gCompareBinding=false;
+        if(ImGui::Button(l10n::Label("Cancel")))gDlss5Edits.binding=false;
         return changed;
     }
     if(s.compareKey)ImGui::TextUnformatted(KeyName(static_cast<int>(s.compareKey)).c_str());
@@ -3085,7 +3084,7 @@ const char* Dlss5RouteRow(const MfgUnlockReShadeSnapshot& snapshot,char* detail,
 // The DLSS 5 tab: the RenoDX DLSS add-on's Neural Rendering settings.
 void DrawDlss5(const MfgUnlockReShadeSnapshot& snapshot,bool stale)
 {
-    if(!stale && !gDlss5Dirty && !ImGui::IsAnyItemActive())gDlss5=snapshot.dlss5;
+    if(!stale && !gDlss5Edits.dirty && !ImGui::IsAnyItemActive())gDlss5=snapshot.dlss5;
     dlss5::Settings& s=gDlss5;
     const dlss5::Settings before=s;
     bool save=false;
@@ -3482,9 +3481,9 @@ void DrawDlss5(const MfgUnlockReShadeSnapshot& snapshot,bool stale)
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     s=dlss5::Sanitized(s);
-    if(save){
+    if(save && !stale && !passedThrough){
         gDlss5SaveFailed=!NativeFilePersistDlss5(s);
-        gDlss5LastSave=GetTickCount64();gDlss5Dirty=false;
+        gDlss5LastSave=GetTickCount64();gDlss5Edits.dirty=false;
         if(gDlss5SaveFailed)s=before;
     }
 }
@@ -6258,12 +6257,12 @@ bool OptiScalerTabCompareKey(const OptiPluginApi& ui, dlss5::Settings& s)
 {
     bool changed = PollCompareBinding(s);
     char line[192]{};
-    if (gCompareBinding)
+    if (gDlss5Edits.binding)
     {
         snprintf(line, sizeof(line), "%s: %s", T("Hold to show original"), T("Press a key... Esc cancels"));
         ui.Text(line);
         ui.SameLine();
-        if (ui.Button(OptiScalerTabLabel(T("Cancel"), "dlss5comparecancel"))) gCompareBinding = false;
+        if (ui.Button(OptiScalerTabLabel(T("Cancel"), "dlss5comparecancel"))) gDlss5Edits.binding = false;
         return changed;
     }
     const std::string key = s.compareKey ? KeyName(static_cast<int>(s.compareKey)) : std::string(T("Not set"));
@@ -6390,9 +6389,9 @@ void OptiScalerTabDlss5(const OptiPluginApi& ui, const MfgUnlockReShadeSnapshot&
 {
     // The shared menu keeps its edits while a slider is held (ImGui::IsAnyItemActive). OptiScaler's API has no
     // such query, so the saved settings come back only half a second after the last edit or save.
-    static ULONGLONG lastEdit = 0;
+    auto& lastEdit = gDlss5Edits.lastEdit;
     const ULONGLONG now = GetTickCount64();
-    if (!stale && !gDlss5Dirty && !gDlss5Held && now - lastEdit >= 500) gDlss5 = snapshot.dlss5;
+    if (!stale && !gDlss5Edits.dirty && !gDlss5Edits.held && now - lastEdit >= 500) gDlss5 = snapshot.dlss5;
     dlss5::Settings& s = gDlss5;
     const dlss5::Settings before = s;
     // letGo: a slider that replaces the feature was released (nrscale.1, Dlss5ReleaseSave).
@@ -6444,7 +6443,7 @@ void OptiScalerTabDlss5(const OptiPluginApi& ui, const MfgUnlockReShadeSnapshot&
         if (ui.SliderInt(OptiScalerTabLabel(text, id), &shown, static_cast<int32_t>(minimum), static_cast<int32_t>(maximum), "%d"))
         {
             value = static_cast<uint32_t>(std::clamp(shown, static_cast<int32_t>(minimum), static_cast<int32_t>(maximum)));
-            if (replaces) { gDlss5Held = true; lastEdit = now; }
+            if (replaces) { gDlss5Edits.held = true; lastEdit = now; }
             else edited = true;
         }
         (replaces ? letGo : released) |= OptiScalerTabReleased(ui);
@@ -6485,7 +6484,7 @@ void OptiScalerTabDlss5(const OptiPluginApi& ui, const MfgUnlockReShadeSnapshot&
     ui.Disabled(locked);
     if (ui.SliderFloat(T("Resolution Scale"), &s.scale, 0.0f, dlss5::kMaxScale, s.scaleAuto ? T("up to %.0f%%") : "%.0f%%"))
     {
-        gDlss5Held = true;
+        gDlss5Edits.held = true;
         lastEdit = now;
     }
     letGo |= OptiScalerTabReleased(ui);
@@ -6704,23 +6703,23 @@ void OptiScalerTabDlss5(const OptiPluginApi& ui, const MfgUnlockReShadeSnapshot&
     // Sliders save while dragging at most every 150 ms and once on release, as Dlss5SliderSave.
     if (edited)
     {
-        gDlss5Dirty = true;
+        gDlss5Edits.dirty = true;
         lastEdit = now;
     }
-    if (gDlss5Dirty && (released || now - gDlss5LastSave >= 150)) save = true;
+    if (gDlss5Edits.dirty && (released || now - gDlss5LastSave >= 150)) save = true;
     // nrscale.1: Resolution Scale and Pass Count save once, on release; without ItemDeactivatedAfterEdit once they stood
     // still for half a second, and with it after 5 s (a release the tab never saw: OptiScaler's menu closed mid-drag).
     const ULONGLONG still = OPTI_API_HAS(&ui, ItemDeactivatedAfterEdit) ? 5000 : 500;
-    if (gDlss5Held && (letGo || now - lastEdit >= still))
+    if (gDlss5Edits.held && (letGo || now - lastEdit >= still))
     {
-        gDlss5Held = false;
+        gDlss5Edits.held = false;
         save = true;
     }
-    if (save)
+    if (save && !locked)
     {
         gDlss5SaveFailed = !NativeFilePersistDlss5(s);
         gDlss5LastSave = now;
-        gDlss5Dirty = false;
+        gDlss5Edits.dirty = false;
         if (gDlss5SaveFailed) s = before;
         lastEdit = now;
         gOptiTabNextRead = 0;
@@ -6888,6 +6887,7 @@ void DrawOptiScalerTabFeatures(const OptiPluginApi& ui)
         DrawOptiSceneFeed(&ui, scene_feed::live::Snapshot(), true);
         return;
     }
+    gDlss5Edits.CancelIfLocked(stale, snapshot.dlss5OtherMod, snapshot.dlss5, gDlss5);
     if (stale) OptiScalerTabStatus(ui, Tone::Pending, T("Status is temporarily unavailable; controls are paused."));
 
     const bool superResolution = snapshot.dlssSr.running != FALSE;
@@ -7403,7 +7403,7 @@ void DrawKeybinds(const MfgUnlockReShadeSnapshot& snapshot, bool statusStale, bo
     if (!gKeys.loaded) LoadKeybinds();
     gKeys.tabDrawn = true;
     CaptureKey();
-    if (!statusStale && !gDlss5Dirty && !ImGui::IsAnyItemActive()) gDlss5 = snapshot.dlss5;
+    if (!statusStale && !gDlss5Edits.dirty && !ImGui::IsAnyItemActive()) gDlss5 = snapshot.dlss5;
     const bool compareRow = BackendUsesNativeFile() && Dlss5TabShown(snapshot);
     // The key names' column: Not set, the binding prompt and every name shown below, in all three grids.
     gKeys.keyColumn = std::max(ImGui::CalcTextSize(T("Not set")).x, ImGui::CalcTextSize(T("Press a key... Esc cancels")).x);
@@ -7456,15 +7456,16 @@ void DrawKeybinds(const MfgUnlockReShadeSnapshot& snapshot, bool statusStale, bo
     if (compareRow)
     {
         Section(T("DLSS 5"));
-        BeginStaleDisabled(statusStale);
+        const bool locked = statusStale || snapshot.dlss5OtherMod != 0;
+        BeginStaleDisabled(locked);
         if (BeginGrid("##keysdlss5"))
         {
             ControlRow(T("Hold to show original"));
-            if (CompareKeyControl(gDlss5, gKeys.keyColumn))
+            if (CompareKeyControl(gDlss5, gKeys.keyColumn) && !locked)
             {
                 gDlss5SaveFailed = !NativeFilePersistDlss5(gDlss5);
                 gDlss5LastSave = GetTickCount64();
-                gDlss5Dirty = false;
+                gDlss5Edits.dirty = false;
             }
             ImGui::EndTable();
         }
@@ -7563,6 +7564,8 @@ void DrawSettings(reshade::api::effect_runtime* runtime)
             "startup log and restart the game with one %s module."), MFG_PRODUCT);
         return;
     }
+    // Cancel even if neither the DLSS 5 nor the Keybinds tab is visible.
+    gDlss5Edits.CancelIfLocked(statusStale, snapshot.dlss5OtherMod, snapshot.dlss5, gDlss5);
     if (nativeFile && statusStale)
         SetFooter(N_("Paused"), Tone::Pending);
     else

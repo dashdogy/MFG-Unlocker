@@ -1,4 +1,5 @@
 #include "optiscaler_menu_key.h"
+#include "dlss5_menu_edits.h"
 #include <cstdio>
 #include <cstdlib>
 unsigned checks=0;
@@ -29,6 +30,27 @@ int main(){
  Follower plain;
  CHECK(plain.AfterPress(true,false)==true);CHECK(plain.AfterPress(true,true)==false);CHECK(plain.AfterPress(true,false)==true);
  CHECK(!plain.BlockingSeen());
+
+ // A compare key awaiting input or a slider awaiting release must not
+ // write once the status goes stale or another DLSS 5 mod takes over.
+ dlss5::Settings saved{};
+ saved.compareKey='K';saved.scale=92;
+ for(const bool stale:{false,true})for(const unsigned other:{0u,3u}){
+  dlss5::Settings current=saved;
+  current.scale=80;current.intensity=.4f;
+  const auto edited=current;
+  dlss5::MenuEdits pending{true,true,true,1234};
+  pending.CancelIfLocked(stale,other,saved,current);
+  if(stale||other){
+   CHECK(!pending.binding&&!pending.held&&!pending.dirty);
+   CHECK(!pending.lastEdit&&current==saved);
+   pending.CancelIfLocked(false,0,saved,current);
+   CHECK(!pending.binding&&!pending.held&&!pending.dirty);
+  }else{
+   CHECK(pending.binding&&pending.held&&pending.dirty);
+   CHECK(pending.lastEdit==1234&&current==edited);
+  }
+ }
  std::printf("menu key: %u checks\n",checks);
  return 0;
 }
