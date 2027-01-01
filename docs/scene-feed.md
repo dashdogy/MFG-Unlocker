@@ -59,7 +59,8 @@ screen percentage to pick in the game's options.
 **Dynamic** moves that resolution to hold a frame rate, as described under
 [DLSS quality](menu.md#dlss-quality). Elden Ring, Sekiro and some Unity games pause
 for a moment at every new resolution, so Dynamic changes it seldom there and in
-large steps.
+large steps. If a lower resolution barely improves performance, Dynamic restores
+the previous size up to the current **Highest resolution** setting.
 
 Some games keep the lower resolution after the mod is removed. Pick **DLAA**
 before uninstalling to go back to the full size.

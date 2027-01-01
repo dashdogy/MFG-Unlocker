@@ -7726,6 +7726,31 @@ void TestDynamicSize()
     bound.route = Route::eResizes;
     bound.Play(150.0, 25.0, 3.0);
     CHECK(bound.size.Percent() == 66u && bound.moves == 2u);
+    // The player lowers Highest resolution while the game is trying half. Even a single frame
+    // back at two thirds would ask the game for two more costly resizes.
+    PlayedGame capped;
+    capped.size.SetGoal(sixty);
+    capped.route = Route::eResizes;
+    capped.Play(4.0, 25.0, 3.0);
+    CHECK(capped.size.Percent() == 50u && capped.moves == 1u);
+    Goal half = sixty;
+    half.high = 50;
+    capped.size.SetGoal(half);
+    capped.Play(20.0, 25.0, 3.0);
+    CHECK(capped.size.Percent() == 50u && capped.moves == 1u);
+    // A reduction from native may skip two thirds. If the new cap still allows that
+    // intermediate size, restore it directly without a detour through native.
+    PlayedGame intermediate;
+    intermediate.route = Route::eResizes;
+    intermediate.size.SetGoal({60.0, 50.0, 30, 100, false, false});
+    intermediate.Play(45.0, 3.0, 6.0);
+    CHECK(intermediate.size.Percent() == 100u && intermediate.moves == 1u);
+    intermediate.ms = 300.0;   // a load clears the old scene's measurements
+    intermediate.Play(4.0, 30.0, 3.0);
+    CHECK(intermediate.size.Percent() == 50u && intermediate.moves == 2u);
+    intermediate.size.SetGoal(sixty);
+    intermediate.Play(20.0, 30.0, 3.0);
+    CHECK(intermediate.size.Percent() == 66u && intermediate.moves == 3u);
     // A scene that comes and goes every few seconds changes it a few times in ten minutes, not every time.
     PlayedGame coming;
     coming.size.SetGoal(sixty);

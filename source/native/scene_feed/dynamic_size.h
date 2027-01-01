@@ -95,15 +95,18 @@ public:
         {
             // What the lower size was worth. Little: something else sets the frame rate, and the picture comes back.
             const double pixels = 1.0 - Part(percent_) / Part(previous_), gain = 1.0 - slow_.Ms() / previousMs_;
-            const uint32_t back = previous_;
             previousMs_ = 0.0;
             seenMs_ = slow_.Ms();
             if (gain < pixels * 0.15 && slow_.Ms() > here * 1.05)
             {
-                Set(back);
+                // The player may have lowered the ceiling during the trial. Even one frame at the
+                // old size would resize the game twice. Keep the hold even if we are at the new cap.
+                const uint32_t back = Has(previous_) ? previous_ : Nearest();
+                const bool restore = back != percent_;
+                if (restore) Set(back);
                 heldUntil_ = time_ + heldWait_;
                 heldWait_ = heldWait_ * 2.0 < kHeldMost ? heldWait_ * 2.0 : kHeldMost;
-                return true;
+                return restore;
             }
         }
         if (time_ < heldUntil_) return false;
