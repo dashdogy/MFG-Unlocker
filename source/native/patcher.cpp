@@ -12525,8 +12525,10 @@ DWORD WINAPI PatchWorker(void* context)
         const std::wstring stem = logPath.substr(0, logPath.size() - 4);
         const std::wstring previousLog = stem + L".previous.log";
         MoveFileExW(previousLog.c_str(), (stem + L".previous2.log").c_str(), MOVEFILE_REPLACE_EXISTING);
-        MoveFileExW(logPath.c_str(), previousLog.c_str(), MOVEFILE_REPLACE_EXISTING);
-        gLog = _wfsopen(logPath.c_str(), L"w, ccs=UTF-8", _SH_DENYWR);
+        // A reader can allow writes but deny renames. If either move fails,
+        // never replace the unrotated log or truncate it in place.
+        MoveFileExW(logPath.c_str(), previousLog.c_str(), 0);
+        gLog = _wfsopen(logPath.c_str(), L"wx, ccs=UTF-8", _SH_DENYWR);
 #if MFG_UNLOCK_SESSION_DIAGNOSTICS
         // A log still held open (a crashed session's handles closing, a scan on close) would leave this
         // session without any log; it writes beside it under its process id instead.
@@ -12536,6 +12538,16 @@ DWORD WINAPI PatchWorker(void* context)
             busyLog = logPath;
             logPath = logPath.substr(0, logPath.size() - 4) + L"." + std::to_wstring(pid) + L".log";
             gLog = _wfsopen(logPath.c_str(), L"w, ccs=UTF-8", _SH_DENYWR);
+        }
+#else
+        // Without per-process dumps, reuse one alternate name. An open log
+        // denies deletion, so an overlapping launch cannot take it over.
+        if (!gLog && GetFileAttributesW(logPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            const std::wstring alternate = stem + L".busy.log";
+            if (DeleteFileW(alternate.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND)
+                gLog = _wfsopen(alternate.c_str(), L"wx, ccs=UTF-8", _SH_DENYWR);
+            if (gLog) logPath = alternate;
         }
 #endif
     }

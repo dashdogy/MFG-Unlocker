@@ -219,6 +219,7 @@ def main():
     cases += [('d3d11-reshade-early-menu', 'D3D11LinkedPresentHarness', 'd3d11-early-parent-menu', 'winmm.dll'),
               ('d3d11-unaligned-menu', 'D3D11LinkedPresentHarness', 'd3d11-unaligned-menu', 'winmm.dll')]
     cases += [('log-retention', 'LogRetentionTests', 'retention', 'winmm.dll')]
+    cases += [('log-rotation', 'LogRetentionTests', 'log-rotation', 'winmm.dll')]
     cases += [('interval-retention', 'LogRetentionTests', 'interval-retention', 'winmm.dll')]
     cases += [('log-location', 'LogRetentionTests', 'log-location', 'winmm.dll')]
     # V1.8: an earlier version's files beside the executable are taken into MFG-Unlocker at the first launch.
