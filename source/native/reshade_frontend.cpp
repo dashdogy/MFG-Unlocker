@@ -5273,7 +5273,9 @@ void SceneFeedStatusRows(const scene_feed::live::Status& status)
     const bool fed = status.state == FeedState::eReady || status.motion != MotionSource::eNone;
     // statusgroups.1: under the group's heading Scene feed, the row is its state.
     const char* label = T("State");
-    if (!attached)
+    if (scene_feed::live_policy::GameOwnsChain(status.seat, status.seatWhy))
+        StatusDetail(label, Tone::Pending, T("Unavailable"), status.seatWhy);
+    else if (!attached)
         StatusDetail(label, Tone::Pending, T("Waiting for a frame generator"), status.seatWhy);
     else if (status.state == FeedState::eOff)
         StatusDetail(label, Tone::Pending, T("Starting"), generator);
@@ -5354,6 +5356,12 @@ void SceneFeedGeneratorNotes(const scene_feed::live::Status& status, bool d3d11)
         Note(Tone::Pending, T("Scene feed is off because of a file in the game's folder: %s. If this game has no DLSS Frame "
             "Generation of its own, move that file out of the folder and restart the game."), status.refusalFile);
     if (!SceneFeedNeedsGenerator(status)) return;
+    if (scene_feed::live_policy::GameOwnsChain(status.seat, status.seatWhy))
+    {
+        Note(Tone::Pending, T("The game's frame generation runtime controls presentation. To try scene feed, "
+            "turn off frame generation in the game and restart it."));
+        return;
+    }
     // formatkept.1: the bridge left the game its own chain (live_bridge.cpp PictureFormatKept). No file is missing.
     if (!strcmp(status.seatWhy, "picture_format_changed"))
     {
@@ -7857,7 +7865,7 @@ void DrawSettings(reshade::api::effect_runtime* runtime)
                     "This wrapper has no verified MFG override support."));
             else if (snapshot.intervalValidSamples && !snapshot.setOptionsSeen)
                 Note(Tone::Pending, T("DLSS-G activity observed; waiting for the game's FG control calls."));
-            else if (!gameFgOffNoted)
+            else if (!gameFgOffNoted && !scene_feed::live_policy::GameOwnsChain(feed.seat, feed.seatWhy))
                 Note(Tone::Pending, "%s", snapshot.universalRouteFailure
                     == static_cast<uint32_t>(universal_route_policy::Failure::eAwaitingOptionsRequest)
                     ? T("Waiting for the game to request frame generation.")

@@ -1790,6 +1790,9 @@ msgstr "Vulkan-spel på en DirectX 12-presentationskedja"
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "DirectX 11-spel på en DirectX 12-presentationskedja"
 
+msgid "The game's frame generation runtime controls presentation. To try scene feed, turn off frame generation in the game and restart it."
+msgstr "Spelets egen bildrutegenerering styr visningen. För att prova scenmatning, stäng av bildrutegenerering i spelet och starta om det."
+
 msgid "Waiting for a frame generator"
 msgstr "Väntar på en bildrutegenerator"
 

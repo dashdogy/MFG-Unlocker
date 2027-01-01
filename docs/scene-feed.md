@@ -95,6 +95,13 @@ takes its inputs from the game's own upscaler. Turn that upscaler on and choose
 its quality in the game's options: DLSS then runs in its place, and DLSS Frame
 Generation replaces the game's own FSR or XeSS frame generation.
 
+If **State** shows `game_frame_generation`, the game's frame generation
+runtime created the swap chain. Scene feed stays off to avoid generating
+frames twice. Try turning off the game's frame generation, leaving its
+upscaler on, and restarting the game. Some games still create the same
+swap chain with that setting off. Reinstalling Streamline files won't
+change who owns it.
+
 ## Vulkan games
 
 A Vulkan game without DLSS Frame Generation gets it from the scene feed, or

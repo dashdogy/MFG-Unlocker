@@ -365,6 +365,13 @@ inline const char* SeatName(Seat seat) noexcept
     }
 }
 
+// A game's FSR or XeFG runtime created this chain itself. The feed deliberately stays out
+// to avoid generating twice. A later successful attachment supersedes the old refusal.
+inline bool GameOwnsChain(Seat seat, const char* why) noexcept
+{
+    return seat == Seat::eNone && why && !std::strcmp(why, "game_frame_generation");
+}
+
 // Module paths and StreamlinePath are absolute, with the trailing separator removed from the folder.
 // An adjacent folder with the same prefix or a plug-in below the folder belongs to the game until proven otherwise.
 inline bool DirectlyIn(const wchar_t* path, const wchar_t* folder) noexcept

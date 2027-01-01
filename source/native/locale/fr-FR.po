@@ -1792,6 +1792,9 @@ msgstr "Jeu Vulkan sur une chaîne de présentation DirectX 12"
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "Jeu DirectX 11 sur une chaîne de présentation DirectX 12"
 
+msgid "The game's frame generation runtime controls presentation. To try scene feed, turn off frame generation in the game and restart it."
+msgstr "Le moteur de génération d’images du jeu contrôle l’affichage. Pour essayer le flux de scène, désactivez la génération d’images dans le jeu et redémarrez-le."
+
 msgid "Waiting for a frame generator"
 msgstr "En attente d'un générateur d'images"
 

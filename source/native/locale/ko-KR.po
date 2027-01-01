@@ -1792,6 +1792,9 @@ msgstr "DirectX 12 스왑 체인으로 출력하는 Vulkan 게임"
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "DirectX 12 스왑 체인으로 출력하는 DirectX 11 게임"
 
+msgid "The game's frame generation runtime controls presentation. To try scene feed, turn off frame generation in the game and restart it."
+msgstr "게임의 프레임 생성 런타임이 화면 출력을 제어합니다. 장면 입력을 사용해 보려면 게임에서 프레임 생성을 끄고 게임을 다시 시작하세요."
+
 msgid "Waiting for a frame generator"
 msgstr "프레임 생성기 대기 중"
 
