@@ -236,3 +236,8 @@ uninstalling if you want to retain them. `RTX40MFG-UI.ini` holds compatibility s
 diagnostics; see [Reporting a bug](troubleshooting.md#reporting-a-bug).
 **Write log file** under **Diagnostics** turns the log off; see
 [Troubleshooting](troubleshooting.md#reporting-a-bug).
+
+Changing the frame generation mode keeps your saved presets and
+presentation settings. If the menu cannot read the existing settings file, it
+leaves it in place. Close any editor holding the file open and try saving
+again. Back up an incomplete file before restoring a working copy.
