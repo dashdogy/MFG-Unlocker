@@ -13,7 +13,7 @@ constexpr uint32_t kVerticesPerPrimitive = kTrianglesPerSegment * 3; // three ri
 constexpr uint64_t kBytesPerPrimitive = kVerticesPerPrimitive * 12; // float3 vertices
 constexpr uint64_t kPoolGranularity = 64 * 1024;
 constexpr uint64_t kSharedGranularity = 4 * 1024 * 1024; // the shared buffer: a strand more is no reason for another one
-constexpr uint64_t kSmallMs = 10000; // the shared buffer is made anew when half of it has been enough for this long
+constexpr uint64_t kSmallMs = 10000; // resize a large buffer when half of it has been enough for this long
 int KindOf(ID3D12GraphicsCommandList4* list)
 {
     const auto type = list->GetType();
@@ -319,6 +319,7 @@ nvapi::Status DotsBuilder::Build(ID3D12GraphicsCommandList4* list, const nvapi::
         pool.twoKinds = pool.own.buffer && (pool.twoKinds || pool.kind != kind);
         pool.lastUse = now;
         pool.need = bytes;
+        if (!pool.own.buffer || bytes > pool.own.bytes / 2) pool.smallSince = 0;
         pool.kind = kind;
         if (!update)
         {
@@ -342,6 +343,7 @@ nvapi::Status DotsBuilder::Build(ID3D12GraphicsCommandList4* list, const nvapi::
         if (kind >= 0 && sharing_)
         {
             auto& shared = shared_[kind];
+            if (bytes > shared.place.bytes / 2) shared.smallSince = 0;
             shared.queue.Record(recording);
             shared.queue.Look();
             if (shared.queue.Refused())
@@ -561,6 +563,11 @@ void DotsBuilder::Collect(uint64_t now)
     {
         std::unique_lock lock(lock_, std::try_to_lock);
         if (!lock) return;
+        const auto oversized = [now](uint64_t capacity, uint64_t need, uint64_t& since) {
+            if (capacity <= kSharedGranularity || need > capacity / 2) since = 0;
+            else if (!since || now < since) since = now;
+            return since && now - since > kSmallMs;
+        };
         for (auto it = pools_.begin(); it != pools_.end();)
         {
             auto& pool = it->second;
@@ -570,7 +577,14 @@ void DotsBuilder::Collect(uint64_t now)
                 if (pool.own.buffer) Retire(pool.own, Why::eIdle);
                 it = pools_.erase(it);
             }
-            else ++it;
+            else
+            {
+                // Multiple queues or SharedVertices=0: the same BLAS can stay active long after zooming out (#271).
+                // Keep its refit history. The next build allocates to fit, and readers still own the old buffer.
+                if (pool.own.buffer && pool.own.uses.Tracked() && oversized(pool.own.bytes, pool.need, pool.smallSince))
+                    Retire(pool.own, Why::eIdle);
+                ++it;
+            }
         }
         for (int kind = 0; kind != 2; ++kind)
         {
@@ -579,10 +593,8 @@ void DotsBuilder::Collect(uint64_t now)
             shared.place.uses.Drain();
             if (!shared.place.buffer) { shared.smallSince = 0; continue; }
             // Too large for the hair there is now: the next build makes one that fits.
-            const bool needed = Largest(kind) * 2 > shared.place.bytes || shared.place.bytes <= kSharedGranularity;
-            if (needed) shared.smallSince = 0;
-            else if (!shared.smallSince) shared.smallSince = now;
-            if (IdleVertices(now, shared.lastUse) || (shared.smallSince && now - shared.smallSince > kSmallMs))
+            if (IdleVertices(now, shared.lastUse) || (shared.place.uses.Tracked()
+                    && oversized(shared.place.bytes, Largest(kind), shared.smallSince)))
             {
                 Retire(shared.place, Why::eIdle);
                 shared.smallSince = 0;

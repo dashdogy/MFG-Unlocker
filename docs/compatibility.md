@@ -171,6 +171,11 @@ lighting.
 The mod menu's **Path traced hair** line shows its activity or why it is
 unavailable. Support is experimental and may stop working after a game patch.
 
+Close-ups can increase video memory use. After zooming out, the mod can
+shrink large vertex buffers once the hair needs at most half their capacity
+for ten seconds. This also applies when models use separate buffers. The old
+buffers stay allocated until the GPU finishes reading them.
+
 ## Games with anti-cheat
 
 MFG Unlocker is not supported in any game with anti-cheat, so don't install it

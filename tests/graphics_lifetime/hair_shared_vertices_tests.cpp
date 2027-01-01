@@ -251,6 +251,56 @@ int main()
         && gGiven[apart + 1].vertices != gGiven[before].vertices, "two DIRECT queues: a buffer for each BLAS");
     Check(stats.poolBuffers == 3 && !stats.sharedBytes && stats.shareRefused, "and none that is shared");
 
+    // After a close-up (#271) the same models keep building, so their private buffers never go idle.
+    DotsBuilder privatePool;
+    privatePool.SetSharing(false);
+    if (!privatePool.Initialize(device.Get(), StandInPrebuild, StandInBuild,
+            std::span(static_cast<const std::byte*>(converter->GetBufferPointer()), converter->GetBufferSize()), error))
+        return fail(error.c_str());
+    uint64_t privateQueue = 0;
+    auto zoomed = std::make_shared<VertexRecording>();
+    for (uint64_t address : {0x10000ull, 0x20000ull, 0x30000ull})
+        if (Hair(privatePool, lists[0].Get(), address, 40000, zoomed) != nvapi::kOk) return fail("private close-up");
+    over(zoomed, privateQueue, 1);
+    auto distant = std::make_shared<VertexRecording>();
+    if (Hair(privatePool, lists[0].Get(), 0x10000, 1000, distant) != nvapi::kOk
+        || Hair(privatePool, lists[0].Get(), 0x20000, 23000, distant) != nvapi::kOk
+        || Hair(privatePool, lists[0].Get(), 0x30000, 1000, {}) != nvapi::kOk) return fail("private zoom out");
+    over(distant, privateQueue, 2);
+    privateQueue = 1;
+    // Replay ten seconds of collector samples ending at the latest build, without sleeping.
+    const auto now = GetTickCount64();
+    const auto since = now > 10000 ? now - 10000 : 1;
+    privatePool.Collect(0);
+    privatePool.Collect(since + 10000);
+    privatePool.Collect(since);
+    Check(privatePool.Stats().poolBuffers == 3, "a backward clock restarts the interval");
+    privatePool.Collect(since + 10000);
+    Check(privatePool.Stats().poolBuffers == 3, "a brief zoom out keeps the buffers");
+    auto spike = std::make_shared<VertexRecording>();
+    if (Hair(privatePool, lists[0].Get(), 0x10000, 40000, spike) != nvapi::kOk
+        || Hair(privatePool, lists[0].Get(), 0x10000, 1000, spike) != nvapi::kOk) return fail("private close-up between samples");
+    over(spike, privateQueue, 3);
+    privatePool.Collect(since + 10001);
+    Check(privatePool.Stats().poolBuffers == 3, "a large build between samples restarts the interval");
+    privatePool.Collect(since);
+    privatePool.Collect(since + 10001);
+    const auto large = Rounded(40000, kOwnStep);
+    auto trimmed = privatePool.Stats();
+    Check(trimmed.models == 3 && trimmed.poolBytes == 2 * large && trimmed.retiredBytes == large,
+        "trim only the oversized private buffer with tracked readers");
+    auto next = std::make_shared<VertexRecording>();
+    if (Hair(privatePool, lists[0].Get(), 0x10000, 1000, next) != nvapi::kOk) return fail("private reallocation");
+    over(next, privateQueue, 4);
+    privateQueue = 2;
+    privatePool.Collect(GetTickCount64());
+    Check(privatePool.Stats().retiredBytes == large, "one more reader still owns the old private buffer");
+    privateQueue = 3;
+    privatePool.Collect(GetTickCount64());
+    trimmed = privatePool.Stats();
+    Check(trimmed.poolBytes == 2 * large + Rounded(1000, kOwnStep) && !trimmed.retiredBytes && trimmed.releases == 1,
+        "the next build fits the smaller model and the old buffer leaves after its last reader");
+
     // Nothing built for five seconds and all of it done: nothing held.
     direct->Finish(2, true); direct->Detach();
     other->Finish(2, true); other->Detach();

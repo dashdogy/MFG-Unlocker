@@ -91,6 +91,8 @@ public:
         std::erase_if(uses_, [](const VertexUse& use) { return use->Completed(); });
         return uses_.empty();
     }
+    // After Drain: a gap makes a replacement wasteful, since the old buffer must stay alive.
+    bool Tracked() const noexcept { return !untracked_; }
 };
 
 // hairshare.1: whether every hair build of one kind of command list goes to the same queue. The GPU works a queue off in order, so there one buffer

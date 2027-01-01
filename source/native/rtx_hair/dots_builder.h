@@ -89,6 +89,7 @@ private:
     {
         Vertices own;                                   // none while it uses the shared one
         uint64_t lastUse{}, need{};                     // need: the bytes of its last build
+        uint64_t smallSince{};                          // a close-up's buffer is still in use at a smaller size
         int kind{-1};                                   // of the list of its last build
         bool twoKinds{};                                // `own` was used by both kinds: it cannot become the shared one
         uint32_t refits{};                              // updates since its last full build
