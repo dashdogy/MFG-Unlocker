@@ -4351,6 +4351,43 @@ void TestDlssGateHold()
     CHECK(off.Update(switched).state == DlssState::eOff && !off.Running());
 }
 
+void TestDlssMixedHolds()
+{
+    // A missed pass, the game's own TAA and a depth or vector gap can follow
+    // each other with no new DLSS picture in between.
+    const DlssInputs good = GoodDlss(2560, 1440, 3840, 2160);
+    DlssInputs noDepth = good, noMotion = good, pass = good, taa = good;
+    noDepth.depth = false;
+    noMotion.motion = false;
+    pass.away = true;
+    taa.taaKept = true;
+    const DlssInputs misses[]{noDepth, taa, noMotion, pass};
+    for (uint32_t start = 0; start < 4; ++start) {
+        DlssGate gate;
+        WarmUp(gate, good);
+        for (uint32_t frame = 0; frame < kDlssHoldFrames; ++frame) {
+            const DlssStep held = gate.Update(misses[(start + frame) % 4]);
+            CHECK(!held.evaluate && !held.reset && held.state == DlssState::eRunning);
+        }
+        CHECK(gate.Held() == kDlssHoldFrames && gate.Holds() == kDlssHoldFrames);
+        const DlssStep resumed = gate.Update(good);
+        CHECK(resumed.evaluate && !resumed.reset && !gate.Held());
+
+        for (uint32_t frame = 0; frame < kDlssHoldFrames; ++frame)
+            gate.Update(misses[(start + frame) % 4]);
+        const DlssInputs& last = misses[(start + kDlssHoldFrames) % 4];
+        const DlssStep expired = gate.Update(last);
+        CHECK(!expired.evaluate && !gate.Running() && !gate.Held() && gate.Holds() == 2 * kDlssHoldFrames);
+        CHECK(Same(expired.why, !last.depth ? "no_depth" : !last.motion ? "no_proven_motion" :
+            last.away ? "pass_missing" : "game_taa_kept"));
+        uint32_t evaluated = 0;
+        for (uint32_t frame = 1; frame < kDlssWarmFrames; ++frame)
+            evaluated += gate.Update(good).evaluate;
+        const DlssStep fresh = gate.Update(good);
+        CHECK(!evaluated && fresh.evaluate && fresh.reset);
+    }
+}
+
 void TestDlssGate()
 {
     // Good frames in a row: the last of the warm-up is evaluated, with a reset, and those after it without one.
@@ -7797,6 +7834,7 @@ int main()
     TestJitter();
     TestDlssGate();
     TestDlssGateHold();
+    TestDlssMixedHolds();
     TestDynamicHistory();
     TestGameEffects();
     TestComputeEffects();
