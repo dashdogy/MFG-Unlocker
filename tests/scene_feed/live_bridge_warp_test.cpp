@@ -92,6 +92,8 @@ bool gProbe = false;
 struct Probed
 {
     int presents = 0;
+    int resizes = 0;
+    bool refuseResize = false;
     UINT index = 0;                              // the buffer being presented
     bool captured = false, coloured = false;     // what bridge::Capture and bridge::Color answered
     scene_feed::live::SceneCapture scene{};
@@ -151,6 +153,8 @@ public:
     HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* desc) override { return real_->GetDesc(desc); }
     HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override
     {
+        ++gProbed.resizes;
+        if (gProbed.refuseResize) return DXGI_ERROR_INVALID_CALL;
         return real_->ResizeBuffers(count, width, height, format, flags);
     }
     HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* mode) override { return real_->ResizeTarget(mode); }
@@ -756,11 +760,32 @@ int Upscaled(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFactory2* 
 
     // The window grows and the game resizes nothing: the presentation chain follows at a present.
     if (!SizeWindow(window, kDraggedWidth, kDraggedHeight)) return Fail("the 800x450 window");
+    // A layer still holds a buffer for the first attempt. Once released, no second WM_SIZE is coming.
+    const int resizes = gProbed.resizes, presents = gProbed.presents;
+    gProbed.refuseResize = true;
+    Sleep(kFollowWaitMs);
+    if (FAILED(chain->Present(0, 0)) || gProbed.resizes != resizes + 1 || gProbed.presents != presents
+        || !PresentChainIs(kWindowWidth, kWindowHeight))
+        return Fail("the presentation chain did not refuse the first resize");
+    gProbed.refuseResize = false;
     Sleep(kFollowWaitMs);
     if (const int result = QuartersFrame(chain, device, context, kGameWidth, kGameHeight, kDraggedWidth, kDraggedHeight, pixels,
             "320x180 in a window grown to 800x450"))
         return result;
     if (!HandedOver(kGameWidth, kGameHeight)) return Fail("Color did not hand over the game-sized image after the window grew");
+    if (gProbed.resizes != resizes + 2) return Fail("the presentation chain did not retry the refused resize");
+
+    // Do not resize forever if the layer never releases its buffer. A new size still works.
+    const int beforeBlock = gProbed.resizes;
+    if (!SizeWindow(window, kWindowWidth, kWindowHeight)) return Fail("the blocked 640x360 window");
+    gProbed.refuseResize = true;
+    for (int check = 0; check < 5; ++check) {
+        Sleep(kFollowWaitMs);
+        if (FAILED(chain->Present(0, 0))) return Fail("a refused window resize failed the game's Present");
+    }
+    if (gProbed.resizes != beforeBlock + 4 || !PresentChainIs(kDraggedWidth, kDraggedHeight))
+        return Fail("window resize retries did not stop after three retries");
+    gProbed.refuseResize = false;
 
     // The window becomes smaller than the back buffer: the presentation chain is the game's size, as without the
     // request, and nothing is handed over.

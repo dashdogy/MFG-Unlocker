@@ -61,6 +61,12 @@ For frozen presentation, some users reported that **Preset B** helped in
 restart after changing presets. This is a reported workaround, not a fix for
 every game.
 
+If a DirectX 11 scene feed freezes when the window changes size, look for
+`the presentation chain's ResizeBuffers failed` in the log. The bridge
+retries a busy or blocked window resize up to three times as frames arrive.
+If the picture stays frozen, try changing the window size again and include
+the resize messages in your report.
+
 ## RTX 40 stays at 2x
 
 Some games ship a DLSS Frame Generation file older than 310.7, such as
