@@ -313,15 +313,54 @@ nvapi::Status DotsBuilder::Build(ID3D12GraphicsCommandList4* list, const nvapi::
             ++skippedUpdates_;
             return nvapi::kOk;
         }
-        if (!update) inactiveBlas_.erase(desc.destAccelerationStructureData);
         const int kind = KindOf(list);
-        Pool& pool = pools_[desc.destAccelerationStructureData];
-        pool.twoKinds = pool.own.buffer && (pool.twoKinds || pool.kind != kind);
+        const auto [entry, inserted] = pools_.try_emplace(desc.destAccelerationStructureData);
+        Pool& pool = entry->second;
+        const bool twoKinds = pool.own.buffer && (pool.twoKinds || pool.kind != kind);
+        Vertices* place = &pool.own;
+        if (kind >= 0 && sharing_)
+        {
+            auto& shared = shared_[kind];
+            shared.queue.Record(recording);
+            shared.queue.Look();
+            if (shared.queue.Refused())
+            {
+                if (shared.place.buffer) Retire(shared.place, Why::eMerged);
+            }
+            else if (shared.queue.Proven())
+            {
+                // The largest of those there are becomes the shared one: no other is made while all of them are still there.
+                if (pool.own.buffer && !twoKinds && pool.own.bytes > shared.place.bytes) std::swap(pool.own, shared.place);
+                if (pool.own.buffer) Retire(pool.own, Why::eMerged);
+                place = &shared.place;
+            }
+        }
+        if (!place->buffer || place->bytes < bytes)
+        {
+            Vertices replacement;
+            if (!(place == &pool.own ? Allocate(replacement, bytes, kPoolGranularity)
+                    : Allocate(replacement, std::max(bytes, Largest(kind, &pool)), kSharedGranularity)))
+            {
+                // A failed growth leaves the prior allocation and its users intact.
+                if (inserted) pools_.erase(entry);
+                ++failures_;
+                lastError_ = "DOTS vertex buffer allocation failed";
+                return nvapi::kError;
+            }
+            if (place->buffer) Retire(*place, Why::eGrowth);
+            *place = std::move(replacement);
+            memory_.Allocate(place->bytes);
+        }
+        // Only a build that obtained storage may set the next allocation's size (#271).
+        // Keep the previous full build's scratch and inactive state on a failed growth too.
+        pool.twoKinds = twoKinds;
         pool.lastUse = now;
         pool.need = bytes;
         pool.kind = kind;
+        if (place != &pool.own) shared_[kind].lastUse = now;
         if (!update)
         {
+            inactiveBlas_.erase(desc.destAccelerationStructureData);
             pool.refits = 0;
             pool.fullScratch = desc.scratchAccelerationStructureData;
         }
@@ -337,41 +376,6 @@ nvapi::Status DotsBuilder::Build(ID3D12GraphicsCommandList4* list, const nvapi::
                 pool.refits = 0;
                 lastRebuild_ = now;
             }
-        }
-        Vertices* place = &pool.own;
-        if (kind >= 0 && sharing_)
-        {
-            auto& shared = shared_[kind];
-            shared.queue.Record(recording);
-            shared.queue.Look();
-            if (shared.queue.Refused())
-            {
-                if (shared.place.buffer) Retire(shared.place, Why::eMerged);
-            }
-            else if (shared.queue.Proven())
-            {
-                // The largest of those there are becomes the shared one: no other is made while all of them are still there.
-                if (pool.own.buffer && !pool.twoKinds && pool.own.bytes > shared.place.bytes) std::swap(pool.own, shared.place);
-                if (pool.own.buffer) Retire(pool.own, Why::eMerged);
-                shared.lastUse = now;
-                place = &shared.place;
-            }
-        }
-        if (!place->buffer || place->bytes < bytes)
-        {
-            Vertices replacement;
-            if (!(place == &pool.own ? Allocate(replacement, bytes, kPoolGranularity)
-                    : Allocate(replacement, std::max(bytes, Largest(kind)), kSharedGranularity)))
-            {
-                // A failed growth leaves the prior allocation and its users intact.
-                if (!place->buffer) pools_.erase(desc.destAccelerationStructureData);
-                ++failures_;
-                lastError_ = "DOTS vertex buffer allocation failed";
-                return nvapi::kError;
-            }
-            if (place->buffer) Retire(*place, Why::eGrowth);
-            *place = std::move(replacement);
-            memory_.Allocate(place->bytes);
         }
         place->uses.Record(recording);
         buffer = place->buffer;
@@ -511,6 +515,9 @@ void DotsBuilder::SetRebuildPolicy(uint32_t refits, uint32_t maxPrimitives, uint
 bool DotsBuilder::Allocate(Vertices& vertices, uint64_t bytes, uint64_t granularity)
 {
     const uint64_t capacity = std::max<uint64_t>((bytes + granularity - 1) / granularity * granularity, granularity);
+#ifdef MFG_HAIR_TEST_VERTEX_LIMIT
+    if (capacity > MFG_HAIR_TEST_VERTEX_LIMIT) return false;
+#endif
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC resource{};
@@ -528,11 +535,11 @@ bool DotsBuilder::Allocate(Vertices& vertices, uint64_t bytes, uint64_t granular
     return true;
 }
 
-uint64_t DotsBuilder::Largest(int kind) const
+uint64_t DotsBuilder::Largest(int kind, const Pool* replaced) const
 {
     uint64_t largest = 0;
     for (const auto& [address, pool] : pools_)
-        if (pool.kind == kind) largest = std::max(largest, pool.need);
+        if (&pool != replaced && pool.kind == kind) largest = std::max(largest, pool.need);
     return largest;
 }
 

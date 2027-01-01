@@ -154,6 +154,11 @@ the game's hair shaders to an `RTXMFG-hair-spirv` folder in `MFG-Unlocker`, for
 bug reports. The menu's **Path traced hair** section appears once the game
 asks for RTX Hair, and says why when it cannot turn on.
 
+Close-ups can need much more graphics memory. If the DirectX 12 log says
+`DOTS vertex buffer allocation failed`, try widening the field of view.
+Smaller hair models can still use the shared buffer or request a smaller
+increase, even after a larger request fails.
+
 ### The Witcher 3
 
 **Path traced HairWorks in The Witcher 3 on RTX 40.** A hair compatibility path built into the

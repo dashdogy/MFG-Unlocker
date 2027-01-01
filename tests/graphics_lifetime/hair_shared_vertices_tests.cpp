@@ -232,6 +232,27 @@ int main()
 
     // The lists below are only recorded. COMPUTE lists run on another queue: a buffer of their own.
     if (FAILED(allocators[0]->Reset()) || FAILED(lists[0]->Reset(allocators[0].Get(), nullptr))) return fail("reset");
+#ifdef MFG_HAIR_TEST_VERTEX_LIMIT
+    // A close-up asks for more than the test allocator's limit. A second model needs a
+    // larger buffer too, but still fits. The failed request must not size the next one.
+    {
+        auto use = std::make_shared<VertexRecording>();
+        const auto prior = builder.Stats();
+        Check(Hair(builder, lists[0].Get(), 0x30000, 90000, use) == nvapi::kError,
+            "an existing model's 20 MiB request fails");
+        Check(Hair(builder, lists[0].Get(), 0x60000, 90000, use) == nvapi::kError,
+            "a new model's 20 MiB request fails");
+        stats = builder.Stats();
+        Check(stats.models == prior.models && stats.neededBytes == prior.neededBytes && stats.largestBytes == prior.largestBytes,
+            "failed requests do not replace the previous demand or leave a phantom model");
+        Check(stats.sharedBytes == prior.sharedBytes && stats.peakBytes == prior.peakBytes && !stats.retiredBuffers,
+            "failed growth leaves the working buffer intact");
+        Check(Hair(builder, lists[0].Get(), 0x10000, 61000, use) == nvapi::kOk,
+            "a smaller 16 MiB growth succeeds immediately after an allocation failure");
+        Check(builder.Stats().sharedBytes == Rounded(61000, kSharedStep), "only the smaller growth was allocated");
+        over(use, firstQueue, 2);
+    }
+#endif
     auto direct = std::make_shared<VertexRecording>(), compute = std::make_shared<VertexRecording>();
     const size_t before = gGiven.size();
     Check(Hair(builder, lists[0].Get(), 0x10000, 1000, direct) == nvapi::kOk && Hair(builder, lists[1].Get(), 0x20000, 1000, compute) == nvapi::kOk,
