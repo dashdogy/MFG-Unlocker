@@ -67,6 +67,7 @@ inline bool LivePresetGpu() noexcept { return NativeDlssgPresetGpu() || UseAmper
 #include "ngx_runtime_policy.h"
 #include "dlssg_preset.h"
 #include "dlss_sr.h"
+#include "control_file.h"
 #include "control_wake.h"
 #include "spill_watch_policy.h"
 #include "dlss_memory.h"
@@ -2082,21 +2083,6 @@ bool TryParseControl(const char* data, size_t size, ControlConfig& control)
     return true;
 }
 
-bool ReadControlFile(const std::wstring& path, ControlConfig& control)
-{
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-        return false;
-
-    std::array<char, 4096> buffer{};
-    DWORD bytesRead = 0;
-    const BOOL read = ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead, nullptr);
-    CloseHandle(file);
-    return read && TryParseControl(buffer.data(), bytesRead, control);
-}
-
 bool ReadLastWriteTime(const std::wstring& path, FILETIME& writeTime)
 {
     WIN32_FILE_ATTRIBUTE_DATA attributes{};
@@ -2106,7 +2092,7 @@ bool ReadLastWriteTime(const std::wstring& path, FILETIME& writeTime)
     return true;
 }
 
-ControlConfig ReadInitialControl()
+ControlConfig ReadInitialControl(control_file::Watch* watch = nullptr)
 {
     ControlConfig control{};
     wchar_t value[16]{};
@@ -2119,7 +2105,9 @@ ControlConfig ReadInitialControl()
     }
 
     ControlConfig fileControl{};
-    if (ReadControlFile(gConfigPath, fileControl))
+    const auto result = watch ? watch->Poll(gConfigPath, fileControl, &TryParseControl)
+                              : control_file::Read(gConfigPath, fileControl, &TryParseControl);
+    if (result == control_file::Result::Ready)
         return fileControl;
 
     // A dedicated CET install keeps its live control inside CET's mandatory
@@ -2129,7 +2117,7 @@ ControlConfig ReadInitialControl()
     const std::wstring executableConfig = JoinPath(
         gExecutableDirectory, MFG_CONFIG_W);
     if (_wcsicmp(gConfigPath.c_str(), executableConfig.c_str()) != 0
-        && ReadControlFile(executableConfig, fileControl))
+        && control_file::Read(executableConfig, fileControl, &TryParseControl) == control_file::Result::Ready)
     {
         return fileControl;
     }
@@ -12578,7 +12566,8 @@ DWORD WINAPI PatchWorker(void* context)
     // The first atomic publication replaces the previous launch's snapshot.
     // Never delete a file another live process may still own.
     temporal_interval_trace::Initialize(logDirectory.c_str(), executablePath.c_str());
-    ControlConfig savedControl = ReadInitialControl();
+    control_file::Watch controlWatch;
+    ControlConfig savedControl = ReadInitialControl(&controlWatch);
     optiscaler_host::SetUiMode(static_cast<optiscaler_host::UiMode>(savedControl.optiScalerUi));
     bool uiDelegated = optiscaler_host::UiDelegated();
     bool menuTabOffered = optiscaler_menu_tab::Offered();
@@ -12621,8 +12610,6 @@ DWORD WINAPI PatchWorker(void* context)
     if (optiscaler_host::Detected())
         startXess();
     ResolveNvidiaCompatibilityPolicy();
-    FILETIME configWriteTime{};
-    ReadLastWriteTime(gConfigPath, configWriteTime);
     Log(L"Initial control: mode=%s multiplier=%ux dynamicTarget=%u FPS "
         L"dynamicExperimental56=%d generatedOnlyDebug=%d "
         L"intervalLogging=%d; config: %s",
@@ -12854,22 +12841,19 @@ DWORD WINAPI PatchWorker(void* context)
             xess_mod::DiscoverSdkModules();
             xess_d3d12::DiscoverUpscalers();
         }
-        FILETIME latestWriteTime{};
-        if (ReadLastWriteTime(gConfigPath, latestWriteTime)
-            && CompareFileTime(&latestWriteTime, &configWriteTime) != 0)
+        // TryParseControl commits to savedControl only on a complete, valid read.
+        const auto update = controlWatch.Poll(gConfigPath, savedControl, &TryParseControl);
+        if (update != control_file::Result::Pending)
         {
-            configWriteTime = latestWriteTime;
-            ControlConfig control{};
-            if (!ReadControlFile(gConfigPath, control))
+            if (update == control_file::Result::Invalid)
             {
                 Log(L"Ignored an invalid live control config update");
             }
             else
             {
-                savedControl = control;
-                optiscaler_host::SetUiMode(static_cast<optiscaler_host::UiMode>(control.optiScalerUi));
+                optiscaler_host::SetUiMode(static_cast<optiscaler_host::UiMode>(savedControl.optiScalerUi));
                 uiDelegated = optiscaler_host::UiDelegated();
-                control = EffectiveControl(control);
+                const ControlConfig control = EffectiveControl(savedControl);
                 const bool mfgChanged = !SameMfgControl(activeControl, control);
                 activeControl = control;
                 xess_mod::ConfigureModel(control.xessModel, OptiScalerHostModel());
@@ -13104,7 +13088,7 @@ extern "C" BOOL WINAPI MfgUnlockCoreEntry(HINSTANCE instance, DWORD reason, LPVO
         if (optiscaler_host::Detected())
         {
             ControlConfig saved{};
-            if (ReadControlFile(gConfigPath, saved))
+            if (control_file::Read(gConfigPath, saved, &TryParseControl) == control_file::Result::Ready)
                 optiscaler_host::SetUiMode(static_cast<optiscaler_host::UiMode>(saved.optiScalerUi));
         }
         dlssg_preset::SetInitialSelectionLoader(&ReadInitialDlssgPreset);
