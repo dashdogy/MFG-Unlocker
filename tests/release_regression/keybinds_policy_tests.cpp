@@ -41,6 +41,22 @@ int main()
         && std::wstring(kIniNames[static_cast<size_t>(Action::e6x)]) == L"Mode6x",
         "the [Keybinds] names follow the actions");
 
+    // The same key can have one action on its own and another with a modifier.
+    for (const uint8_t mod : {kCtrl, kShift, kAlt})
+    {
+        bool plainDown = false, modifiedDown = false;
+        const auto poll = [&](bool down, uint8_t modifiers) {
+            const bool plain = Pressed({VK_F8, 0}, plainDown, down, modifiers);
+            const bool modified = Pressed({VK_F8, mod}, modifiedDown, down, modifiers);
+            return plain + 2 * modified;
+        };
+        check(poll(true, mod) == 2 && !poll(true, mod), "only the modified action on press and hold");
+        check(!poll(true, 0), "releasing a modifier cannot select the plain action");
+        check(!poll(false, 0) && poll(true, 0) == 1, "the next press selects the plain action");
+        check(!poll(true, mod) && !poll(true, 0), "changing modifiers without a new press does nothing");
+        check(!poll(false, mod) && poll(true, mod) == 2, "a fresh press with the modifier held works");
+    }
+
     // RTX 40/50 DLSS-G: Follow game, 2x-4x (safe maximum 4), Dynamic supported, no Off.
     const Offered ada{true, true, true, 2, 4};
     const Mode follow{true, false, 3}, dynamic{false, true, 3}, fixed2{false, false, 2}, fixed4{false, false, 4};

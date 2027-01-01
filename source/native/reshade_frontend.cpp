@@ -7297,6 +7297,9 @@ void BeginKeyCapture(size_t index)
 void BindKey(size_t index, keybinds::Binding binding)
 {
     gKeys.capture = -1;
+    // Capture consumed this press, including any other shortcut on the same key.
+    for (size_t i = 0; i < keybinds::kActionCount; ++i)
+        if (gKeys.bindings[i].key == binding.key) gKeys.down[i] = true;
     gKeys.rowNote.clear();
     gKeys.rowNoteAction = static_cast<int>(index);
     const char* owner = nullptr;
@@ -8374,10 +8377,9 @@ keybinds::Action PollKeybinds(int menuKey)
         // A binding equal to the menu key stays the menu's.
         if (!binding.key || (!binding.modifiers && binding.key == menuKey)) { gKeys.down[i] = false; continue; }
         if (!modifiersRead) { modifiers = HeldModifiers(); modifiersRead = true; }
-        const bool down = PhysicalKeyDown(binding.key) && modifiers == binding.modifiers;
-        if (down && !gKeys.down[i] && !gKeys.textInput && pressed == keybinds::Action::eCount)
+        if (keybinds::Pressed(binding, gKeys.down[i], PhysicalKeyDown(binding.key), modifiers)
+            && !gKeys.textInput && pressed == keybinds::Action::eCount)
             pressed = static_cast<keybinds::Action>(i);
-        gKeys.down[i] = down;
     }
     return pressed;
 }

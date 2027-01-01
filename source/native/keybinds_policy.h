@@ -55,6 +55,15 @@ struct Binding
     bool operator==(const Binding&) const = default;
 };
 
+// Bindings may share a key (F8 and Ctrl+F8). Only the key going down
+// starts a shortcut. Changing the modifiers while it is held does not.
+inline bool Pressed(Binding binding, bool& wasDown, bool down, uint8_t modifiers) noexcept
+{
+    const bool pressed = down && !wasDown && binding.modifiers == modifiers;
+    wasDown = down;
+    return pressed;
+}
+
 // Keys an action takes: keyboard keys and mouse 4/5. Not the left, right or middle button, Esc (it cancels a
 // binding), the modifiers themselves, the Windows keys or VK_PACKET.
 inline constexpr bool Bindable(int key) noexcept
