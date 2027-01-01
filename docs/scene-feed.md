@@ -44,6 +44,12 @@ picture. Where a game has no usable vectors, the camera's motion is worked out
 from the picture instead. The motion of things that move on their own is measured in
 the picture wherever the vectors leave it out.
 
+While DLSS is running, it can keep its history for up to six consecutive
+frames with missing depth, missing motion vectors or a missed anti-aliasing
+pass. Frames where the game's own anti-aliasing stays on count toward the
+same limit. After a longer gap, DLSS warms up for eight good frames and starts
+a new history.
+
 ## DLSS quality
 
 DLSS takes the place of the game's own anti-aliasing, and the game's motion blur

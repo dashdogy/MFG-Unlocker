@@ -3008,9 +3008,9 @@ inline bool OwnJitter(const Capture& capture) noexcept
 // next frame while this one is presented can take a new offset in the middle of a frame).
 inline constexpr uint32_t kDlssWarmFrames = 8;
 inline constexpr uint32_t kDlssMixedStops = 4;
-// globalfix.1: a running DLSS keeps its run through this many frames in a row without the scene's depth or proven
-// vectors. Those frames are held (not evaluated) and its history is kept, so the run goes on without a reset when
-// they come back. Before, one such frame stopped it, and the 8-frame warm-up and a reset followed. In State of Decay 2
+// globalfix.1: DLSS keeps its history through this many consecutive held frames. Missing depth or motion, a missed
+// pass and the game's own TAA all count toward the same gap, even when the reason changes between frames.
+// Before, one missed depth frame stopped DLSS and forced an 8-frame warm-up and a reset. In State of Decay 2
 // that was 96 stops in a session, which players saw as the upscaler switching off and on. Covers a missed frame, and
 // a depth target the scene moved to (kDepthVanishFrames, then a frame or two for the vectors) at the same sizes.
 inline constexpr uint32_t kDlssHoldFrames = 6;
@@ -3159,8 +3159,8 @@ struct DlssStep
     const char* why = "";
 };
 
-// One per chain, asked once per frame. DLSS keeps history, so it runs only on an unbroken run of good frames: any
-// frame it cannot use ends the run, and the next run starts with a reset.
+// One per chain, asked once per frame. Short gaps can hold the run open (kDlssHoldFrames).
+// Once the run ends, the next one starts with a reset.
 class DlssGate
 {
 public:
@@ -3180,18 +3180,16 @@ public:
             if (!in.depth) return Halt(DlssState::eWaitingDepth, "no_depth");
             return Halt(DlssState::eWaitingMotion, "no_proven_motion");
         }
-        held_ = 0;
         if (in.away) {
             // placehold.1: before the sizes, which are the finished picture's here and not the run's.
             waitsOnTaa_ = true;
-            if (running_ && awayHeld_ < kDlssHoldFrames) {
-                ++awayHeld_;
+            if (running_ && held_ < kDlssHoldFrames) {
+                ++held_;
                 ++holds_;
                 return {DlssState::eRunning, quality_, false, false, "held_no_pass"};
             }
             return Halt(DlssState::eWarming, "pass_missing", quality_);
         }
-        awayHeld_ = 0;
         DlssQuality quality = DlssQualityFor(in.inputWidth, in.inputHeight, in.outputWidth, in.outputHeight);
         const bool dynamic = in.range.Contains(in.inputWidth, in.inputHeight) && in.rangeQuality != DlssQuality::eNone;
         if (quality != DlssQuality::eNone && dynamic) quality = in.rangeQuality;
@@ -3208,15 +3206,15 @@ public:
             waitsOnTaa_ = true;
             // takeover.2: held for a few frames, as without depth (kDlssHoldFrames). The pass runs for a frame or two where it
             // was not seen the frame before, and each of those cost a warm-up and DLSS's history.
-            if (running_ && keptHeld_ < kDlssHoldFrames && quality == quality_ && in.inputWidth == inputWidth_
+            if (running_ && held_ < kDlssHoldFrames && quality == quality_ && in.inputWidth == inputWidth_
                 && in.inputHeight == inputHeight_ && in.outputWidth == outputWidth_ && in.outputHeight == outputHeight_) {
-                ++keptHeld_;
+                ++held_;
                 ++holds_;
                 return {DlssState::eRunning, quality_, false, false, "held_game_taa"};
             }
             return Halt(DlssState::eWarming, "game_taa_kept", quality);
         }
-        keptHeld_ = 0;
+        held_ = 0;
         const bool compatible = dynamic && in.range.Contains(inputWidth_, inputHeight_);
         if (quality_ != quality || in.outputWidth != outputWidth_ || in.outputHeight != outputHeight_
             || (!compatible && (in.inputWidth != inputWidth_ || in.inputHeight != inputHeight_))) {
@@ -3247,7 +3245,7 @@ public:
     // The evaluation failed or its image could not be shown: the frames that follow warm up again.
     void Stop() noexcept
     {
-        good_ = held_ = keptHeld_ = awayHeld_ = 0;
+        good_ = held_ = 0;
         running_ = waitsOnTaa_ = false;
     }
     // Frames held by kDlssHoldFrames since the gate was made, and in the current streak.
@@ -3268,13 +3266,13 @@ public:
 private:
     DlssStep Halt(DlssState state, const char* why, DlssQuality quality = DlssQuality::eNone) noexcept
     {
-        good_ = held_ = keptHeld_ = awayHeld_ = 0;
+        good_ = held_ = 0;
         running_ = false;
         return {state, quality, false, false, why};
     }
 
     DlssQuality quality_ = DlssQuality::eNone;
-    uint32_t good_ = 0, mixedStops_ = 0, held_ = 0, keptHeld_ = 0, awayHeld_ = 0;
+    uint32_t good_ = 0, mixedStops_ = 0, held_ = 0;
     uint64_t holds_ = 0;
     uint32_t inputWidth_ = 0, inputHeight_ = 0, outputWidth_ = 0, outputHeight_ = 0;
     bool running_ = false, waitsOnTaa_ = false;
