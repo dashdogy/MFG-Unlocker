@@ -2,6 +2,7 @@
 // creation and its status, and the DLSS output rate from DLSS-G's own
 // presented-frame count. Deterministic; no GPU, window or game.
 #include "present_counter.h"
+#include "ui_dynamic_mfg.h"
 #include "vsync_control.h"
 #include <dxgi.h>
 #include <cstdio>
@@ -143,6 +144,19 @@ vsync_control::Submission PresentOnce(uint32_t interval, uint32_t flags, bool ad
     const auto present = vsync_control::BeforeApplicationPresent(interval, flags, true, added);
     vsync_control::AfterApplicationPresent(present, S_OK);
     return present;
+}
+
+void ReflexLimitCases()
+{
+    using ui_dynamic_mfg::ReflexEditorFps;
+    int fps = ReflexEditorFps(75, 120, false);
+    Check(fps == 75 && ReflexEditorFps(0, fps, false) == 75, "re-enabling the limit restores the latest saved cap");
+    fps = ReflexEditorFps(90, fps, false);
+    Check(fps == 90, "an idle FPS editor follows a live settings change");
+    fps = ReflexEditorFps(90, fps + 10, true);
+    fps = ReflexEditorFps(90, fps + 10, true);
+    Check(fps == 110, "the saved limit cannot overwrite a drag on its release frame");
+    Check(ReflexEditorFps(90, fps, false) == 90, "a rejected edit returns to the saved cap");
 }
 
 void DefaultCases()
@@ -327,6 +341,7 @@ int main()
 {
     VsyncCases();
     DefaultCases();
+    ReflexLimitCases();
     TelemetryCases();
     std::printf("vulkan_menu_status checks=%u failures=%u\n", gChecks, gFailures);
     return gFailures ? 1 : 0;

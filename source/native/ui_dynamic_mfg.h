@@ -7,6 +7,13 @@ namespace ui_dynamic_mfg
 {
 enum class Availability { Checking, Unavailable, Supported };
 
+// Off remembers the last custom limit. A drag still needs its edited value on the release frame,
+// before the new setting is saved. Otherwise use the same saved FPS as the checkbox and readout.
+constexpr int ReflexEditorFps(int saved, int custom, bool wasActive) noexcept
+{
+    return saved > 0 && !wasActive ? saved : custom;
+}
+
 inline Availability Classify(const MfgUnlockReShadeSnapshot& state) noexcept
 {
     // These public Streamline APIs predate eDynamic and its state field:
