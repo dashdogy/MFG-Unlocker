@@ -1790,6 +1790,9 @@ msgstr "Game Vulkan trên chuỗi hiển thị DirectX 12"
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "Game DirectX 11 trên chuỗi hiển thị DirectX 12"
 
+msgid "The game's frame generation runtime controls presentation. To try scene feed, turn off frame generation in the game and restart it."
+msgstr "Hệ thống tạo khung hình của trò chơi đang kiểm soát việc hiển thị. Để thử tính năng cấp dữ liệu cảnh, hãy tắt tính năng tạo khung hình trong trò chơi rồi khởi động lại trò chơi."
+
 msgid "Waiting for a frame generator"
 msgstr "Đang chờ bộ tạo khung hình"
 

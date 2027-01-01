@@ -6936,6 +6936,15 @@ void TestPrivateRuntime()
 // startnote.1: which failed starts the menu reports as such, instead of asking for the Streamline files.
 void TestStartNote()
 {
+    // Lies of P (#292): its own generator created the only chain. No DLSS-G start was attempted.
+    CHECK(GameOwnsChain(Seat::eNone, "game_frame_generation"));
+    CHECK(!GameOwnsChain(Seat::eDlssg, "game_frame_generation"));
+    CHECK(!GameOwnsChain(Seat::eXemfg, "game_frame_generation"));
+    CHECK(!GameOwnsChain(Seat::eNone, "game_frame_generation_off"));
+    CHECK(!GameOwnsChain(Seat::eNone, "picture_format_changed"));
+    CHECK(!GameOwnsChain(Seat::eNone, "no_folder"));
+    CHECK(!GameOwnsChain(Seat::eNone, ""));
+    CHECK(!GameOwnsChain(Seat::eNone, nullptr));
     CHECK(StartNoteFor("", "driver_needs_model_0x20") == StartNote::eDriver);   // AC Valhalla, RTX 4070, 617.14
     CHECK(StartNoteFor("", "driver_needs_model_0x6") == StartNote::eDriver);
     CHECK(StartNoteFor("", "dlssg_unsupported_0x20") == StartNote::eFailed);

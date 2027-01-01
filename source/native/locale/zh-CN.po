@@ -1791,6 +1791,9 @@ msgstr "Vulkan 游戏运行在 DirectX 12 呈现链上"
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "DirectX 11 游戏运行在 DirectX 12 呈现链上"
 
+msgid "The game's frame generation runtime controls presentation. To try scene feed, turn off frame generation in the game and restart it."
+msgstr "游戏自身的帧生成运行时正在控制画面输出。要尝试使用场景馈送，请在游戏内关闭帧生成，然后重启游戏。"
+
 msgid "Waiting for a frame generator"
 msgstr "正在等待帧生成器"
 

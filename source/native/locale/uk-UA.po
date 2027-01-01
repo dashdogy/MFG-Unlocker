@@ -1790,6 +1790,9 @@ msgstr "Гра на Vulkan через ланцюжок показу DirectX 12"
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "Гра на DirectX 11 через ланцюжок показу DirectX 12"
 
+msgid "The game's frame generation runtime controls presentation. To try scene feed, turn off frame generation in the game and restart it."
+msgstr "Виведенням кадрів керує система генерації кадрів гри. Щоб спробувати подачу сцени, вимкніть генерацію кадрів у грі й перезапустіть її."
+
 msgid "Waiting for a frame generator"
 msgstr "Очікування генератора кадрів"
 

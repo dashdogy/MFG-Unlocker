@@ -1790,6 +1790,9 @@ msgstr "DirectX 12 sunum zincirinde Vulkan oyunu"
 msgid "DirectX 11 game on a DirectX 12 presentation chain"
 msgstr "DirectX 12 sunum zincirinde DirectX 11 oyunu"
 
+msgid "The game's frame generation runtime controls presentation. To try scene feed, turn off frame generation in the game and restart it."
+msgstr "Görüntü sunumunu oyunun kare oluşturma sistemi yönetiyor. Sahne beslemesini denemek için oyunda kare oluşturmayı kapatıp oyunu yeniden başlatın."
+
 msgid "Waiting for a frame generator"
 msgstr "Kare oluşturucu bekleniyor"
 
