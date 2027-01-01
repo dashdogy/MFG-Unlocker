@@ -84,6 +84,14 @@ DLSS Frame Generation:
 - Or replace the game's `nvngx_dlssg.dll` with version 310.7 or newer. Some
   launchers put the original file back when they check the game's files.
 
+Another reason for 2x on RTX 40 is a running DLSS-G feature with no
+identified provider. In [Control Resonant](https://github.com/dashdogy/MFG-Unlocker/issues/290),
+the log showed `routeFailure=8` even after frame generation started.
+If no provider is ready, MFG Unlocker limits the game's public frame count
+to 2x while it can confirm this state. A single `routeFailure=8` during
+startup is normal. Include the log and status file from the same run if it
+persists during play.
+
 ## The game hides Frame Generation on RTX 30 or RTX 20
 
 Some games remove their DLSS Frame Generation option on RTX 30 and RTX 20

@@ -1,6 +1,7 @@
 // GitHub issue 149 follow-up: the RTX 40 2X hold (ada_gate_hold.h). A game's old nvngx_dlssg.dll (no multi-frame
 // check) beside NVIDIA's OTA 310.x (check restored): a mid-game inspection of the old file must not hold 2X again.
 #include "ada_gate_hold.h"
+#include "fg_lifetime_tracker.h"
 #include "universal_route_policy.h"
 
 #include <iostream>
@@ -24,6 +25,53 @@ constexpr bool kMissing = true, kHasCheck = false;
 
 int main()
 {
+    {
+        // #290, RTX 4090: the wrapper accepted 2X, the runtime finished an FG Create, but
+        // no provider was selected. Its next 4X request and its advertised 6X must stay at 2X.
+        Hold hold;
+        fg_lifetime::Tracker<> tracker;
+        ada_gate_hold::PublicRoute route{};
+        route.wrapperPatched = true;
+        const auto limit = [&](uint32_t generated) {
+            route.lifetime = tracker.Read();
+            return hold.Limit(route).Generated(generated);
+        };
+        Check(limit(5) == 5, "ordinary startup before a feature exists");
+        tracker.BeginCreate();
+        route.unresolvedCreate = true;
+        tracker.Created(0, 7);
+        Check(limit(5) == 5, "allow a nested provider to establish the route before Create returns");
+        tracker.EndCreate();
+        Check(limit(3) == 1, "unresolved live feature caps a public 4X request");
+        Check(limit(5) == 1, "the game's public maximum agrees with the 2X limit");
+        Check(limit(0) == 0 && limit(1) == 1, "zero and one generated frame stay unchanged");
+        route.providerSelected = true;
+        Check(limit(5) == 5, "a selected provider keeps its own decision");
+        route.providerSelected = false;
+        route.providerReady = true;
+        Check(limit(5) == 5, "a ready provider needs no fallback");
+        route.providerReady = false;
+        route.otherGenerator = true;
+        Check(limit(5) == 5, "replacement generators retain their range");
+        route.otherGenerator = false;
+        route.wrapperPatched = false;
+        Check(limit(5) == 5, "the game's unmodified wrapper retains control");
+        route.wrapperPatched = true;
+        route.unresolvedCreate = false;
+        Check(limit(5) == 5, "an unseen runtime Create cannot establish the case");
+        route.unresolvedCreate = true;
+        tracker.BeginCreate();
+        tracker.Created(1, 8);
+        tracker.EndCreate();
+        Check(limit(5) == 5, "no guess when more than one feature is live");
+        tracker.Released(1, 8);
+        Check(limit(2) == 1, "the sole unresolved feature is held again");
+        tracker.Released(0, 7);
+        Check(limit(5) == 5, "next feature starts with a clean decision");
+        tracker.ObserveProviderCreate();
+        tracker.Created(0, 9);
+        Check(limit(5) == 5, "inexact lifetime tracking does not establish the case");
+    }
     {
         // The reported order: old file, OTA (check restored), old file again, Create on OTA, old file mid-game.
         Hold hold;
