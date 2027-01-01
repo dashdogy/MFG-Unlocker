@@ -120,6 +120,7 @@ bool gRrPresetSaveFailed = false;
 int gVsyncMode = 0;
 int gReflexFrameLimitFps = 0;
 int gReflexCustomLimitFps = 120;
+bool gReflexLimitEditing = false;
 bool gPresentationSaveFailed = false;
 bool gPresetSaveFailed = false;
 bool gDynamicExperimental56 = false;
@@ -3524,7 +3525,10 @@ void PresentationControlRows(const MfgUnlockReShadeSnapshot& snapshot, bool stat
     {
         gVsyncMode = static_cast<int>(snapshot.vsyncMode);
         gReflexFrameLimitFps = static_cast<int>(snapshot.reflexFrameLimitFps);
+        gReflexCustomLimitFps = ui_dynamic_mfg::ReflexEditorFps(
+            gReflexFrameLimitFps, gReflexCustomLimitFps, gReflexLimitEditing);
     }
+    gReflexLimitEditing = false;
     const int previousLimit = gReflexFrameLimitFps;
     const int previousVsync = gVsyncMode;
     bool changed = false;
@@ -3557,6 +3561,7 @@ void PresentationControlRows(const MfgUnlockReShadeSnapshot& snapshot, bool stat
     {
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6.0f);
         ImGui::DragInt("##reflexlimitfps", &gReflexCustomLimitFps, 1.0f, 1, 1000, "%d FPS");
+        gReflexLimitEditing = ImGui::IsItemActive();
         if (ImGui::IsItemDeactivatedAfterEdit() && !dynamic)
         {
             gReflexCustomLimitFps = std::clamp(gReflexCustomLimitFps, 1, 1000);
@@ -3587,6 +3592,7 @@ void PresentationControlRows(const MfgUnlockReShadeSnapshot& snapshot, bool stat
         if (!saved)
         {
             gReflexFrameLimitFps = previousLimit;
+            gReflexCustomLimitFps = ui_dynamic_mfg::ReflexEditorFps(previousLimit, gReflexCustomLimitFps, false);
             gVsyncMode = previousVsync;
         }
     }
