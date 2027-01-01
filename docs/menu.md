@@ -201,7 +201,11 @@ it runs, otherwise Super Resolution's (J, K, L, M). Next and Previous start
 again after the last preset, and the tab shows which one the keys change. The
 DLSS 5 tab's **Hold to show original** key is listed there too. The keys work
 with the menu open or closed and still reach the game, so a combination avoids
-the game's own keys. A short note at the top of the screen shows what a key
+the game's own keys. Hold the modifiers before pressing the shortcut key.
+For example, if you bind both **F8** and **Ctrl+F8**, releasing Ctrl while
+holding F8 will not trigger the other action.
+
+A short note at the top of the screen shows what a key
 changed; the tab can turn it off. Every action starts unbound. The tab is part
 of MFG Unlocker's own menu, not the one in OptiScaler's.
 
