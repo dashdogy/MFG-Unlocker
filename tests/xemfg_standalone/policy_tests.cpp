@@ -566,6 +566,26 @@ void Rates()
     CHECK(LimitIntervalUs(117) == 8547);
     CHECK(LimitIntervalUs(60) == 16667);
     CHECK(LimitIntervalUs(1) == 1000000);
+    // Both hosts report the manual limit alongside the active Dynamic target.
+    xess_ui::State limit{};
+    limit.xemfgFpsLimit = 120;
+    CHECK(xess_ui::XemfgOutputLimit(limit, 120) == 0);
+    limit.xemfgFpsLimited = TRUE;
+    limit.xemfgDynamicActive = TRUE;
+    limit.xemfgDynamicTargetMilli = 90000;
+    CHECK(xess_ui::XemfgOutputLimit(limit, 120) == 120); // a target alone doesn't cap
+    limit.xemfgDynamicCap = TRUE;
+    CHECK(xess_ui::XemfgOutputLimit(limit, 120) == 90);
+    CHECK(xess_ui::XemfgOutputLimit(limit, 100) == 0); // awaiting a new manual limit
+    limit.xemfgDynamicTargetMilli = 119880;
+    CHECK(xess_ui::XemfgOutputLimit(limit, 120) == 120);
+    limit.xemfgDynamicTargetMilli = 140000;
+    CHECK(xess_ui::XemfgOutputLimit(limit, 120) == 0);
+    limit.xemfgDynamicTargetMilli = 0;
+    CHECK(xess_ui::XemfgOutputLimit(limit, 120) == 0);
+    limit.xemfgDynamicActive = FALSE;
+    limit.xemfgDynamicTargetMilli = 90000;
+    CHECK(xess_ui::XemfgOutputLimit(limit, 120) == 0);
     // pacerfix.2: the automatic output cap under V-Sync (refresh - refresh^2/3600, whole FPS rounded down after 0.01 of
     // slack); none without a refresh period or outside 23-1000 Hz.
     CHECK(AutoCapFps(0) == 0);
