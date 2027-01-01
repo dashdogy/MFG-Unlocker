@@ -5,6 +5,23 @@
 
 namespace ui_dynamic_mfg
 {
+// A drag can span several fresh snapshots. Preserve its value through the
+// release frame without putting an uncommitted target into mode requests.
+struct TargetEdit
+{
+    int value = 0;
+    int lastActive = -2;
+
+    void Begin(int saved, int frame) noexcept
+    {
+        if (lastActive != frame - 1) value = saved;
+    }
+    void End(int frame, bool active) noexcept
+    {
+        lastActive = active ? frame : -2;
+    }
+};
+
 enum class Availability { Checking, Unavailable, Supported };
 
 inline Availability Classify(const MfgUnlockReShadeSnapshot& state) noexcept

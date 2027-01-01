@@ -192,8 +192,8 @@ in decimal, for example `ToggleKey=45` for Insert or `ToggleKey=119` for F8.
 
 The **Keybinds** tab binds keys to more actions, with or without Ctrl, Shift or
 Alt: **Raise multiplier** and **Lower multiplier** (one step through the modes
-the Mode list offers), **Dynamic on/off**, **Follow game**, **Off** (RTX 30 and
-RTX 20), **2x** to **6x**, **FPS readout on/off** and **Pin panel**. With XeMFG
+the Mode list offers), **Dynamic on/off**, **Follow game**, **Off**,
+**2x** to **6x**, **FPS readout on/off** and **Pin panel**. With XeMFG
 standalone the frame generation keys set XeMFG's mode. **Next preset**,
 **Previous preset** and **Game / driver default** change the preset of the DLSS
 the game runs, like the menu's preset row: Ray Reconstruction's (D, E, F) while
@@ -204,6 +204,10 @@ with the menu open or closed and still reach the game, so a combination avoids
 the game's own keys. A short note at the top of the screen shows what a key
 changed; the tab can turn it off. Every action starts unbound. The tab is part
 of MFG Unlocker's own menu, not the one in OptiScaler's.
+
+The DLSS frame generation keys start from the latest saved mode and keep
+its Dynamic target. If a menu change fails to save, you can retry the same
+selection with its key.
 
 The keys are saved under `[Keybinds]` in the same file, one line per action:
 `RaiseMultiplier`, `LowerMultiplier`, `Dynamic`, `FollowGame`, `Off`, `Mode2x`

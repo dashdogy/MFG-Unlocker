@@ -1402,6 +1402,19 @@ void PersistSettings(reshade::api::effect_runtime* runtime)
         "GeneratedOnlyDebug", gGeneratedOnlyDebug);
 }
 
+// The saved request can change after initialization, even with the menu
+// closed. A rejected menu selection must not become the next key's starting mode.
+void SyncModeControls(const MfgUnlockReShadeSnapshot& snapshot)
+{
+    gFollowGameMode = snapshot.followGameMode != FALSE;
+    gMultiplier = static_cast<int>(snapshot.desiredMultiplier);
+    gDynamicMode = snapshot.dynamicMode != FALSE;
+    gDynamicTargetFrameRate = static_cast<int>(snapshot.dynamicTargetFrameRate);
+    gDynamicLockToRefreshRate = gDynamicTargetFrameRate == 0;
+    if (!gDynamicLockToRefreshRate)
+        gDynamicCustomTargetFrameRate = std::clamp(gDynamicTargetFrameRate, 1, 1000);
+}
+
 void ApplySettings(reshade::api::effect_runtime* runtime, bool persist)
 {
     MfgUnlockReShadeSnapshot capacity{};
@@ -1459,9 +1472,7 @@ void LoadSettings()
     }
     if (snapshotLoaded)
     {
-        gFollowGameMode = snapshot.followGameMode != FALSE;
-        gMultiplier = static_cast<int>(snapshot.desiredMultiplier);
-        gDynamicMode = snapshot.dynamicMode != FALSE;
+        SyncModeControls(snapshot);
         gDlssgPreset = static_cast<int>(snapshot.dlssgPresetRequested);
         gDlssSrPreset = dlss_sr::IsValidSelection(snapshot.dlssSr.presetRequested)
             ? snapshot.dlssSr.presetRequested : dlss_sr::kGameOrDriver;
@@ -1470,15 +1481,8 @@ void LoadSettings()
         gDlss5=snapshot.dlss5;
         gVsyncMode = static_cast<int>(snapshot.vsyncMode);
         gReflexFrameLimitFps = static_cast<int>(snapshot.reflexFrameLimitFps);
-        gDynamicTargetFrameRate = static_cast<int>(
-            snapshot.dynamicTargetFrameRate);
         if (gReflexFrameLimitFps > 0) gReflexCustomLimitFps = gReflexFrameLimitFps;
-        gDynamicLockToRefreshRate = gDynamicTargetFrameRate == 0;
-        if (!gDynamicLockToRefreshRate)
-        {
-            gDynamicCustomTargetFrameRate = gDynamicTargetFrameRate;
-        }
-        else
+        if (gDynamicLockToRefreshRate)
         {
             reshade::get_config_value(nullptr, kConfigSection,
                 "DynamicCustomTargetFrameRate",
@@ -4999,21 +5003,31 @@ bool DlssSizeSlider(const char* id, int& percent, int least)
     return changed;
 }
 
+bool EditDynamicTarget(const char* id, ui_dynamic_mfg::TargetEdit& edit)
+{
+    ControlRow(T("Dynamic target"));
+    const bool changed = ImGui::Checkbox(l10n::Label("Display refresh rate"), &gDynamicLockToRefreshRate);
+    if (gDynamicLockToRefreshRate) return changed;
+    ControlRow(T("Target FPS"));
+    const int frame = ImGui::GetFrameCount();
+    edit.Begin(gDynamicCustomTargetFrameRate, frame);
+    ImGui::DragInt(id, &edit.value, 1.0f, 1, 1000, "%d FPS");
+    // Losing status or Dynamic support also deactivates the slider.
+    const bool disabled = (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled) != 0;
+    edit.End(frame, !disabled && ImGui::IsItemActive());
+    if (disabled || !ImGui::IsItemDeactivatedAfterEdit()) return changed;
+    gDynamicCustomTargetFrameRate = std::clamp(edit.value, 1, 1000);
+    return true;
+}
+
 // dlssquality.10: the dynamic mode's rows. Its target is Dynamic MFG's own, the same control in both places.
 void DlssDynamicRows()
 {
     // XeMFG's Dynamic MFG has a target of its own, on its page: that one counts then.
     if (!(gXessUi.xemfgStandalone && gXessUi.xemfgDynamic))
     {
-        bool changed = false;
-        ControlRow(T("Dynamic target"));
-        changed |= ImGui::Checkbox(l10n::Label("Display refresh rate"), &gDynamicLockToRefreshRate);
-        if (!gDynamicLockToRefreshRate)
-        {
-            ControlRow(T("Target FPS"));
-            ImGui::DragInt("##dlssdynamictarget", &gDynamicCustomTargetFrameRate, 1.0f, 1, 1000, "%d FPS");
-            changed |= ImGui::IsItemDeactivatedAfterEdit();
-        }
+        static ui_dynamic_mfg::TargetEdit edit;
+        const bool changed = EditDynamicTarget("##dlssdynamictarget", edit);
         HelpMarker(T("The frame rate on screen to hold, the same target as Dynamic MFG's. With frame generation the multiplier "
             "comes first: the resolution only drops when the highest multiplier cannot reach the target, or when the game "
             "itself renders fewer than 24 frames per second. It comes back first as well. With a fixed multiplier only the resolution changes."));
@@ -7108,6 +7122,7 @@ bool KeybindModes(const MfgUnlockReShadeSnapshot& snapshot, bool xemfg, keybinds
     offered.dynamic = ui_dynamic_mfg::Classify(snapshot) == ui_dynamic_mfg::Availability::Supported;
     offered.lowest = 1;   // fgoff.1: Off on every GPU
     offered.highest = std::clamp(static_cast<int>(snapshot.safeMaximumMultiplier), 2, 6);
+    SyncModeControls(snapshot);
     current = {gFollowGameMode, gDynamicMode, gMultiplier};
     return true;
 }
@@ -7657,6 +7672,7 @@ void DrawSettings(reshade::api::effect_runtime* runtime)
 
     // A status protocol from another build makes every value below unreliable.
     const bool protocolMismatch = snapshot.statusProtocolVersion != MFG_STATUS_VERSION_NUMBER;
+    if (!statusStale && !protocolMismatch) SyncModeControls(snapshot);
     if (protocolMismatch)
         Note(Tone::Bad, T("Restart with the matching single-module build. "
             "The current status protocol is older than this UI expects."));
@@ -7781,16 +7797,8 @@ void DrawSettings(reshade::api::effect_runtime* runtime)
             if (!gFollowGameMode && gDynamicMode)
             {
                 ImGui::BeginDisabled(!dynamicSupported);
-                ControlRow(T("Dynamic target"));
-                if (ImGui::Checkbox(l10n::Label("Display refresh rate"), &gDynamicLockToRefreshRate))
-                    settingsChanged = true;
-                if (!gDynamicLockToRefreshRate)
-                {
-                    ControlRow(T("Target FPS"));
-                    ImGui::DragInt("##dynamictarget", &gDynamicCustomTargetFrameRate, 1.0f, 1, 1000, "%d FPS");
-                    if (ImGui::IsItemDeactivatedAfterEdit())
-                        settingsChanged = true;
-                }
+                static ui_dynamic_mfg::TargetEdit edit;
+                settingsChanged |= EditDynamicTarget("##dynamictarget", edit);
                 // dmfgmax.1: the most frames Dynamic may use, as XeMFG's "Up to" and the NVIDIA app's RTX 50 limit.
                 // With none saved it shows the NVIDIA app's limit the plug-in read, else the highest mode.
                 if (BackendUsesNativeFile())
