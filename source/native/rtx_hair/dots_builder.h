@@ -105,7 +105,7 @@ private:
     enum class Why { eGrowth, eIdle, eMerged };
     void Retire(Vertices& vertices, Why why);
     bool Allocate(Vertices& vertices, uint64_t bytes, uint64_t granularity);
-    uint64_t Largest(int kind) const;
+    uint64_t Largest(int kind, const Pool* replaced = nullptr) const;
     // The inputs with every LSS geometry replaced by DOTS triangles at `vertices` (+ its
     // offset); `layouts` receives the LSS geometries in order.
     bool Translate(const nvapi::BuildInputsEx& inputs, D3D12_GPU_VIRTUAL_ADDRESS vertices, std::vector<nvapi::GeometryDescEx>& geometries,
