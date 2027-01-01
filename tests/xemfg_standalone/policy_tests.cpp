@@ -597,6 +597,44 @@ uint32_t RunDynamic(DynamicFrames& dynamic, const DynamicSettings& s, double gam
     return frames;
 }
 
+void DynamicCapChange()
+{
+    // 22 ms of work per real frame: 3x reaches 120 FPS but 2x only reaches 91.
+    // A failed 2x probe backs off. At 80 FPS the same game can now use 2x.
+    DynamicSettings s;
+    s.enabled = s.targetAsCap = true;
+    s.maxFrames = 3;
+    s.targetFps = 120;
+    DynamicFrames controller;
+    DynamicFrames::Frame f;
+    f.frames = 3;
+    const auto step = [&] {
+        f.frameMs = std::max(22.0, 1000.0 * f.frames / DynamicTargetFps(s, f.refreshFps));
+        f.sleepMs = f.frameMs - 22.0;
+        f.nowMs += f.frameMs;
+        f.frames = controller.Update(f, s);
+    };
+    while (f.frames == 3 && f.nowMs < 20000.0) step();
+    CHECK(f.frames == 2);
+    while (f.frames == 2 && f.nowMs < 22000.0) step();
+    CHECK(f.frames == 3);
+    const auto blocked = controller;
+    const auto before = f;
+    const auto after = [&](uint32_t target, uint32_t limit, double refresh) {
+        controller = blocked;
+        f = before;
+        f.refreshFps = refresh;
+        s.targetFps = target;
+        s.limitFps = limit;
+        while (f.nowMs < before.nowMs + 5000.0) step();
+        return f.frames;
+    };
+    CHECK(after(80, 0, 144.0) == 2 && controller.CapFps() == 80.0);
+    CHECK(after(120, 80, 144.0) == 2 && controller.CapFps() == 80.0);
+    CHECK(after(0, 0, 75.0) == 2 && controller.CapFps() == 73.0);
+    CHECK(after(120, 144, 144.0) == 3 && controller.CapFps() == 120.0);
+}
+
 void Dynamic()
 {
     // The target: the one set, at most the FPS limit; else the limit; else just under the refresh rate.
@@ -613,6 +651,7 @@ void Dynamic()
     CHECK(DynamicTargetFps(s, 120.0) == 117.0);
     s.limitFps = 0;
     CHECK(DynamicTargetFps(s, 120.0) == 200.0);
+    DynamicCapChange();
 
     // A light game (100 real fps, frames free) and a 116 target: from 6X the count comes down; nearest is 1X (100 against
     // 200 at 2X), or 2X without 1X.

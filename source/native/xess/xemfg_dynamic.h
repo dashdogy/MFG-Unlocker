@@ -71,6 +71,7 @@ public:
             if (active_) Reset();
             return uint32_t(targetCount + 1);
         }
+        const double previousTarget = target_;
         refresh_ = f.refreshFps;
         target_ = DynamicTargetFps(s, f.refreshFps);
         const bool cap = s.targetAsCap && target_ > 0.0 && targetCount > 1;
@@ -96,7 +97,9 @@ public:
 
         int count = current;
         if (cap) {
-            if (!capActive_) cap_.Reset();
+            // A failed step down can block another for a minute. Its evidence and
+            // any trial still in flight belong to the old effective cap.
+            if (!capActive_ || target_ != previousTarget) cap_.Reset();
             count = cap_.Update({f.nowMs, f.frameMs, f.sleepMs, target_, targetCount, count1});
             static constexpr const char* kCapReasons[] = {"", "up", "down", "try down", "undo"};
             reason_ = kCapReasons[std::clamp(int(cap_.LastReason()), 0, 4)];

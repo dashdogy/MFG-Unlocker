@@ -61,7 +61,11 @@ The corresponding setting is `"xemfgBlockHudless": true` in
 **Dynamic** changes the frame count every game frame so XeMFG's frame rate
 follows the **Dynamic target** (the FPS limit when one is set, otherwise just
 under the display's refresh rate, or a value you set), up to the **Up to**
-count. **Rounding** picks the count closest to the target, the fewest that
+count. If you use the target as a cap, changing the cap lets Dynamic
+reassess the frame count without waiting for a failed attempt at the old
+cap to expire.
+
+**Rounding** picks the count closest to the target, the fewest that
 reach it, or the most that stay under it. **Allow 1X** lets it turn frame
 generation off, and **Use target as cap** holds the frame rate at the target
 with the FPS limit.
