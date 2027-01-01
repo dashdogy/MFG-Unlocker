@@ -147,7 +147,10 @@ view.
 
 **From mods** adds the DLSS 5 looks that RenoDX or OptiScaler saved for the game
 as presets. MFG Unlocker only reads their files, and its own DLSS 5 stands aside
-while one of them runs it.
+while one of them runs it. If another mod takes over or the menu loses contact
+with the backend, DLSS 5 controls lock. Unfinished slider edits and pending
+**Hold to show original** key changes are cancelled. You can retry them once
+the controls are available again.
 
 **Resolution Scale** is the share of the hook method's resolution that the
 network processes. **Auto** lowers it when DLSS 5 takes more than about a
