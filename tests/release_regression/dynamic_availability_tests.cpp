@@ -100,13 +100,35 @@ int main()
     view.appliedRevision=7;
     running(view,2,"the same window reads again once applied");
 
-    // dmfgmax.1/.2: NVIDIA Dynamic MFG's limit, answered to sl.dlss_g's startup read of DRS 0x10562D0F (always: the
-    // choice, else the driver's value, else 5 = none) and then changed live in the plug-in's copy.
     auto verify=[&](bool passed, const char* reason) {
         ++checks;
         std::printf("%s %s\n",passed?"PASS":"FAIL",reason);
         if(!passed) ++failures;
     };
+    TargetEdit target;
+    target.Begin(75,1);
+    verify(target.value==75,"start with the saved Dynamic target");
+    target.value=90;
+    target.End(1,true);
+    target.Begin(75,2);
+    verify(target.value==90,"a fresh snapshot does not interrupt the drag");
+    target.value=96;
+    target.End(2,true);
+    target.Begin(75,3);
+    target.End(3,false);
+    verify(target.value==96,"the release frame still has the edited target");
+    target.Begin(75,4);
+    verify(target.value==75,"a refused target change returns to the saved request");
+    target.End(4,false);
+    target.Begin(120,5);
+    verify(target.value==120,"an external target change reaches the idle control");
+    target.value=144;
+    target.End(5,true);
+    target.Begin(120,8);
+    verify(target.value==120,"hiding the row discards an unfinished edit");
+
+    // dmfgmax.1/.2: NVIDIA Dynamic MFG's limit, answered to sl.dlss_g's startup read of DRS 0x10562D0F (always: the
+    // choice, else the driver's value, else 5 = none) and then changed live in the plug-in's copy.
     namespace dmax=dynamic_max_policy;
     verify(dmax::kSettingId==0x10562D0Fu,"the limit key is sl.dlss_g's Dynamic multi-frame count max");
     verify(dmax::Normalize(0)==0 && dmax::Normalize(1)==0 && dmax::Normalize(7)==0 && dmax::Normalize(2)==2
