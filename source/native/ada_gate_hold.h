@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fg_lifetime_tracker.h"
 #include <atomic>
 #include <mutex>
 
@@ -24,6 +25,25 @@ enum class Change
     eLifted, // the hold is lifted
 };
 
+// #290: the public wrapper can already offer 6X although a successful
+// runtime Create selected no DLSS-G provider. On RTX 40, only hold that
+// unresolved feature once Create (including any nested provider) finished.
+struct PublicRoute
+{
+    bool wrapperPatched{};
+    bool unresolvedCreate{};
+    bool providerSelected{};
+    bool providerReady{};
+    bool otherGenerator{};
+    fg_lifetime::Snapshot lifetime{};
+};
+
+struct PublicLimit
+{
+    bool twoX{};
+    constexpr uint32_t Generated(uint32_t count) const noexcept { return twoX && count > 1 ? 1u : count; }
+};
+
 class Hold
 {
 public:
@@ -44,6 +64,14 @@ public:
 
     // Read on every DLSS-G state and options call: lock-free.
     bool Held() const noexcept { return held_.load(std::memory_order_acquire); }
+
+    PublicLimit Limit(const PublicRoute& route) const noexcept
+    {
+        const auto& live = route.lifetime;
+        return {Held() || (route.wrapperPatched && route.unresolvedCreate && !route.providerSelected
+            && !route.providerReady && !route.otherGenerator && live.exact && !live.createsInFlight
+            && live.liveFeatures == 1)};
+    }
 
 private:
     std::mutex lock_;

@@ -1071,6 +1071,30 @@ bool AdaProviderWithoutGate() noexcept
     return gpu_dispatch::IsAda() && gAdaGateHold.Held();
 }
 
+ada_gate_hold::PublicLimit AdaPublicLimit(const ControlRouteRecord* calling = nullptr) noexcept
+{
+    if (!gpu_dispatch::IsAda()) return {};
+    ada_gate_hold::PublicRoute route{};
+    route.providerSelected = gActiveNgxProviderBase.load(std::memory_order_acquire) != 0;
+    if (route.providerSelected) return gAdaGateHold.Limit(route);
+
+    // A pending route is normal at startup. Once a live feature exists, a wrapper
+    // with its own clamp lifted must not be the only evidence of MFG support (#290).
+    const auto* active = ActiveControlRoute();
+    if (!active || (calling && calling != active) || !active->structureCompatible.load(std::memory_order_acquire))
+        return gAdaGateHold.Limit(route);
+    route.wrapperPatched = active->wrapperPatched.load(std::memory_order_acquire);
+    // The public setter accepted a request without a known pipeline and a runtime
+    // FG Create has been observed. Do not infer either from a pending getter.
+    route.unresolvedCreate = gPipelineMayPredateDetour.load(std::memory_order_acquire)
+        && gNgxFrameGenerationCreateCalls.load(std::memory_order_acquire) != 0;
+    route.lifetime = ampere_backend::ReadFrameGenerationLiveness();
+    route.providerReady = gpu_backend::Ready() || gPatchedNgxCandidates.load(std::memory_order_acquire) != 0;
+    route.otherGenerator = optiscaler_host::Detected() || xess_streamline_provider::Wanted()
+        || xess_streamline_provider::Live() != 0;
+    return gAdaGateHold.Limit(route);
+}
+
 void NoteAdaProviderGate(bool missing, const std::wstring& path, ada_gate_hold::Source source) noexcept
 {
     switch (gAdaGateHold.Note(missing, source))
@@ -1101,7 +1125,7 @@ uint32_t SafeMaximumMultiplier() noexcept
         : gpu_dispatch::UsesNativeProgram() ? std::clamp(
             CurrentCapacityDecision().effectiveMaximumMultiplier,
             kMinimumMultiplier, kMaximumMultiplier) : 2u;
-    if (AdaProviderWithoutGate())
+    if (AdaPublicLimit().twoX)
         runtimeMaximum = 2u;
     // RTX 50's unpatched wrapper clamps the count to the provider's own
     // maximum as well; offer no mode above the one the provider reports.
@@ -6886,9 +6910,9 @@ sl::Result PassPublicSet(ControlRouteRecord& route,
         const sl::DLSSGOptions fixed = AmpereFixedOptions(known, true);
         return submit(fixed);
     }
-    else if (AdaProviderWithoutGate())
+    else if (const auto limit = AdaPublicLimit(&route); limit.twoX)
     {
-        // GitHub issue 149: a provider without the count/index check takes one generated frame only.
+        // #149 and #290: a provider without verified multi-frame support takes one generated frame only.
         sl::DLSSGOptions known{};
         const sl::DLSSGOptions* found = nullptr;
         size_t version = 0;
@@ -6897,7 +6921,7 @@ sl::Result PassPublicSet(ControlRouteRecord& route,
         if (!CopySupportedOptions(&options, known, true)) return sl::Result::eErrorInvalidParameter;
         if (known.numFramesToGenerate <= 1)
             return submit(options);
-        known.numFramesToGenerate = 1;
+        known.numFramesToGenerate = limit.Generated(known.numFramesToGenerate);
         return submit(known);
     }
     else
@@ -6906,7 +6930,7 @@ sl::Result PassPublicSet(ControlRouteRecord& route,
     }
 }
 
-// Before the control path is ready, game options pass through unchanged.
+// Before the control path is ready, game requests still respect the public frame-count limits.
 sl::Result PassPublicSetBeforeControl(ControlRouteRecord& route,
     const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options, DlssgChoice& sent) noexcept
 {
@@ -7321,9 +7345,10 @@ sl::Result HandlePublicGetState(uint32_t routeSlot, ControlEntryPath path,
         else
         {
             const auto result = original(viewport, state, options);
-            // GitHub issue 149: the game offers no mode above 2X with a provider that lacks the count/index check.
-            if (AdaProviderWithoutGate() && DlssgStateAvailable(result) && state.structVersion >= sl::kStructVersion2)
-                state.numFramesToGenerateMax = std::min<uint32_t>(state.numFramesToGenerateMax, 1u);
+            // Advertise the same bound as the public setter (#149, #290).
+            if (const auto limit = AdaPublicLimit(route); limit.twoX && DlssgStateAvailable(result)
+                && state.structVersion >= sl::kStructVersion2)
+                state.numFramesToGenerateMax = limit.Generated(state.numFramesToGenerateMax);
             return result;
         }
     };
