@@ -68,6 +68,7 @@ constexpr LONG_PTR kFrameStyle = WS_CAPTION | WS_THICKFRAME;
 constexpr LONG_PTR kFrameExStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE;
 // How often a present looks at the window's client area (Request::outputAtWindow).
 constexpr ULONGLONG kWindowCheckMs = 250;
+constexpr UINT kWindowResizeRetries = 3;
 
 // How often a present asks the game's device for its maximum frame latency (bridgequeue.1).
 constexpr ULONGLONG kLatencyCheckMs = 250;
@@ -964,6 +965,7 @@ private:
         const HRESULT hr = hiddenChain_->ResizeBuffers(count, wantedWidth, wantedHeight, format, flags & ~kHiddenDropped);
         // As a real chain answers: a game that still holds its buffers is told so.
         if (FAILED(hr)) return hr;
+        windowResizeRetries_ = 0;
 
         const DXGI_SWAP_CHAIN_DESC1 before = gameDesc_;
         DXGI_SWAP_CHAIN_DESC1 now{};
@@ -1048,9 +1050,17 @@ private:
         windowChecked_ = now;
         UINT width = 0, height = 0;
         WantedOutput(width, height);
-        if (width == outputWidth_ && height == outputHeight_) return;
-        // A chain that is not ready has its shared texture made again too, as a resize of the game's would.
-        Rebuild(!copyReady_, twin_, gameDesc_.Flags, L"followed the window");
+        // DecideOutput records the requested size even if a layer still holds an old buffer and
+        // ResizeBuffers refuses it. The game need not resize again when that buffer is released.
+        const bool same = width == outputWidth_ && height == outputHeight_;
+        if (same && !windowResizeRetries_) return;
+        // A window-only retry can use the same shared texture. Never retry a failed texture
+        // rebuild or a successful resize that gave us an incompatible presentation buffer.
+        const bool rebuildGame = !copyReady_ && !windowResizeRetries_;
+        const HRESULT hr = Rebuild(rebuildGame, twin_, gameDesc_.Flags, L"followed the window");
+        if (!rebuildGame && !copyReady_ && (hr == DXGI_ERROR_INVALID_CALL || hr == DXGI_ERROR_WAS_STILL_DRAWING))
+            windowResizeRetries_ = same ? windowResizeRetries_ - 1 : kWindowResizeRetries;
+        else windowResizeRetries_ = 0;
     }
 
     // ---- the game's window
@@ -1157,6 +1167,7 @@ private:
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreenDesc_{};
     DXGI_RGBA background_{0.0f, 0.0f, 0.0f, 1.0f};
     UINT sourceWidth_ = 0, sourceHeight_ = 0;
+    UINT windowResizeRetries_ = 0;
     bool waitableAsked_ = false;
     UINT maxLatency_ = 1;
     HANDLE waitable_ = nullptr;
