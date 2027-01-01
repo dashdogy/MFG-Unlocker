@@ -151,6 +151,34 @@ int wmain(int argc,wchar_t** argv) {
     if(argc!=3)return 2;
     const auto log=diagnostic_paths::RuntimeLog();
     const auto csv=std::filesystem::path(log).parent_path()/diagnostic_paths::FileName(diagnostic_paths::Executable(),L"-intervals.csv");
+    if(!wcscmp(argv[1],L"log-rotation")){
+        const auto stem=log.substr(0,log.size()-4);
+        const auto previous=stem+L".previous.log",older=stem+L".previous2.log";
+        for(const auto& held:{log,previous,older}){
+            std::ofstream(std::filesystem::path(log))<<"CRASH-MARKER";
+            std::ofstream(std::filesystem::path(previous))<<"PREVIOUS-MARKER";
+            std::ofstream(std::filesystem::path(older))<<"OLDER-MARKER";
+            // An editor that allows writes but denies rename can still lose the open file to truncation.
+            HANDLE reader=CreateFileW(held.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(!Check(reader!=INVALID_HANDLE_VALUE,"hold a rotation slot without delete sharing"))return 1;
+            Child next;
+            Check(next.Start(L"worker",argv[2],L"unused")&&next.Finish(),"launch with blocked rotation");
+            CloseHandle(reader);
+            Check(ReadText(log)=="CRASH-MARKER","the unrotated crash log survives");
+            Check(ReadText(held==log?older:previous)=="PREVIOUS-MARKER","the previous session survives");
+            const auto pid=next.process.dwProcessId;
+            const auto marker="Patch worker started for PID "+std::to_string(pid);
+            Check(ReadText(stem+L".busy.log").find(marker)!=std::string::npos
+                ||ReadText(stem+L"."+std::to_wstring(pid)+L".log").find(marker)!=std::string::npos,
+                "the new session uses an alternate log");
+        }
+        Child recovered;
+        Check(recovered.Start(L"worker",argv[2],L"unused")&&recovered.Finish(),"launch after the editor closes");
+        Check(ReadText(previous)=="CRASH-MARKER"&&ReadText(log).find("Patch worker started")!=std::string::npos,
+            "normal rotation resumes after the lock clears");
+        return gFailures?1:0;
+    }
     if(!wcscmp(argv[1],L"interval-retention")) {
         std::ofstream(csv)<<"PREVIOUS-TRACE-MARKER";
         Child first;Check(first.Start(L"worker-trace",argv[2],L"unused")&&first.Finish(),"first trace process exits cleanly");

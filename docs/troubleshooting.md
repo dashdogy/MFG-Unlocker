@@ -157,9 +157,13 @@ Open a [bug report](https://github.com/dashdogy/MFG-Unlocker/issues/new?template
 The log and status file are in the `MFG-Unlocker` folder beside the game's
 executable, with the mod settings. If that folder cannot be written, the log
 goes to `%TEMP%` instead. Each launch keeps the previous runtime log as
-`RTXMFG-<game>-<path-hash>.previous.log` and creates a new log. The status file
-is replaced on each launch, then rewritten when the mod's state changes and
-every 30 seconds.
+`RTXMFG-<game>-<path-hash>.previous.log` and creates a new log. If an open
+file prevents rotation, look for the new session in `.busy.log` with the
+same name prefix or, in builds with session diagnostics, `.<process-id>.log`.
+Close the log viewer before restarting to resume normal rotation.
+
+The status file is replaced on each launch, then rewritten when the mod's
+state changes and every 30 seconds.
 
 The log is on by default. To stop writing it, untick **Write log file** under
 **Diagnostics** in the menu; with OptiScaler, it is at the bottom of MFG
